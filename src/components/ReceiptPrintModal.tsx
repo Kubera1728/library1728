@@ -30,6 +30,7 @@ import {
   downloadReceiptPng,
   formatReceiptDate,
   generateReceiptPngDataUrl,
+  persistShortReceiptInBackground,
   ReceiptData,
   ReceiptKind,
 } from '../lib/receiptGenerator';
@@ -538,6 +539,9 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
       await dataService
         .updateStudent({ id: freshStudent.id, notes: nextNotes })
         .catch(() => {});
+    }
+    if (receiptData) {
+      persistShortReceiptInBackground(receiptData);
     }
     onFeeDataUpdated?.();
   };

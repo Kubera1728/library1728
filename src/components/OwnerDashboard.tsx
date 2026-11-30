@@ -95,6 +95,7 @@ import {
   buildInstantReceiptShareUrl,
   buildReceiptDataFromStudent,
   downloadReceiptPng,
+  persistShortReceiptInBackground,
   ReceiptKind,
 } from '../lib/receiptGenerator';
 import { BulkReceiptBatchModal, SingleReceiptModal } from './ReceiptPrintModal';
@@ -654,9 +655,30 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     };
   };
 
-  // Clear quick WhatsApp error when switching modals
+  // Clear quick WhatsApp error when switching modals & proactively persist receipt to Supabase
   useEffect(() => {
     setQuickWaError(null);
+    if (receiptSuccessPopup) {
+      try {
+        const receiptData = buildReceiptDataFromStudent({
+          student: receiptSuccessPopup.student,
+          library,
+          feePayments,
+          shifts,
+          monthKey: receiptSuccessPopup.monthKey,
+          overrides: {
+            receiptType: receiptSuccessPopup.receiptType,
+            totalFees: receiptSuccessPopup.totalFee,
+            discount: receiptSuccessPopup.discount,
+            paidAmount: receiptSuccessPopup.paidAmount,
+            dueAmount: receiptSuccessPopup.dueAmount,
+          },
+        });
+        persistShortReceiptInBackground(receiptData);
+      } catch {
+        // ignore
+      }
+    }
   }, [selectedSeatForDetails, receiptSuccessPopup]);
 
   const getInstantReceiptWhatsAppUrl = (

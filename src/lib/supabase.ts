@@ -22,7 +22,7 @@ import {
   getQrScanBaseOrigin,
   normalizeSeatLabel,
 } from './seatQrGenerator';
-import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag } from './utils';
+import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag, upsertReceiptIdTag } from './utils';
 
 // Storage keys for dynamic Supabase settings
 const STORAGE_KEY_URL = 'studylingo_supabase_url';
@@ -242,12 +242,14 @@ export function saveStoredSupabaseConfig(config: SupabaseConfig): void {
   attendanceLogsTableMissing = false;
   seatQrCodesTableMissing = false;
   feePaymentsTableMissing = false;
+  receiptsTableMissing = false;
 }
 
 let cachedClient: SupabaseClient | null = null;
 let attendanceLogsTableMissing = false;
 let seatQrCodesTableMissing = false;
 let feePaymentsTableMissing = false;
+let receiptsTableMissing = false;
 
 function isMissingRelationError(err: { message?: string; code?: string } | null | undefined): boolean {
   if (!err) return false;
@@ -656,6 +658,49 @@ CREATE POLICY "Allow update to receipts bucket"
   ON storage.objects FOR UPDATE
   TO anon, authenticated
   USING (bucket_id = 'receipts');
+
+-- 10. Create public receipts table for short-link receipt sharing (/r?id=rcpt_...)
+CREATE TABLE IF NOT EXISTS public.receipts (
+  id TEXT PRIMARY KEY,
+  library_id TEXT,
+  student_id TEXT,
+  receipt_no TEXT,
+  receipt_type TEXT DEFAULT 'Admission Receipt',
+  library_name TEXT,
+  library_location TEXT,
+  library_phone TEXT,
+  student_name TEXT NOT NULL,
+  phone TEXT,
+  seat_number TEXT NOT NULL,
+  shift TEXT,
+  admission_date TEXT,
+  start_date TEXT,
+  valid_till TEXT,
+  total_fees NUMERIC DEFAULT 0,
+  discount NUMERIC DEFAULT 0,
+  paid_amount NUMERIC DEFAULT 0,
+  due_amount NUMERIC DEFAULT 0,
+  payment_mode TEXT DEFAULT 'Cash',
+  payment_date TEXT,
+  next_due_date TEXT,
+  owner_name TEXT,
+  authorised_sign_label TEXT DEFAULT 'Authorised Signatory',
+  receipt_json JSONB,
+  created_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL
+);
+
+GRANT ALL ON TABLE public.receipts TO anon, authenticated;
+ALTER TABLE public.receipts ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow public all access on receipts" ON public.receipts;
+CREATE POLICY "Allow public all access on receipts"
+  ON public.receipts FOR ALL
+  TO anon, authenticated
+  USING (true)
+  WITH CHECK (true);
+
+CREATE INDEX IF NOT EXISTS idx_receipts_library_student ON public.receipts(library_id, student_id);
 
 -- Initial master admin access code
 INSERT INTO public.all_logins (code, role, is_active) 
@@ -3831,9 +3876,95 @@ export const dataService = {
       }).catch(() => null)
     );
 
-    // 3. Persist lightweight JSON to Supabase Storage ('receipts' bucket -> links/<id>.json)
+    if (!getSupabaseClient()) {
+      await hydrateSupabaseConfigFromServer().catch(() => false);
+    }
+
     const client = getSupabaseClient();
     if (client) {
+      // 3. Persist structured receipt row in Supabase public.receipts table
+      tasks.push(
+        (async () => {
+          let receiptsSaved = false;
+          if (!receiptsTableMissing) {
+            try {
+              const row = {
+                id: cleanId,
+                library_id: receiptData.libraryId || null,
+                student_id:
+                  receiptData.studentId && receiptData.studentId !== 'public'
+                    ? String(receiptData.studentId)
+                    : null,
+                receipt_no: receiptData.receiptNo || null,
+                receipt_type: receiptData.receiptType || 'Admission Receipt',
+                library_name: receiptData.libraryName || null,
+                library_location: receiptData.libraryLocation || null,
+                library_phone: receiptData.libraryPhone || null,
+                student_name: receiptData.studentName || 'Student',
+                phone: receiptData.whatsappNo || null,
+                seat_number: receiptData.seatNo || '-',
+                shift: receiptData.shift || null,
+                admission_date: receiptData.admissionDate || null,
+                start_date: receiptData.startDate || null,
+                valid_till: receiptData.validTill || null,
+                total_fees: Number(receiptData.totalFees) || 0,
+                discount: Number(receiptData.discount) || 0,
+                paid_amount: Number(receiptData.paidAmount) || 0,
+                due_amount: Number(receiptData.dueAmount) || 0,
+                payment_mode: receiptData.paymentMode || 'Cash',
+                payment_date: receiptData.paymentDate || null,
+                next_due_date: receiptData.nextDueDate || null,
+                owner_name: receiptData.ownerName || null,
+                authorised_sign_label: receiptData.authorisedSignLabel || 'Authorised Signatory',
+                receipt_json: receiptData,
+                updated_at: new Date().toISOString(),
+              };
+
+              const { error } = await client
+                .from('receipts')
+                .upsert(row, { onConflict: 'id' });
+
+              if (!error) {
+                receiptsSaved = true;
+              } else if (isMissingRelationError(error)) {
+                receiptsTableMissing = true;
+              } else {
+                console.warn('[Supabase] public.receipts upsert fallback triggered:', error.message);
+              }
+            } catch (err) {
+              console.warn('[Supabase] public.receipts save error:', err);
+            }
+          }
+
+          // 4. Fallback link on existing students.notes if public.receipts table is missing/blocked
+          const studentId =
+            receiptData.studentId && receiptData.studentId !== 'public'
+              ? String(receiptData.studentId)
+              : '';
+          if (!receiptsSaved && studentId) {
+            try {
+              const { data: stuRow } = await client
+                .from('students')
+                .select('id, notes')
+                .eq('id', studentId)
+                .maybeSingle();
+              if (stuRow) {
+                const nextNotes = upsertReceiptIdTag(stuRow.notes || '', cleanId);
+                if (nextNotes !== (stuRow.notes || '')) {
+                  await client
+                    .from('students')
+                    .update({ notes: nextNotes })
+                    .eq('id', studentId);
+                }
+              }
+            } catch {
+              // ignore student fallback note error
+            }
+          }
+        })()
+      );
+
+      // 5. Also persist lightweight JSON to Supabase Storage ('receipts' bucket -> links/<id>.json)
       tasks.push(
         (async () => {
           try {
@@ -3871,15 +4002,184 @@ export const dataService = {
       .slice(0, 64);
     if (!cleanId) return null;
 
-    // 1. Immediate localStorage check
+    // 1. Immediate localStorage check (same-device instant hit)
     const localHit = this.getShortReceiptLocal(cleanId);
     if (localHit) return localHit;
 
-    // 2. Check Supabase Storage & Express server in parallel
-    const resolvers: Promise<Record<string, any> | null>[] = [];
+    // Ensure Supabase config is hydrated on fresh public tabs (/r?id=...)
+    if (!getSupabaseClient()) {
+      await hydrateSupabaseConfigFromServer().catch(() => false);
+    }
 
     const client = getSupabaseClient();
+
+    // 2. Primary query: public.receipts table using public anon client
+    if (client && !receiptsTableMissing) {
+      try {
+        const { data, error } = await client
+          .from('receipts')
+          .select('*')
+          .eq('id', cleanId)
+          .maybeSingle();
+
+        if (!error && data) {
+          const jsonPayload =
+            data.receipt_json && typeof data.receipt_json === 'object' ? data.receipt_json : {};
+          const normalized: Record<string, any> = {
+            receiptNo: jsonPayload.receiptNo || data.receipt_no || cleanId,
+            receiptType: jsonPayload.receiptType || data.receipt_type || 'Admission Receipt',
+            libraryId: jsonPayload.libraryId || data.library_id || undefined,
+            libraryName: jsonPayload.libraryName || data.library_name || 'Study Library & Reading Hall',
+            libraryLocation: jsonPayload.libraryLocation ?? data.library_location ?? undefined,
+            libraryPhone: jsonPayload.libraryPhone ?? data.library_phone ?? undefined,
+            studentId: jsonPayload.studentId || data.student_id || 'public',
+            studentName: jsonPayload.studentName || data.student_name || 'Student',
+            whatsappNo: jsonPayload.whatsappNo ?? data.phone ?? '',
+            seatNo: jsonPayload.seatNo || data.seat_number || '-',
+            shift: jsonPayload.shift || data.shift || 'Regular Shift',
+            admissionDate:
+              jsonPayload.admissionDate || data.admission_date || data.start_date || data.payment_date || '',
+            startDate:
+              jsonPayload.startDate || data.start_date || data.admission_date || data.payment_date || '',
+            validTill: jsonPayload.validTill || data.valid_till || '',
+            totalFees: Number(jsonPayload.totalFees ?? data.total_fees ?? 0) || 0,
+            discount: Number(jsonPayload.discount ?? data.discount ?? 0) || 0,
+            paidAmount: Number(jsonPayload.paidAmount ?? data.paid_amount ?? 0) || 0,
+            dueAmount: Number(jsonPayload.dueAmount ?? data.due_amount ?? 0) || 0,
+            paymentMode: jsonPayload.paymentMode || data.payment_mode || 'Cash',
+            paymentDate: jsonPayload.paymentDate || data.payment_date || '',
+            nextDueDate: jsonPayload.nextDueDate || data.next_due_date || data.valid_till || '',
+            ownerName: jsonPayload.ownerName ?? data.owner_name ?? undefined,
+            authorisedSignLabel:
+              jsonPayload.authorisedSignLabel || data.authorised_sign_label || 'Authorised Signatory',
+          };
+          this.saveShortReceiptLocal(cleanId, normalized);
+          return normalized;
+        } else if (error && isMissingRelationError(error)) {
+          receiptsTableMissing = true;
+        }
+      } catch {
+        // continue to fallbacks
+      }
+    }
+
+    // 3. Parallel fallbacks: students.notes [RCPT:...] + Supabase Storage + Express server
+    const resolvers: Promise<Record<string, any> | null>[] = [];
+
     if (client) {
+      // 3a. Fallback via students table tag [RCPT:<id>]
+      resolvers.push(
+        (async () => {
+          try {
+            const { data: stuRow, error: stuErr } = await client
+              .from('students')
+              .select('*')
+              .ilike('notes', `%[RCPT:${cleanId}]%`)
+              .limit(1)
+              .maybeSingle();
+
+            if (stuErr || !stuRow) return null;
+
+            const [libRes, feeRes, shiftRes] = await Promise.all([
+              client.from('libraries').select('*').eq('id', stuRow.library_id).maybeSingle(),
+              client
+                .from('fee_payments')
+                .select('*')
+                .eq('student_id', stuRow.id)
+                .order('payment_date', { ascending: false })
+                .limit(5),
+              client.from('shifts').select('*').eq('library_id', stuRow.library_id),
+            ]);
+
+            const lib = libRes.data;
+            const latestPayment = (feeRes.data || []).find(
+              (fp: any) =>
+                (fp.total_fee ?? 0) > 0 || (fp.paid_amount ?? 0) > 0 || (fp.amount ?? 0) > 0
+            ) || (feeRes.data || [])[0];
+            const meta = parseFeeBreakdownMeta(stuRow.notes);
+
+            const shiftFeeMatch = (shiftRes.data || []).find(
+              (sh: any) =>
+                `${sh.name} (${sh.timing})`.toLowerCase() === String(stuRow.shift || '').toLowerCase() ||
+                String(stuRow.shift || '').toLowerCase().includes(String(sh.name || '').toLowerCase())
+            );
+            const fallbackFee = Number(shiftFeeMatch?.fee) || 800;
+
+            const totalFees = Math.max(
+              0,
+              Number(
+                latestPayment?.total_fee ??
+                  meta?.totalFee ??
+                  (latestPayment?.amount > 0 ? latestPayment.amount : 0)
+              ) || fallbackFee
+            );
+            const discount = Math.max(0, Number(latestPayment?.discount ?? meta?.discount ?? 0) || 0);
+            const paidAmount = Math.max(
+              0,
+              Number(
+                latestPayment?.paid_amount ??
+                  meta?.paidAmount ??
+                  (latestPayment?.status === 'paid' ? latestPayment?.amount : 0)
+              ) || 0
+            );
+            const dueAmount = Math.max(
+              0,
+              Number(latestPayment?.due_amount ?? meta?.dueAmount ?? Math.max(0, totalFees - discount - paidAmount)) ||
+                0
+            );
+
+            const joinedMatch = String(stuRow.notes || '').match(/\[JOINED:([^\]]+)\]/i);
+            const renewedMatch = String(stuRow.notes || '').match(/\[RENEWED:([^\]]+)\]/i);
+            const receiptType =
+              latestPayment?.receipt_type === 'Renewal' ||
+              meta?.receiptType === 'Renewal' ||
+              Boolean(renewedMatch)
+                ? 'Renewal Receipt'
+                : 'Admission Receipt';
+            const paymentDate =
+              latestPayment?.payment_date ||
+              (renewedMatch ? renewedMatch[1] : '') ||
+              stuRow.subscription_start ||
+              (joinedMatch ? joinedMatch[1] : '') ||
+              new Date().toISOString().slice(0, 10);
+
+            const cleanSeat = normalizeSeatLabel(stuRow.seat_number || '-');
+            const seed = String(stuRow.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '001';
+            const datePart = String(paymentDate).replace(/-/g, '').slice(2);
+
+            return {
+              receiptNo: `EKA-${datePart}-${cleanSeat.replace(/[^A-Z0-9]/g, '')}-${seed}`,
+              receiptType,
+              libraryId: stuRow.library_id,
+              libraryName: lib?.name || 'Study Library & Reading Hall',
+              libraryLocation: lib?.location || undefined,
+              libraryPhone: lib?.contact_phone || undefined,
+              studentId: stuRow.id,
+              studentName: stuRow.name || 'Student',
+              whatsappNo: stuRow.phone || '',
+              seatNo: cleanSeat,
+              shift: stuRow.shift || 'Regular Shift',
+              admissionDate:
+                (joinedMatch ? joinedMatch[1] : '') || stuRow.subscription_start || paymentDate,
+              startDate: stuRow.subscription_start || paymentDate,
+              validTill: stuRow.subscription_end || paymentDate,
+              totalFees,
+              discount,
+              paidAmount,
+              dueAmount,
+              paymentMode: latestPayment?.payment_mode || meta?.paymentMode || 'Cash',
+              paymentDate,
+              nextDueDate: stuRow.subscription_end || paymentDate,
+              ownerName: lib?.owner_name || undefined,
+              authorisedSignLabel: 'Authorised Signatory',
+            };
+          } catch {
+            return null;
+          }
+        })()
+      );
+
+      // 3b. Supabase Storage fallback ('receipts' bucket -> links/<id>.json)
       resolvers.push(
         (async () => {
           try {
@@ -3910,6 +4210,7 @@ export const dataService = {
       );
     }
 
+    // 3c. Express server fallback
     resolvers.push(
       (async () => {
         const res = await apiGetJson<{ receiptData?: Record<string, any> }>(
@@ -3993,6 +4294,11 @@ export const dataService = {
       }
       try {
         await client.from('fee_payments').delete().neq('id', 'none');
+      } catch {
+        // ignore if table not present
+      }
+      try {
+        await client.from('receipts').delete().neq('id', 'none');
       } catch {
         // ignore if table not present
       }

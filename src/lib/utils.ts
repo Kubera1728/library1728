@@ -546,8 +546,20 @@ export function stripSystemNoteTags(notes?: string): string {
     .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_PAID(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_META:[^\]]*\]/gi, '')
+    .replace(/\s*\[RCPT:[^\]]*\]/gi, '')
     .replace(/\s*·?\s*Fee:\s*₹\d+/gi, '')
     .trim();
 }
 
-
+export function upsertReceiptIdTag(notes: string | undefined, receiptId: string): string {
+  const cleanId = String(receiptId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (!cleanId) return (notes || '').trim();
+  const tag = `[RCPT:${cleanId}]`;
+  const raw = (notes || '').trim();
+  if (raw.includes(tag)) return raw;
+  // Keep up to the 2 most recent prior [RCPT:...] tags plus the new one to prevent unbounded note growth
+  const existingTags = Array.from(raw.matchAll(/\[RCPT:[^\]]+\]/gi)).map((m) => m[0]);
+  const keptTags = existingTags.slice(-2);
+  const withoutRcpt = raw.replace(/\s*\[RCPT:[^\]]*\]/gi, '').trim();
+  return [withoutRcpt, ...keptTags, tag].filter(Boolean).join(' ').trim();
+}

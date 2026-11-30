@@ -791,10 +791,27 @@ function getReceiptSnapshotSignature(data: ReceiptData): string {
   ].join('|');
 }
 
+const SHORT_RECEIPT_SIG_INDEX_KEY = 'eka_short_receipt_sig_index_v1';
+
 export function generateShortReceiptId(data: ReceiptData): string {
   const sig = getReceiptSnapshotSignature(data);
   const cached = shortReceiptIdCache.get(sig);
   if (cached) return cached;
+
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(SHORT_RECEIPT_SIG_INDEX_KEY);
+      if (raw) {
+        const storedMap = JSON.parse(raw) as Record<string, string>;
+        if (storedMap?.[sig]) {
+          shortReceiptIdCache.set(sig, storedMap[sig]);
+          return storedMap[sig];
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   const cleanSeat =
     (data.seatNo || 'SEAT')
@@ -804,6 +821,21 @@ export function generateShortReceiptId(data: ReceiptData): string {
   const randCode = Math.random().toString(36).slice(2, 5).padEnd(3, '7');
   const shortId = `rcpt_${cleanSeat}_${randCode}`;
   shortReceiptIdCache.set(sig, shortId);
+
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(SHORT_RECEIPT_SIG_INDEX_KEY);
+      const storedMap: Record<string, string> = raw ? JSON.parse(raw) : {};
+      storedMap[sig] = shortId;
+      const entries = Object.entries(storedMap);
+      const nextMap =
+        entries.length > 200 ? Object.fromEntries(entries.slice(-200)) : storedMap;
+      localStorage.setItem(SHORT_RECEIPT_SIG_INDEX_KEY, JSON.stringify(nextMap));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   return shortId;
 }
 

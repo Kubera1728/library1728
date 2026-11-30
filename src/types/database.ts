@@ -102,6 +102,12 @@ export interface FeePayment {
   student_id: string;
   month_key: string; // YYYY-MM
   amount: number;
+  total_fee?: number;
+  discount?: number;
+  paid_amount?: number;
+  due_amount?: number;
+  payment_mode?: string;
+  receipt_type?: 'Admission' | 'Renewal';
   status: 'paid' | 'due';
   payment_date: string | null; // YYYY-MM-DD
   created_at?: string;

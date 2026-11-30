@@ -47,6 +47,8 @@ import {
 import {
   calculateDaysRemaining,
   formatFriendlyDate,
+  generateWhatsAppBlankChatUrl,
+  getWhatsAppLinkProps,
   isStudentExited,
   playSound,
   fireDuolingoConfetti,
@@ -675,8 +677,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   };
 
   const ownerPhone = library?.contact_phone || '919876543210';
-  const cleanPhone = ownerPhone.replace(/[^0-9]/g, '');
-  const waChatUrl = `https://wa.me/${cleanPhone}`;
+  const waChatUrl = generateWhatsAppBlankChatUrl(ownerPhone);
 
   const weekDays = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
   const assignedSeatNorm = normalizeSeatLabel(student.seat_number);
@@ -1380,9 +1381,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
                     <div className="flex items-center gap-2 shrink-0">
                       <a
-                        href={waChatUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                        {...getWhatsAppLinkProps(waChatUrl)}
                         className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-green flex items-center gap-1.5 cursor-pointer min-h-[40px]"
                       >
                         <MessageCircle className="w-3.5 h-3.5 fill-white" />

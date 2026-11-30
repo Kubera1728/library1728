@@ -69,6 +69,7 @@ import {
   getStudentExitDate,
   getStudentJoinedDate,
   getStudentRenewedDate,
+  getWhatsAppLinkProps,
   isExitAlertDismissed,
   isExitAlertSent,
   isExpiringAlertDismissed,
@@ -2308,9 +2309,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 </button>
 
                                 <a
-                                  href={waBroadcastUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
+                                  {...getWhatsAppLinkProps(waBroadcastUrl)}
                                   onClick={() => void handleMarkBroadcastSent(req)}
                                   className={
                                     isSent
@@ -2825,9 +2824,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   </button>
 
                                   <a
-                                    href={waUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
+                                    {...getWhatsAppLinkProps(waUrl)}
                                     onClick={() => void handleMarkStudentAlertSent(alert)}
                                     className={
                                       alreadySent
@@ -3008,9 +3005,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <a
-                                href={licenseWaUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
+                                {...getWhatsAppLinkProps(licenseWaUrl)}
                                 onClick={() => {
                                   playSound('success');
                                   setSentLicenseIds((prev) =>
@@ -3712,11 +3707,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
 
                 <a
-                  href={generateWhatsAppBroadcastUrl(
-                    editBroadcastText.trim() || selectedBroadcastModal.message
+                  {...getWhatsAppLinkProps(
+                    generateWhatsAppBroadcastUrl(
+                      editBroadcastText.trim() || selectedBroadcastModal.message
+                    )
                   )}
-                  target="_blank"
-                  rel="noopener noreferrer"
                   onClick={() => {
                     const msgToSend = editBroadcastText.trim() || selectedBroadcastModal.message;
                     const reqToSend = selectedBroadcastModal;
@@ -3827,12 +3822,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
 
               <a
-                href={generateWhatsAppToPhoneUrl(
-                  selectedStudentAlertModal.alert.student.phone,
-                  editStudentAlertText.trim() || selectedStudentAlertModal.defaultMessage
+                {...getWhatsAppLinkProps(
+                  generateWhatsAppToPhoneUrl(
+                    selectedStudentAlertModal.alert.student.phone,
+                    editStudentAlertText.trim() || selectedStudentAlertModal.defaultMessage
+                  )
                 )}
-                target="_blank"
-                rel="noopener noreferrer"
                 onClick={() => {
                   const alertToSend = selectedStudentAlertModal.alert;
                   setSelectedStudentAlertModal(null);
@@ -4155,9 +4150,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="space-y-2 pt-1">
                 {exited ? (
                   <a
-                    href={waThankYouUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    {...getWhatsAppLinkProps(waThankYouUrl)}
                     onClick={() => {
                       void dataService
                         .markStudentAlertTag(st, 'EXIT_SENT')
@@ -4177,9 +4170,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <a
-                      href={waWelcomeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      {...getWhatsAppLinkProps(waWelcomeUrl)}
                       className={`py-2.5 px-3 rounded-2xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer min-h-[42px] ${
                         !needsRenewalAlert ? 'duo-btn-green' : 'duo-btn-white text-[#46a302]'
                       }`}
@@ -4189,9 +4180,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </a>
 
                     <a
-                      href={waReminderUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      {...getWhatsAppLinkProps(waReminderUrl)}
                       className={`py-2.5 px-3 rounded-2xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer min-h-[42px] ${
                         isExpired
                           ? 'duo-btn-red'

@@ -1050,6 +1050,96 @@ async function startServer() {
     void handleMasterQrPdfRequest(req, res, libId);
   });
 
+  // =========================================================================
+  // Cloud/Server Fallback Receipt Storage & Public Delivery API
+  // =========================================================================
+  const RECEIPTS_DIR = path.join(DATA_DIR, 'receipts');
+
+  app.post('/api/receipts/upload', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        pngDataUrl?: string;
+        fileName?: string;
+        meta?: Record<string, string>;
+      };
+      const rawDataUrl = String(body.pngDataUrl || '');
+      const match = rawDataUrl.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({ error: 'Valid base64 PNG data URL is required.' });
+        return;
+      }
+
+      if (!fs.existsSync(RECEIPTS_DIR)) {
+        fs.mkdirSync(RECEIPTS_DIR, { recursive: true });
+      }
+
+      const id = `rcp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const safeFileName =
+        String(body.fileName || `${id}.png`).replace(/[^a-zA-Z0-9._-]+/g, '_') || `${id}.png`;
+      const buffer = Buffer.from(match[1], 'base64');
+
+      fs.writeFileSync(path.join(RECEIPTS_DIR, `${id}.png`), buffer);
+      fs.writeFileSync(
+        path.join(RECEIPTS_DIR, `${id}.json`),
+        JSON.stringify({
+          id,
+          fileName: safeFileName,
+          meta: body.meta || {},
+          createdAt: new Date().toISOString(),
+        }),
+        'utf8'
+      );
+
+      res.json({
+        id,
+        fileUrl: `/api/receipts/file/${id}.png`,
+        viewerPath: `/receipt?id=${encodeURIComponent(id)}`,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not save receipt image.' });
+    }
+  });
+
+  app.get('/api/receipts/file/:fileId', (req: Request, res: Response) => {
+    const cleanId = String(req.params.fileId || '')
+      .replace(/\.png$/i, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanId) {
+      res.status(400).send('Invalid receipt ID');
+      return;
+    }
+    const pngPath = path.join(RECEIPTS_DIR, `${cleanId}.png`);
+    if (!fs.existsSync(pngPath)) {
+      res.status(404).send('Receipt not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (req.query.download === '1') {
+      res.setHeader('Content-Disposition', `attachment; filename="${cleanId}.png"`);
+    }
+    res.sendFile(pngPath);
+  });
+
+  app.get('/api/receipts/meta/:id', (req: Request, res: Response) => {
+    const cleanId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!cleanId) {
+      res.status(400).json({ error: 'Invalid receipt ID' });
+      return;
+    }
+    const metaPath = path.join(RECEIPTS_DIR, `${cleanId}.json`);
+    if (!fs.existsSync(metaPath)) {
+      res.status(404).json({ error: 'Receipt metadata not found' });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      res.json(parsed);
+    } catch {
+      res.status(500).json({ error: 'Failed to parse receipt metadata' });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

@@ -951,3 +951,257 @@ export function downloadAttendanceReportPdf({
   const safePeriod = periodLabel.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'Report';
   doc.save(`${safeSlug}-Attendance-${safePeriod}.pdf`);
 }
+
+export interface MonthlyRevenuePdfRow {
+  studentName: string;
+  phone: string;
+  seatNumber: string;
+  shift: string;
+  startDate: string;
+  endDate: string;
+  totalFee: number;
+  discount: number;
+  paidAmount: number;
+  dueAmount: number;
+  isPrepaidFollowup?: boolean;
+  isExited?: boolean;
+}
+
+export interface MonthlyRevenuePdfPayload {
+  library: Library;
+  monthLabel: string;
+  monthKey: string;
+  rows: MonthlyRevenuePdfRow[];
+  totalExpectedRevenue: number;
+  totalCollectedRevenue: number;
+  totalPendingDues: number;
+}
+
+function formatRs(amount: number): string {
+  const safe = Math.max(0, Math.round(Number(amount) || 0));
+  return `Rs. ${safe.toLocaleString('en-IN')}`;
+}
+
+/**
+ * Generates a structured Landscape A4 Monthly Revenue & Financial Summary PDF table.
+ */
+export function downloadMonthlyRevenuePdf({
+  library,
+  monthLabel,
+  monthKey,
+  rows,
+  totalExpectedRevenue,
+  totalCollectedRevenue,
+  totalPendingDues,
+}: MonthlyRevenuePdfPayload): void {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageWidth = 297;
+  const pageHeight = 210;
+
+  // Header Banner
+  doc.setFillColor(15, 23, 42); // Slate 900
+  doc.rect(0, 0, pageWidth, 24, 'F');
+  doc.setFillColor(16, 185, 129); // Emerald 500 accent bar
+  doc.rect(0, 0, pageWidth, 2.5, 'F');
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(15);
+  doc.text(`${library.name || 'Study Library'} - Monthly Revenue Report (${monthLabel})`, 14, 11.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(203, 213, 225);
+  const locationPart = library.location ? `${library.location}  |  ` : '';
+  doc.text(
+    `${locationPart}Period: ${monthLabel} (${monthKey})  |  Generated: ${new Date().toLocaleString('en-IN')}`,
+    14,
+    18.5
+  );
+
+  // Top Financial KPI Strip
+  const totalFeesSum = rows.reduce((sum, r) => sum + Math.max(0, Number(r.totalFee) || 0), 0);
+  const totalDiscountSum = rows.reduce((sum, r) => sum + Math.max(0, Number(r.discount) || 0), 0);
+  const paidCount = rows.filter((r) => (r.dueAmount || 0) === 0).length;
+  const dueCount = rows.filter((r) => (r.dueAmount || 0) > 0).length;
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.roundedRect(14, 28, pageWidth - 28, 15, 2.5, 2.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(3, 105, 161);
+  doc.text(`Total Expected Revenue: ${formatRs(totalExpectedRevenue)}`, 20, 37);
+
+  doc.setTextColor(5, 150, 105);
+  doc.text(`Total Collected Revenue: ${formatRs(totalCollectedRevenue)} (${paidCount} Paid)`, 98, 37);
+
+  doc.setTextColor(220, 38, 38);
+  doc.text(`Total Pending Dues: ${formatRs(totalPendingDues)} (${dueCount} Due)`, 192, 37);
+
+  doc.setTextColor(71, 85, 105);
+  doc.text(`Records: ${rows.length}`, 265, 37);
+
+  // Sort by seat number ascending
+  const sortedRows = [...rows].sort((a, b) => {
+    const seatCmp = compareSeatCodesAsc(a.seatNumber, b.seatNumber);
+    if (seatCmp !== 0) return seatCmp;
+    return a.studentName.localeCompare(b.studentName);
+  });
+
+  const tableBody = sortedRows.map((row, idx) => {
+    const seatClean = normalizeSeatLabel(row.seatNumber);
+    const shiftShort = formatShiftShortName(row.shift);
+    const periodText = `${formatNumericDate(row.startDate)} - ${formatNumericDate(row.endDate)}`;
+    return [
+      String(idx + 1),
+      row.isExited ? `${row.studentName} (Exited)` : row.studentName,
+      row.phone || '—',
+      `#${seatClean} · ${shiftShort}`,
+      periodText,
+      row.isPrepaidFollowup ? 'Multi-Month' : formatRs(row.totalFee),
+      formatRs(row.discount),
+      row.isPrepaidFollowup ? 'Plan Paid' : formatRs(row.paidAmount),
+      formatRs(row.dueAmount),
+    ];
+  });
+
+  autoTable(doc, {
+    startY: 47,
+    margin: { left: 14, right: 14, bottom: 20 },
+    head: [
+      [
+        'S.No.',
+        'Student Name',
+        'WhatsApp / Contact',
+        'Seat No. & Shift',
+        'Membership Period',
+        'Total Fees',
+        'Discount',
+        'Paid Amount',
+        'Due Amount',
+      ],
+    ],
+    body:
+      tableBody.length > 0
+        ? tableBody
+        : [['—', `No fee records found for ${monthLabel}`, '—', '—', '—', '—', '—', '—', '—']],
+    foot:
+      tableBody.length > 0
+        ? [
+            [
+              '',
+              'TOTALS',
+              `${rows.length} Students`,
+              '',
+              `Expected: ${formatRs(totalExpectedRevenue)}`,
+              formatRs(totalFeesSum),
+              formatRs(totalDiscountSum),
+              formatRs(totalCollectedRevenue),
+              formatRs(totalPendingDues),
+            ],
+          ]
+        : undefined,
+    theme: 'grid',
+    styles: {
+      fontSize: 8.5,
+      cellPadding: 2.6,
+      textColor: [30, 41, 59],
+      valign: 'middle',
+    },
+    headStyles: {
+      fillColor: [15, 23, 42],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.5,
+    },
+    footStyles: {
+      fillColor: [241, 245, 249],
+      textColor: [15, 23, 42],
+      fontStyle: 'bold',
+      fontSize: 8.5,
+      lineWidth: 0.3,
+      lineColor: [148, 163, 184],
+    },
+    alternateRowStyles: {
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { cellWidth: 13, halign: 'center' },
+      1: { cellWidth: 42 },
+      2: { cellWidth: 32 },
+      3: { cellWidth: 40 },
+      4: { cellWidth: 46 },
+      5: { cellWidth: 24, halign: 'right' },
+      6: { cellWidth: 22, halign: 'right' },
+      7: { cellWidth: 25, halign: 'right' },
+      8: { cellWidth: 25, halign: 'right' },
+    },
+    didParseCell(hookData) {
+      if (hookData.section === 'body') {
+        if (hookData.column.index === 7) {
+          hookData.cell.styles.textColor = [5, 150, 105];
+          hookData.cell.styles.fontStyle = 'bold';
+        }
+        if (hookData.column.index === 8) {
+          const val = sortedRows[hookData.row.index]?.dueAmount || 0;
+          if (val > 0) {
+            hookData.cell.styles.textColor = [220, 38, 38];
+            hookData.cell.styles.fontStyle = 'bold';
+          } else {
+            hookData.cell.styles.textColor = [100, 116, 139];
+          }
+        }
+      }
+      if (hookData.section === 'foot') {
+        if (hookData.column.index === 7) {
+          hookData.cell.styles.textColor = [5, 150, 105];
+        } else if (hookData.column.index === 8) {
+          hookData.cell.styles.textColor = totalPendingDues > 0 ? [220, 38, 38] : [5, 150, 105];
+        }
+      }
+    },
+    didDrawPage(data) {
+      const pageCount = doc.getNumberOfPages();
+      doc.setTextColor(148, 163, 184);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.text(
+        `Ekā Library Revenue Report · ${library.name || 'Study Library'} · ${monthLabel} · Page ${data.pageNumber} of ${pageCount}`,
+        pageWidth / 2,
+        pageHeight - 8,
+        { align: 'center' }
+      );
+    },
+  });
+
+  // Prominent Summary Box directly below the table
+  const finalY = ((doc as any).lastAutoTable?.finalY as number | undefined) ?? 65;
+  const summaryBoxY = finalY + 6;
+  const ensureY = summaryBoxY + 22 > pageHeight - 14 ? (doc.addPage(), 18) : summaryBoxY;
+
+  doc.setFillColor(240, 253, 244); // soft emerald tint
+  doc.setDrawColor(167, 243, 208);
+  doc.roundedRect(14, ensureY, pageWidth - 28, 18, 2.5, 2.5, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`Monthly Financial Summary (${monthLabel})`, 20, ensureY + 6.5);
+
+  doc.setFontSize(10);
+  doc.setTextColor(3, 105, 161);
+  doc.text(`Total Expected Revenue: ${formatRs(totalExpectedRevenue)}`, 20, ensureY + 13.5);
+
+  doc.setTextColor(5, 150, 105);
+  doc.text(`Total Collected Revenue: ${formatRs(totalCollectedRevenue)}`, 112, ensureY + 13.5);
+
+  doc.setTextColor(220, 38, 38);
+  doc.text(`Total Pending Dues: ${formatRs(totalPendingDues)}`, 208, ensureY + 13.5);
+
+  const safeSlug =
+    (library.name || 'Library').replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'Library';
+  doc.save(`${safeSlug}-Monthly-Revenue-${monthKey}.pdf`);
+}
+

@@ -160,3 +160,64 @@
   letter-spacing: 0.05em;
   font-size: 0.75rem;
 }
+
+/* 4-in-1 A4 Receipt Print Sheet Layout */
+.print-receipt-sheet {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 6mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body.eka-printing-receipts #root {
+    display: none !important;
+  }
+
+  body.eka-printing-receipts .print-receipt-sheet {
+    display: block !important;
+    width: 100% !important;
+    background: #ffffff !important;
+  }
+
+  .print-a4-page {
+    width: 198mm;
+    height: 284mm;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+    gap: 4mm;
+    box-sizing: border-box;
+    page-break-after: always;
+    break-after: page;
+    background: #ffffff;
+  }
+
+  .print-a4-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .print-receipt-card {
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+}
+

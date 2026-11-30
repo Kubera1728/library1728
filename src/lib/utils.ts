@@ -113,12 +113,88 @@ export function formatFriendlyDate(dateStr: string): string {
   }
 }
 
-export function generateWhatsAppToPhoneUrl(phone: string, message: string): string {
+export function normalizeWhatsAppDigits(phone: string): string {
   let cleanPhone = (phone || '').replace(/[^0-9]/g, '');
+  if (cleanPhone.length === 11 && cleanPhone.startsWith('0')) {
+    cleanPhone = cleanPhone.slice(1);
+  }
   if (cleanPhone.length === 10) {
     cleanPhone = '91' + cleanPhone;
   }
-  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent((message || '').trim())}`;
+  return cleanPhone;
+}
+
+export function isValidWhatsAppPhone(phone?: string | null): boolean {
+  return normalizeWhatsAppDigits(phone || '').length >= 10;
+}
+
+export function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua =
+    navigator.userAgent ||
+    (navigator as { vendor?: string }).vendor ||
+    (typeof window !== 'undefined' ? (window as { opera?: string }).opera : '') ||
+    '';
+  const uaMobile = (navigator as { userAgentData?: { mobile?: boolean } }).userAgentData?.mobile;
+  if (uaMobile === true) return true;
+  const isIPadOS =
+    /Macintosh/i.test(ua) &&
+    typeof navigator.maxTouchPoints === 'number' &&
+    navigator.maxTouchPoints > 1;
+  return (
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile|Tablet/i.test(ua) ||
+    isIPadOS
+  );
+}
+
+/**
+ * Generates a universal WhatsApp Direct API link using `https://wa.me/` with proper URL encoding.
+ * Works reliably across iframes, mobile App Links / Universal Links (native WhatsApp app), and desktop WhatsApp Web.
+ */
+export function generateDirectWhatsAppUrl(phone?: string, message?: string): string {
+  const cleanPhone = phone ? normalizeWhatsAppDigits(phone) : '';
+  const cleanMessage = (message || '').trim();
+  const encodedText = cleanMessage ? encodeURIComponent(cleanMessage) : '';
+
+  if (cleanPhone && encodedText) {
+    return `https://wa.me/${cleanPhone}?text=${encodedText}`;
+  }
+  if (cleanPhone) {
+    return `https://wa.me/${cleanPhone}`;
+  }
+  if (encodedText) {
+    return `https://wa.me/?text=${encodedText}`;
+  }
+  return 'https://wa.me/';
+}
+
+export function getWhatsAppLinkProps(waUrl: string): {
+  href: string;
+  target: '_blank';
+  rel: string;
+} {
+  return {
+    href: waUrl,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+  };
+}
+
+export function openWhatsAppUrl(waUrl: string): void {
+  if (typeof document === 'undefined') return;
+  const anchor = document.createElement('a');
+  const props = getWhatsAppLinkProps(waUrl);
+  anchor.href = props.href;
+  anchor.target = props.target;
+  anchor.rel = props.rel;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+}
+
+export function generateWhatsAppToPhoneUrl(phone: string, message: string): string {
+  return generateDirectWhatsAppUrl(phone, message);
 }
 
 export function buildStudentReminderMessage(
@@ -187,14 +263,10 @@ export function generateWhatsAppWelcomeUrl(
 }
 
 /**
- * Builds a clean WhatsApp Click-to-Chat URL (https://wa.me/...) with NO pre-filled text
+ * Builds a direct WhatsApp URL with NO pre-filled text (whatsapp:// on mobile, https://wa.me/ on desktop)
  */
 export function generateWhatsAppBlankChatUrl(phone: string): string {
-  let cleanPhone = (phone || '').replace(/[^0-9]/g, '');
-  if (cleanPhone.length === 10) {
-    cleanPhone = '91' + cleanPhone;
-  }
-  return `https://wa.me/${cleanPhone}`;
+  return generateDirectWhatsAppUrl(phone);
 }
 
 /**
@@ -341,7 +413,7 @@ export function generateWhatsAppLibraryLicenseUrl(
     message = `Hello ${ownerName}! 🔔\n\nUpcoming renewal reminder for *${libraryName}*:\nYour *Ekā* library subscription license expires in *${daysLeft} days* (*${formatFriendlyDate(expiryDate)}*).\n\nReach out anytime to extend your subscription! 🚀`;
   }
 
-  return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
+  return generateDirectWhatsAppUrl(cleanPhone, message);
 }
 
 /**
@@ -349,7 +421,7 @@ export function generateWhatsAppLibraryLicenseUrl(
  * so the Admin can select the library's WhatsApp broadcast list directly.
  */
 export function generateWhatsAppBroadcastUrl(message: string): string {
-  return `https://wa.me/?text=${encodeURIComponent((message || '').trim())}`;
+  return generateDirectWhatsAppUrl(undefined, message);
 }
 
 export function isStudentExited(student: { is_active?: boolean; notes?: string }): boolean {
@@ -412,6 +484,52 @@ export function isExpiringAlertSent(student: { notes?: string; subscription_end?
   return match[1] === (student.subscription_end || '');
 }
 
+export interface FeeBreakdownMeta {
+  totalFee: number;
+  discount: number;
+  paidAmount: number;
+  dueAmount: number;
+  paymentMode: string;
+  receiptType: 'Admission' | 'Renewal';
+}
+
+export function parseFeeBreakdownMeta(notes?: string): FeeBreakdownMeta | null {
+  if (!notes) return null;
+  const matches = Array.from(
+    notes.matchAll(/\[FEE_META:(\d+):(\d+):(\d+):(\d+):([^:\]]*):([^:\]]*)\]/gi)
+  );
+  if (matches.length === 0) return null;
+  const last = matches[matches.length - 1];
+  const totalFee = Math.max(0, Number(last[1]) || 0);
+  const discount = Math.max(0, Number(last[2]) || 0);
+  const paidAmount = Math.max(0, Number(last[3]) || 0);
+  const dueAmount = Math.max(0, Number(last[4]) || 0);
+  const paymentMode = decodeURIComponent(last[5] || 'Cash') || 'Cash';
+  const rawType = decodeURIComponent(last[6] || 'Admission');
+  const receiptType: 'Admission' | 'Renewal' =
+    rawType.toLowerCase().includes('renew') ? 'Renewal' : 'Admission';
+  return { totalFee, discount, paidAmount, dueAmount, paymentMode, receiptType };
+}
+
+export function upsertFeeBreakdownMetaTag(
+  notes: string | undefined,
+  meta: FeeBreakdownMeta
+): string {
+  const cleaned = (notes || '')
+    .replace(/\s*\[FEE_META:[^\]]*\]/gi, '')
+    .trim();
+  const safeMode = encodeURIComponent((meta.paymentMode || 'Cash').trim() || 'Cash');
+  const safeType = meta.receiptType === 'Renewal' ? 'Renewal' : 'Admission';
+  const tag = `[FEE_META:${Math.max(0, Math.round(meta.totalFee))}:${Math.max(
+    0,
+    Math.round(meta.discount)
+  )}:${Math.max(0, Math.round(meta.paidAmount))}:${Math.max(
+    0,
+    Math.round(meta.dueAmount)
+  )}:${safeMode}:${safeType}]`;
+  return cleaned ? `${cleaned} ${tag}` : tag;
+}
+
 export function stripSystemNoteTags(notes?: string): string {
   return (notes || '')
     .replace(/\s*\[EXITED(?::[^\]]*)?\]/gi, '')
@@ -427,7 +545,9 @@ export function stripSystemNoteTags(notes?: string): string {
     .replace(/\s*\[EXPIRING_ACK(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_PAID(?::[^\]]*)?\]/gi, '')
+    .replace(/\s*\[FEE_META:[^\]]*\]/gi, '')
     .replace(/\s*·?\s*Fee:\s*₹\d+/gi, '')
     .trim();
 }
+
 

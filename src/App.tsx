@@ -11,6 +11,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
 import { StudentDashboard } from './components/StudentDashboard';
 import { PublicQrScanPage } from './components/PublicQrScanPage';
+import { PublicReceiptViewPage, ReceiptRouteParams } from './components/PublicReceiptViewPage';
 import { SupabaseModal } from './components/SupabaseModal';
 import { hydrateSupabaseConfigFromServer, isSupabaseConfigured } from './lib/supabase';
 import { playSound } from './lib/utils';
@@ -44,6 +45,46 @@ function parseOwnerRouteFromLocation(): string | null {
   return ownerLib || null;
 }
 
+function parseReceiptRouteFromLocation(): ReceiptRouteParams | null {
+  if (typeof window === 'undefined') return null;
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  const params = new URLSearchParams(window.location.search);
+  const isReceiptPath = pathname === '/receipt' || params.get('receipt') === '1';
+  if (!isReceiptPath) return null;
+
+  const parseOptNum = (key: string): number | undefined => {
+    const raw = params.get(key);
+    if (raw === null || raw.trim() === '') return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  return {
+    imgUrl: (params.get('img') || params.get('url') || '').trim(),
+    receiptId: (params.get('id') || '').trim(),
+    studentName: (params.get('name') || params.get('student') || '').trim(),
+    seatNo: (params.get('seat') || '').trim(),
+    receiptType: (params.get('type') || '').trim(),
+    receiptNo: (params.get('no') || '').trim(),
+    libraryName: (params.get('lib') || '').trim(),
+    libraryLocation: (params.get('loc') || '').trim() || undefined,
+    libraryPhone: (params.get('lph') || '').trim() || undefined,
+    whatsappNo: (params.get('wa') || '').trim() || undefined,
+    shift: (params.get('shift') || '').trim() || undefined,
+    admissionDate: (params.get('adm') || '').trim() || undefined,
+    startDate: (params.get('start') || '').trim() || undefined,
+    validTill: (params.get('valid') || '').trim() || undefined,
+    paymentDate: (params.get('dt') || '').trim() || undefined,
+    nextDueDate: (params.get('next') || '').trim() || undefined,
+    paymentMode: (params.get('mode') || '').trim() || undefined,
+    ownerName: (params.get('auth') || '').trim() || undefined,
+    totalFees: parseOptNum('total'),
+    discount: parseOptNum('disc'),
+    paidAmount: parseOptNum('paid'),
+    dueAmount: parseOptNum('due'),
+  };
+}
+
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(() => {
     try {
@@ -56,6 +97,9 @@ export default function App() {
 
   const [scanRoute, setScanRoute] = useState<ScanRouteParams | null>(() =>
     parseScanRouteFromLocation()
+  );
+  const [receiptRoute, setReceiptRoute] = useState<ReceiptRouteParams | null>(() =>
+    parseReceiptRouteFromLocation()
   );
   const [ownerRouteLibId, setOwnerRouteLibId] = useState<string | null>(() =>
     parseOwnerRouteFromLocation()
@@ -89,10 +133,11 @@ export default function App() {
     };
   }, []);
 
-  // Listen to browser navigation (back/forward) for /scan and /owner routes
+  // Listen to browser navigation (back/forward) for /scan, /receipt, and /owner routes
   useEffect(() => {
     const handlePopState = () => {
       setScanRoute(parseScanRouteFromLocation());
+      setReceiptRoute(parseReceiptRouteFromLocation());
       setOwnerRouteLibId(parseOwnerRouteFromLocation());
     };
     window.addEventListener('popstate', handlePopState);
@@ -113,6 +158,7 @@ export default function App() {
       window.history.pushState({}, '', '/');
     }
     setScanRoute(null);
+    setReceiptRoute(null);
     setOwnerRouteLibId(null);
   };
 
@@ -149,7 +195,7 @@ export default function App() {
   };
 
   const needsOwnerQrLogin = Boolean(ownerRouteLibId && !isOwnerQrAlreadySignedIn);
-  const isDashboardMode = Boolean(session && !scanRoute && !needsOwnerQrLogin);
+  const isDashboardMode = Boolean(session && !scanRoute && !receiptRoute && !needsOwnerQrLogin);
 
   return (
     <div
@@ -166,7 +212,7 @@ export default function App() {
           onLogout={handleLogout}
           onOpenSupabaseModal={() => setIsSupabaseModalOpen(true)}
           onSelectTab={(tab) => {
-            if (tab === 'home' && (scanRoute || needsOwnerQrLogin)) {
+            if (tab === 'home' && (scanRoute || receiptRoute || needsOwnerQrLogin)) {
               navigateToHome();
             }
           }}
@@ -175,10 +221,12 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className={`flex-1 ${isDashboardMode ? 'min-h-0 overflow-hidden flex flex-col' : ''}`}>
-        {!configReady && (session || scanRoute || ownerRouteLibId) ? (
+        {!configReady && (session || scanRoute || receiptRoute || ownerRouteLibId) ? (
           <div className="flex-1 flex items-center justify-center p-6 text-xs font-bold text-slate-500">
             Connecting to database...
           </div>
+        ) : receiptRoute ? (
+          <PublicReceiptViewPage route={receiptRoute} onNavigateHome={navigateToHome} />
         ) : scanRoute ? (
           <PublicQrScanPage
             seatParam={scanRoute.seat}

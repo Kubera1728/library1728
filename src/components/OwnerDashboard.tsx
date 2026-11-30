@@ -48,6 +48,7 @@ import {
   FileDown,
   Copy,
   ShieldCheck,
+  Printer,
 } from 'lucide-react';
 import { AttendanceRecord, BroadcastRequest, FeePayment, Library, Shift, Student } from '../types/database';
 import {
@@ -60,6 +61,7 @@ import {
   buildAttendanceTableRows,
   downloadAttendanceReportPdf,
   downloadMasterQrPdf,
+  downloadMonthlyRevenuePdf,
   downloadOwnerMasterQrPdf,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
@@ -77,13 +79,25 @@ import {
   generatePhoneCallUrl,
   generateWhatsAppBlankChatUrl,
   generateWhatsAppFeeReminderUrl,
+  generateWhatsAppReminderUrl,
   getStudentExitDate,
+  getWhatsAppLinkProps,
   isStudentExited,
+  isValidWhatsAppPhone,
+  parseFeeBreakdownMeta,
   stripSystemNoteTags,
+  upsertFeeBreakdownMetaTag,
   playSound,
   fireDuolingoConfetti,
 } from '../lib/utils';
 import { EkaSigmaIcon } from './EkaLogoMark';
+import {
+  buildInstantReceiptShareUrl,
+  buildReceiptDataFromStudent,
+  downloadReceiptPng,
+  ReceiptKind,
+} from '../lib/receiptGenerator';
+import { BulkReceiptBatchModal, SingleReceiptModal } from './ReceiptPrintModal';
 
 export type OwnerNavSection =
   | 'overview'
@@ -195,10 +209,47 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
   // Monthly Fees Management states
   const [feeMonth, setFeeMonth] = useState(() => getLocalDateKey().slice(0, 7));
-  const [feeFilter, setFeeFilter] = useState<'all' | 'due' | 'paid'>('all');
+  const [feeTab, setFeeTab] = useState<'dues_renewals' | 'history'>('dues_renewals');
   const [feePayments, setFeePayments] = useState<FeePayment[]>([]);
-  const [markingPaidStudentId, setMarkingPaidStudentId] = useState<string | null>(null);
+  const [feeSyncing, setFeeSyncing] = useState(false);
   const [feeActionError, setFeeActionError] = useState<string | null>(null);
+
+  // Receipt Generation & 4-in-1 A4 Batch Print states
+  const [receiptTarget, setReceiptTarget] = useState<{
+    student: Student;
+    receiptType?: ReceiptKind;
+    monthKey?: string;
+  } | null>(null);
+  const [showBulkReceiptModal, setShowBulkReceiptModal] = useState(false);
+  const [receiptSuccessPopup, setReceiptSuccessPopup] = useState<{
+    student: Student;
+    title: string;
+    subtitle: string;
+    receiptType: ReceiptKind;
+    monthKey?: string;
+    totalFee: number;
+    discount: number;
+    paidAmount: number;
+    dueAmount: number;
+    validTill: string;
+  } | null>(null);
+  const [quickWaError, setQuickWaError] = useState<{
+    studentId: string;
+    message: string;
+  } | null>(null);
+  const [payDueTarget, setPayDueTarget] = useState<{
+    student: Student;
+    monthKey: string;
+    totalFee: number;
+    discount: number;
+    previousPaid: number;
+    remainingDue: number;
+    receiptType: 'Admission' | 'Renewal';
+  } | null>(null);
+  const [payDueAmountInput, setPayDueAmountInput] = useState<number>(0);
+  const [payDueMode, setPayDueMode] = useState<string>('Cash');
+  const [savingPayDue, setSavingPayDue] = useState<boolean>(false);
+  const [payDueError, setPayDueError] = useState<string | null>(null);
 
   // Broadcast Notice Request & WhatsApp Chat History states
   const [broadcastHistory, setBroadcastHistory] = useState<BroadcastRequest[]>([]);
@@ -603,6 +654,51 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     };
   };
 
+  // Clear quick WhatsApp error when switching modals
+  useEffect(() => {
+    setQuickWaError(null);
+  }, [selectedSeatForDetails, receiptSuccessPopup]);
+
+  const getInstantReceiptWhatsAppUrl = (
+    student: Student,
+    options?: {
+      receiptType?: ReceiptKind;
+      monthKey?: string;
+      overrides?: {
+        receiptType?: ReceiptKind;
+        totalFees?: number;
+        discount?: number;
+        paidAmount?: number;
+        dueAmount?: number;
+      };
+    }
+  ): string | null => {
+    if (!isValidWhatsAppPhone(student.phone)) return null;
+    try {
+      const receiptData = buildReceiptDataFromStudent({
+        student,
+        library,
+        feePayments,
+        shifts,
+        monthKey: options?.monthKey,
+        overrides:
+          options?.overrides ||
+          (options?.receiptType ? { receiptType: options.receiptType } : undefined),
+      });
+      return buildInstantReceiptShareUrl(receiptData).waUrl;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleMissingPhoneForWhatsApp = (student: Student) => {
+    playSound('pop');
+    setQuickWaError({
+      studentId: student.id,
+      message: `Phone number is missing for ${student.name}. Please add the student's phone number first.`,
+    });
+  };
+
   const goToPrevSlide = () => {
     if (shifts.length <= 1) return;
     playSound('pop');
@@ -832,7 +928,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     phone: '',
     seat_number: '',
     shift: '',
+    plan_months: 1,
+    base_monthly_fee: 800,
     monthly_fee: 800,
+    discount: 0,
+    paid_amount: 800,
+    payment_mode: 'Cash',
     subscription_start: new Date().toISOString().split('T')[0],
     subscription_end: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
     student_pin: '',
@@ -845,15 +946,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const [renewingStudent, setRenewingStudent] = useState(false);
   const [isRenewShiftMenuOpen, setIsRenewShiftMenuOpen] = useState(false);
   const [isRenewSeatPickerOpen, setIsRenewSeatPickerOpen] = useState(false);
-  const [renewSuccessToast, setRenewSuccessToast] = useState<{
-    studentName: string;
-    validTill: string;
-  } | null>(null);
   const [renewForm, setRenewForm] = useState({
     plan_months: 1,
     shift: '',
     seat_number: '',
+    base_monthly_fee: 800,
     monthly_fee: 800,
+    discount: 0,
+    paid_amount: 800,
+    payment_mode: 'Cash',
     subscription_start: '',
     subscription_end: '',
     notes: '',
@@ -994,6 +1095,29 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       unsubscribeFees();
     };
   }, [libraryId]);
+
+  // Sync month-scoped fee_payments from Supabase when viewing Fees / switching Month or History tab
+  useEffect(() => {
+    if (ownerSection !== 'fees' || !libraryId) return;
+    let active = true;
+    setFeeSyncing(true);
+    dataService
+      .getFeePaymentsByLibraryMonth(libraryId, feeMonth, students)
+      .then((monthRows) => {
+        if (!active) return;
+        setFeePayments((prev) => {
+          const otherMonths = prev.filter((fp) => fp.month_key !== feeMonth);
+          return [...monthRows, ...otherMonths];
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setFeeSyncing(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [ownerSection, feeMonth, feeTab, libraryId]);
 
   const syncAttendanceAndAbsentLogs = async (showSpinner = false) => {
     if (showSpinner) setRefreshingAttendance(true);
@@ -1431,6 +1555,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     return matched ? Number(matched.fee) || 0 : 800;
   };
 
+  const addDaysToLocalDate = (startStr: string, daysToAdd: number): string => {
+    const clean = (startStr || '').trim();
+    const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const dt = match
+      ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+      : new Date();
+    dt.setDate(dt.getDate() + daysToAdd);
+    return [
+      dt.getFullYear(),
+      String(dt.getMonth() + 1).padStart(2, '0'),
+      String(dt.getDate()).padStart(2, '0'),
+    ].join('-');
+  };
+
   // Student Assignment Handlers (Smart, Dynamic & Shift-Driven with Live DB Check)
   const handleShiftChange = async (newShift: string) => {
     playSound('pop');
@@ -1444,12 +1582,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       ? normalizedCurrent
       : localFreeSeats[0] || '';
 
-    setStudentForm((prev) => ({
-      ...prev,
-      shift: newShift,
-      seat_number: initialNextSeat,
-      monthly_fee: defaultFee,
-    }));
+    setStudentForm((prev) => {
+      const months = Math.max(1, prev.plan_months || 1);
+      const multipliedFee = Math.round(defaultFee * months);
+      return {
+        ...prev,
+        shift: newShift,
+        seat_number: initialNextSeat,
+        base_monthly_fee: defaultFee,
+        monthly_fee: multipliedFee,
+        paid_amount: Math.max(0, multipliedFee - prev.discount),
+      };
+    });
 
     // Live query from database for strict shift-wise seat filtering
     setCheckingSeatAvailability(true);
@@ -1468,7 +1612,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         };
       });
     } catch (err) {
-      console.warn('Error refreshing seat availability from database:', err);
+      console.warn('Error fetching seat availability from database:', err);
     } finally {
       setCheckingSeatAvailability(false);
     }
@@ -1499,14 +1643,21 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       }
     }
 
+    const defaultShiftFee = getShiftFeeByString(chosenShift);
+    const todayStr = getLocalDateKey();
     setStudentForm({
       name: '',
       phone: '',
       seat_number: chosenSeat,
       shift: chosenShift,
-      monthly_fee: getShiftFeeByString(chosenShift),
-      subscription_start: new Date().toISOString().split('T')[0],
-      subscription_end: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
+      plan_months: 1,
+      base_monthly_fee: defaultShiftFee,
+      monthly_fee: defaultShiftFee,
+      discount: 0,
+      paid_amount: defaultShiftFee,
+      payment_mode: 'Cash',
+      subscription_start: todayStr,
+      subscription_end: addDaysToLocalDate(todayStr, 30),
       student_pin: '',
       notes: '',
     });
@@ -1544,15 +1695,30 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
     const rawNotes = student.notes || '';
     const feeMatch = rawNotes.match(/Fee:\s*₹(\d+)/i);
-    const parsedFee = feeMatch ? Number(feeMatch[1]) : getShiftFeeByString(student.shift);
+    const meta = parseFeeBreakdownMeta(rawNotes);
+    const shiftRate = getShiftFeeByString(student.shift);
+    const parsedFee = meta?.totalFee ?? (feeMatch ? Number(feeMatch[1]) : shiftRate);
     const cleanNotes = stripSystemNoteTags(rawNotes);
+
+    // Infer plan duration cleanly if stored total matches shiftRate * planMonths
+    const matchedPlan =
+      shiftRate > 0
+        ? [1, 2, 3, 6, 12].find((m) => shiftRate * m === parsedFee)
+        : undefined;
+    const detectedPlanMonths = matchedPlan || 1;
+    const detectedBaseFee = matchedPlan ? shiftRate : parsedFee;
 
     setStudentForm({
       name: student.name,
       phone: student.phone,
       seat_number: student.seat_number,
       shift: student.shift,
+      plan_months: detectedPlanMonths,
+      base_monthly_fee: detectedBaseFee,
       monthly_fee: parsedFee,
+      discount: meta?.discount ?? 0,
+      paid_amount: meta?.paidAmount ?? parsedFee,
+      payment_mode: meta?.paymentMode ?? 'Cash',
       subscription_start: student.subscription_start,
       subscription_end: student.subscription_end,
       student_pin: studentPinMap[student.id] || '',
@@ -1562,15 +1728,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   };
 
   const applyDurationMonths = (months: number) => {
-    const startStr = studentForm.subscription_start || new Date().toISOString().split('T')[0];
-    const startDate = new Date(startStr);
-    const endDate = new Date(startDate);
-    endDate.setDate(endDate.getDate() + months * 30);
-    setStudentForm((prev) => ({
-      ...prev,
-      subscription_end: endDate.toISOString().split('T')[0],
-    }));
     playSound('pop');
+    setStudentForm((prev) => {
+      const startStr = prev.subscription_start || getLocalDateKey();
+      const endStr = addDaysToLocalDate(startStr, months * 30);
+      const baseRate = Math.max(0, Number(prev.base_monthly_fee) || 0);
+      const multipliedFee = Math.round(baseRate * months);
+      return {
+        ...prev,
+        plan_months: months,
+        monthly_fee: multipliedFee,
+        paid_amount: Math.max(0, multipliedFee - prev.discount),
+        subscription_end: endStr,
+      };
+    });
   };
 
   const generateRandomStudentPin = () => {
@@ -1629,6 +1800,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     ].join('-');
     const trimmedNotes = studentForm.notes.trim();
     const feeVal = Math.max(0, Number(studentForm.monthly_fee) || 0);
+    const discountVal = Math.max(0, Math.round(Number(studentForm.discount) || 0));
+    const paidVal = Math.max(0, Math.round(Number(studentForm.paid_amount) || 0));
+    const dueVal = Math.max(0, feeVal - discountVal - paidVal);
+    const paymentModeVal = (studentForm.payment_mode || 'Cash').trim() || 'Cash';
     const baseComposedNotes = trimmedNotes ? `${trimmedNotes} · Fee: ₹${feeVal}` : `Fee: ₹${feeVal}`;
 
     const trimmedPin = studentForm.student_pin.trim();
@@ -1713,17 +1888,24 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         editPaidMonths = Array.from(monthsSet);
       }
 
-      const editNotesWithFeeTags =
+      const editNotesWithFeeTags = upsertFeeBreakdownMetaTag(
         editPaidMonths.length > 0
           ? [
               finalEditNotes,
-              ...editPaidMonths.map(
-                (mKey) => `[FEE_PAID:${mKey}:${todayStr}:${feeVal}]`
-              ),
+              ...editPaidMonths.map((mKey, idx) => `[FEE_PAID:${mKey}:${todayStr}:${idx === 0 ? paidVal : 0}]`),
             ]
               .filter(Boolean)
               .join(' ')
-          : finalEditNotes;
+          : finalEditNotes,
+        {
+          totalFee: feeVal,
+          discount: discountVal,
+          paidAmount: paidVal,
+          dueAmount: dueVal,
+          paymentMode: paymentModeVal,
+          receiptType: isRenewalExtended ? 'Renewal' : 'Admission',
+        }
+      );
 
       try {
         if (nextPinToSave) {
@@ -1755,8 +1937,14 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               libraryId,
               student: updatedStudentPayload,
               monthKeys: editPaidMonths,
-              amount: feeVal,
+              amount: paidVal,
               paymentDate: todayStr,
+              totalFee: feeVal,
+              discount: discountVal,
+              paidAmount: paidVal,
+              dueAmount: dueVal,
+              paymentMode: paymentModeVal,
+              receiptType: 'Renewal',
             })
             .catch(() => []);
           if (savedFees.length > 0) {
@@ -1771,6 +1959,21 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         }
         playSound('success');
         setShowAddModal(false);
+        if (isRenewalExtended) {
+          fireDuolingoConfetti();
+          setReceiptSuccessPopup({
+            student: updatedStudentPayload,
+            title: 'Subscription Updated & Renewed!',
+            subtitle: `Seat #${cleanSeat} · ${updatedStudentPayload.shift}`,
+            receiptType: 'Renewal Receipt',
+            monthKey: editPaidMonths[0] || todayStr.slice(0, 7),
+            totalFee: feeVal,
+            discount: discountVal,
+            paidAmount: paidVal,
+            dueAmount: dueVal,
+            validTill: updatedStudentPayload.subscription_end,
+          });
+        }
         loadData();
       } catch (err: any) {
         setStudentFormError(`Error updating student: ${err.message}`);
@@ -1810,10 +2013,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       }
       const admissionPaidMonths = Array.from(admissionMonthSet);
       const feeTags = admissionPaidMonths
-        .map((mKey) => `[FEE_PAID:${mKey}:${todayStr}:${feeVal}]`)
+        .map((mKey, idx) => `[FEE_PAID:${mKey}:${todayStr}:${idx === 0 ? paidVal : 0}]`)
         .join(' ');
 
-      const finalNewNotes = `${baseComposedNotes} [JOINED:${todayStr}] ${feeTags}`.trim();
+      const finalNewNotes = upsertFeeBreakdownMetaTag(
+        `${baseComposedNotes} [JOINED:${todayStr}] ${feeTags}`.trim(),
+        {
+          totalFee: feeVal,
+          discount: discountVal,
+          paidAmount: paidVal,
+          dueAmount: dueVal,
+          paymentMode: paymentModeVal,
+          receiptType: 'Admission',
+        }
+      );
 
       const newStudent: Student = {
         id: studentId,
@@ -1835,16 +2048,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             libraryId,
             student: newStudent,
             monthKeys: admissionPaidMonths,
-            amount: feeVal,
+            amount: paidVal,
             paymentDate: todayStr,
+            totalFee: feeVal,
+            discount: discountVal,
+            paidAmount: paidVal,
+            dueAmount: dueVal,
+            paymentMode: paymentModeVal,
+            receiptType: 'Admission',
           })
           .catch(() =>
-            admissionPaidMonths.map((monthKey) => ({
+            admissionPaidMonths.map((monthKey, idx) => ({
               id: `fee_${libraryId}_${newStudent.id}_${monthKey}`,
               library_id: libraryId,
               student_id: newStudent.id,
               month_key: monthKey,
-              amount: feeVal,
+              amount: idx === 0 ? paidVal : 0,
+              total_fee: idx === 0 ? feeVal : 0,
+              discount: idx === 0 ? discountVal : 0,
+              paid_amount: idx === 0 ? paidVal : 0,
+              due_amount: idx === 0 ? dueVal : 0,
+              payment_mode: paymentModeVal,
+              receipt_type: 'Admission' as const,
               status: 'paid' as const,
               payment_date: todayStr,
             }))
@@ -1861,6 +2086,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         playSound('success');
         fireDuolingoConfetti();
         setShowAddModal(false);
+        setReceiptSuccessPopup({
+          student: newStudent,
+          title: 'Seat Assigned Successfully!',
+          subtitle: `Seat #${cleanSeat} · ${newStudent.shift}`,
+          receiptType: 'Admission Receipt',
+          monthKey: admissionPaidMonths[0] || todayStr.slice(0, 7),
+          totalFee: feeVal,
+          discount: discountVal,
+          paidAmount: paidVal,
+          dueAmount: dueVal,
+          validTill: newStudent.subscription_end,
+        });
         loadData();
       } catch (err: any) {
         setStudentFormError(`Error adding student: ${err.message}`);
@@ -1868,7 +2105,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   };
 
-  const computeRenewalDates = (student: Student, months: number) => {
+  const computeRenewalDates = (student: Student, months: number, customStartStr?: string) => {
     const today = new Date();
     const todayStr = [
       today.getFullYear(),
@@ -1877,7 +2114,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     ].join('-');
     const currentEnd = student.subscription_end || todayStr;
     const isStillActiveOrToday = currentEnd >= todayStr;
-    const baseStr = isStillActiveOrToday ? currentEnd : todayStr;
+    const baseStr = customStartStr && !isStillActiveOrToday
+      ? customStartStr
+      : isStillActiveOrToday
+      ? currentEnd
+      : todayStr;
     const [y, m, d] = baseStr.split('-').map((n) => parseInt(n, 10));
     const baseDate = y && m && d ? new Date(y, m - 1, d) : new Date();
     baseDate.setDate(baseDate.getDate() + months * 30);
@@ -1886,7 +2127,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       String(baseDate.getMonth() + 1).padStart(2, '0'),
       String(baseDate.getDate()).padStart(2, '0'),
     ].join('-');
-    const nextStartStr = isStillActiveOrToday ? (student.subscription_start || todayStr) : todayStr;
+    const nextStartStr =
+      customStartStr || (isStillActiveOrToday ? student.subscription_start || todayStr : todayStr);
     return { nextStartStr, nextEndStr };
   };
 
@@ -1899,7 +2141,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
     const rawNotes = student.notes || '';
     const feeMatch = rawNotes.match(/Fee:\s*₹(\d+)/i);
-    const parsedFee = feeMatch ? Number(feeMatch[1]) : getShiftFeeByString(student.shift);
+    const prevMeta = parseFeeBreakdownMeta(rawNotes);
+    const shiftMonthlyFee = getShiftFeeByString(student.shift);
+    const parsedFee = feeMatch ? Number(feeMatch[1]) : shiftMonthlyFee;
+    const wasMultiMonthTotal =
+      shiftMonthlyFee > 0 && [2, 3, 6, 12].some((m) => shiftMonthlyFee * m === parsedFee);
+    const unitMonthlyFee = wasMultiMonthTotal ? shiftMonthlyFee : parsedFee || shiftMonthlyFee;
     const cleanNotes = stripSystemNoteTags(rawNotes);
     const { nextStartStr, nextEndStr } = computeRenewalDates(student, 1);
 
@@ -1907,7 +2154,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       plan_months: 1,
       shift: student.shift,
       seat_number: normalizeSeatLabel(student.seat_number),
-      monthly_fee: parsedFee,
+      base_monthly_fee: unitMonthlyFee,
+      monthly_fee: unitMonthlyFee,
+      discount: 0,
+      paid_amount: unitMonthlyFee,
+      payment_mode: prevMeta?.paymentMode || 'Cash',
       subscription_start: nextStartStr,
       subscription_end: nextEndStr,
       notes: cleanNotes,
@@ -1938,12 +2189,19 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       ? currentSeatNorm
       : localFreeSeats[0] || '';
 
-    setRenewForm((prev) => ({
-      ...prev,
-      shift: newShift,
-      seat_number: initialNextSeat,
-      monthly_fee: nextFee > 0 ? nextFee : prev.monthly_fee,
-    }));
+    setRenewForm((prev) => {
+      const unitFee = nextFee > 0 ? nextFee : prev.base_monthly_fee;
+      const months = Math.max(1, prev.plan_months || 1);
+      const multipliedFee = Math.round(unitFee * months);
+      return {
+        ...prev,
+        shift: newShift,
+        seat_number: initialNextSeat,
+        base_monthly_fee: unitFee,
+        monthly_fee: multipliedFee,
+        paid_amount: Math.max(0, multipliedFee - prev.discount),
+      };
+    });
 
     setCheckingSeatAvailability(true);
     try {
@@ -1969,14 +2227,24 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
   const applyRenewDurationMonths = (months: number) => {
     if (!renewStudentTarget) return;
-    const { nextStartStr, nextEndStr } = computeRenewalDates(renewStudentTarget, months);
-    setRenewForm((prev) => ({
-      ...prev,
-      plan_months: months,
-      subscription_start: nextStartStr,
-      subscription_end: nextEndStr,
-    }));
     playSound('pop');
+    setRenewForm((prev) => {
+      const { nextStartStr, nextEndStr } = computeRenewalDates(
+        renewStudentTarget,
+        months,
+        prev.subscription_start || undefined
+      );
+      const baseRate = Math.max(0, Number(prev.base_monthly_fee) || 0);
+      const multipliedFee = Math.round(baseRate * months);
+      return {
+        ...prev,
+        plan_months: months,
+        monthly_fee: multipliedFee,
+        paid_amount: Math.max(0, multipliedFee - prev.discount),
+        subscription_start: nextStartStr,
+        subscription_end: nextEndStr,
+      };
+    });
   };
 
   const handleConfirmRenewal = async (e: React.FormEvent) => {
@@ -2031,6 +2299,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       ].join('-');
       const trimmedNotes = renewForm.notes.trim();
       const feeVal = Math.max(0, Number(renewForm.monthly_fee) || 0);
+      const discountVal = Math.max(0, Math.round(Number(renewForm.discount) || 0));
+      const paidVal = Math.max(0, Math.round(Number(renewForm.paid_amount) || 0));
+      const dueVal = Math.max(0, feeVal - discountVal - paidVal);
+      const paymentModeVal = (renewForm.payment_mode || 'Cash').trim() || 'Cash';
       const baseComposedNotes = trimmedNotes ? `${trimmedNotes} · Fee: ₹${feeVal}` : `Fee: ₹${feeVal}`;
 
       const preservedSystemTags = (
@@ -2079,8 +2351,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         safety += 1;
       }
       if (isStillActive && prevEndStr.slice(0, 7) === todayMonthKey && !alreadyPaidMonths.has(todayMonthKey)) {
-        // Active student expiring later this month who didn't have a Paid row yet:
-        // cover this month AND the upcoming renewed months starting next month
         cursor = shiftMonth(todayMonthKey, 1);
       }
       for (let i = 0; i < planMonths; i++) {
@@ -2093,17 +2363,27 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         return !match || !renewMonthSet.has(match[1]);
       });
       const newFeeTags = renewedPaidMonths.map(
-        (mKey) => `[FEE_PAID:${mKey}:${todayStr}:${feeVal}]`
+        (mKey, idx) => `[FEE_PAID:${mKey}:${todayStr}:${idx === 0 ? paidVal : 0}]`
       );
 
-      const finalRenewNotes = [
-        baseComposedNotes,
-        ...filteredExistingTags,
-        ...newFeeTags,
-        `[RENEWED:${todayStr}]`,
-      ]
-        .filter(Boolean)
-        .join(' ');
+      const finalRenewNotes = upsertFeeBreakdownMetaTag(
+        [
+          baseComposedNotes,
+          ...filteredExistingTags,
+          ...newFeeTags,
+          `[RENEWED:${todayStr}]`,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        {
+          totalFee: feeVal,
+          discount: discountVal,
+          paidAmount: paidVal,
+          dueAmount: dueVal,
+          paymentMode: paymentModeVal,
+          receiptType: 'Renewal',
+        }
+      );
 
       const updatedStudentObj: Student = {
         ...renewStudentTarget,
@@ -2130,16 +2410,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           libraryId,
           student: updatedStudentObj,
           monthKeys: renewedPaidMonths,
-          amount: feeVal,
+          amount: paidVal,
           paymentDate: todayStr,
+          totalFee: feeVal,
+          discount: discountVal,
+          paidAmount: paidVal,
+          dueAmount: dueVal,
+          paymentMode: paymentModeVal,
+          receiptType: 'Renewal',
         })
         .catch(() =>
-          renewedPaidMonths.map((monthKey) => ({
+          renewedPaidMonths.map((monthKey, idx) => ({
             id: `fee_${libraryId}_${renewStudentTarget.id}_${monthKey}`,
             library_id: libraryId,
             student_id: renewStudentTarget.id,
             month_key: monthKey,
-            amount: feeVal,
+            amount: idx === 0 ? paidVal : 0,
+            total_fee: idx === 0 ? feeVal : 0,
+            discount: idx === 0 ? discountVal : 0,
+            paid_amount: idx === 0 ? paidVal : 0,
+            due_amount: idx === 0 ? dueVal : 0,
+            payment_mode: paymentModeVal,
+            receipt_type: 'Renewal' as const,
             status: 'paid' as const,
             payment_date: todayStr,
           }))
@@ -2153,12 +2445,22 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         ]);
       }
 
-      const renewedName = renewStudentTarget.name;
       const renewedTill = renewForm.subscription_end;
       playSound('success');
       fireDuolingoConfetti();
       setRenewStudentTarget(null);
-      setRenewSuccessToast({ studentName: renewedName, validTill: renewedTill });
+      setReceiptSuccessPopup({
+        student: updatedStudentObj,
+        title: 'Subscription Renewed!',
+        subtitle: `Seat #${cleanSeat} · ${renewForm.shift}`,
+        receiptType: 'Renewal Receipt',
+        monthKey: renewedPaidMonths[0] || todayStr.slice(0, 7),
+        totalFee: feeVal,
+        discount: discountVal,
+        paidAmount: paidVal,
+        dueAmount: dueVal,
+        validTill: renewedTill,
+      });
       loadData();
     } catch (err: any) {
       setRenewFormError(`Error renewing subscription: ${err.message}`);
@@ -2167,11 +2469,111 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   };
 
-  useEffect(() => {
-    if (!renewSuccessToast) return;
-    const timer = window.setTimeout(() => setRenewSuccessToast(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [renewSuccessToast]);
+  const openPayDueModal = (params: {
+    student: Student;
+    monthKey: string;
+    totalFee: number;
+    discount: number;
+    previousPaid: number;
+    remainingDue: number;
+    paymentMode?: string;
+    receiptType?: 'Admission' | 'Renewal';
+  }) => {
+    playSound('pop');
+    setPayDueError(null);
+    setPayDueTarget({
+      student: params.student,
+      monthKey: params.monthKey,
+      totalFee: params.totalFee,
+      discount: params.discount,
+      previousPaid: params.previousPaid,
+      remainingDue: params.remainingDue,
+      receiptType: params.receiptType || 'Admission',
+    });
+    setPayDueAmountInput(params.remainingDue);
+    setPayDueMode(params.paymentMode || 'Cash');
+  };
+
+  const handleConfirmPayDue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payDueTarget) return;
+    setPayDueError(null);
+    const collecting = Math.max(0, Math.round(Number(payDueAmountInput) || 0));
+    if (collecting <= 0) {
+      setPayDueError('Please enter a payment amount greater than ₹0.');
+      return;
+    }
+
+    setSavingPayDue(true);
+    try {
+      const todayIso = getLocalDateKey();
+      const { updatedStudent, savedPayment } = await dataService.clearStudentDueBalance({
+        libraryId,
+        student: payDueTarget.student,
+        monthKey: payDueTarget.monthKey,
+        totalFee: payDueTarget.totalFee,
+        discount: payDueTarget.discount,
+        previousPaid: payDueTarget.previousPaid,
+        collectingNow: collecting,
+        paymentMode: payDueMode,
+        paymentDate: todayIso,
+        receiptType: payDueTarget.receiptType,
+      });
+
+      const newPaidTotal = payDueTarget.previousPaid + collecting;
+      const newDueRemaining = Math.max(
+        0,
+        payDueTarget.totalFee - payDueTarget.discount - newPaidTotal
+      );
+
+      setStudents((prev) =>
+        prev.map((s) => (s.id === updatedStudent.id ? updatedStudent : s))
+      );
+      setFeePayments((prev) => [
+        savedPayment,
+        ...prev
+          .filter(
+            (f) =>
+              !(
+                f.student_id === updatedStudent.id &&
+                f.month_key === payDueTarget.monthKey
+              )
+          )
+          .map((f) =>
+            f.student_id === updatedStudent.id && newDueRemaining === 0
+              ? { ...f, due_amount: 0 }
+              : f
+          ),
+      ]);
+
+      playSound('success');
+      fireDuolingoConfetti();
+      const targetSnapshot = payDueTarget;
+      setPayDueTarget(null);
+      setReceiptSuccessPopup({
+        student: updatedStudent,
+        title:
+          newDueRemaining === 0
+            ? 'Balance Cleared & Paid!'
+            : 'Partial Due Recorded!',
+        subtitle: `Seat #${normalizeSeatLabel(updatedStudent.seat_number)} · Collected ₹${collecting.toLocaleString('en-IN')}`,
+        receiptType:
+          targetSnapshot.receiptType === 'Renewal'
+            ? 'Renewal Receipt'
+            : 'Admission Receipt',
+        monthKey: targetSnapshot.monthKey,
+        totalFee: targetSnapshot.totalFee,
+        discount: targetSnapshot.discount,
+        paidAmount: newPaidTotal,
+        dueAmount: newDueRemaining,
+        validTill: updatedStudent.subscription_end,
+      });
+    } catch (err: any) {
+      setPayDueError(err?.message || 'Could not record due payment.');
+    } finally {
+      setSavingPayDue(false);
+    }
+  };
 
   useEffect(() => {
     if (!exitSuccessToast) return;
@@ -2752,6 +3154,25 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       const isExp = daysLeft < 0;
                       const blankWaUrl = generateWhatsAppBlankChatUrl(st.phone);
                       const callUrl = generatePhoneCallUrl(st.phone);
+                      const stMeta = parseFeeBreakdownMeta(st.notes);
+                      const stDuePayment = feePayments.find(
+                        (fp) => fp.student_id === st.id && (fp.due_amount ?? 0) > 0
+                      );
+                      const stDueAmount = Math.max(
+                        0,
+                        Number(stDuePayment?.due_amount ?? stMeta?.dueAmount ?? 0) || 0
+                      );
+                      const stDueMonth =
+                        stDuePayment?.month_key ||
+                        feePayments.find((fp) => fp.student_id === st.id)?.month_key ||
+                        getLocalDateKey().slice(0, 7);
+                      const stTotalFee =
+                        stDuePayment?.total_fee ?? stMeta?.totalFee ?? getShiftFeeByString(st.shift);
+                      const stDiscount = stDuePayment?.discount ?? stMeta?.discount ?? 0;
+                      const stPrevPaid =
+                        stDuePayment?.paid_amount ??
+                        stMeta?.paidAmount ??
+                        Math.max(0, stTotalFee - stDiscount - stDueAmount);
 
                       return (
                         <div
@@ -2767,8 +3188,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                             }
                             className="min-w-0 flex-1 text-left cursor-pointer group"
                           >
-                            <div className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#1899d6] truncate leading-tight">
-                              {st.name}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#1899d6] truncate leading-tight">
+                                {st.name}
+                              </span>
+                              {stDueAmount > 0 && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-red-100 border border-red-200 text-[#E53935] text-[9.5px] font-black tabular-nums shrink-0">
+                                  Due ₹{stDueAmount.toLocaleString('en-IN')}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
                               <span className="font-mono font-black text-[#1899d6]">
@@ -2798,6 +3226,32 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           </button>
 
                           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                            {stDueAmount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openPayDueModal({
+                                    student: st,
+                                    monthKey: stDueMonth,
+                                    totalFee: stTotalFee,
+                                    discount: stDiscount,
+                                    previousPaid: stPrevPaid,
+                                    remainingDue: stDueAmount,
+                                    paymentMode: stDuePayment?.payment_mode || stMeta?.paymentMode || 'Cash',
+                                    receiptType:
+                                      stDuePayment?.receipt_type === 'Renewal' ||
+                                      stMeta?.receiptType === 'Renewal'
+                                        ? 'Renewal'
+                                        : 'Admission',
+                                  })
+                                }
+                                className="px-2 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[2px] text-white text-[10px] font-black flex items-center justify-center gap-1 cursor-pointer min-h-[34px] whitespace-nowrap"
+                                title={`Clear due balance ₹${stDueAmount} for ${st.name}`}
+                              >
+                                <IndianRupee className="w-3 h-3" />
+                                <span>Pay Due</span>
+                              </button>
+                            )}
                             <a
                               href={callUrl}
                               className="p-1.5 rounded-xl duo-btn-blue flex items-center justify-center cursor-pointer min-h-[34px] min-w-[32px] sm:min-w-[34px]"
@@ -2807,15 +3261,26 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                               <Phone className="w-3.5 h-3.5" />
                             </a>
                             <a
-                              href={blankWaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                              {...getWhatsAppLinkProps(blankWaUrl)}
                               className="p-1.5 rounded-xl duo-btn-green flex items-center justify-center cursor-pointer min-h-[34px] min-w-[32px] sm:min-w-[34px]"
                               title={`WhatsApp ${st.name}`}
                               aria-label={`WhatsApp ${st.name}`}
                             >
                               <MessageCircle className="w-3.5 h-3.5 fill-white" />
                             </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playSound('pop');
+                                setReceiptTarget({ student: st });
+                              }}
+                              className="p-1 bg-transparent border-0 shadow-none text-emerald-600 hover:text-emerald-700 active:scale-95 transition-transform cursor-pointer flex items-center justify-center shrink-0"
+                              title={`Fee & Receipt for ${st.name}`}
+                              aria-label={`Fee & Receipt for ${st.name}`}
+                            >
+                              <IndianRupee className="w-4 h-4 stroke-[2.5]" />
+                            </button>
+
                             <button
                               type="button"
                               onClick={() => handleEditClick(st)}
@@ -4303,19 +4768,104 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             })
             .map((student) => {
               const payment = paymentByStudentId.get(student.id);
-              const isPaid = payment?.status === 'paid';
+              const meta = parseFeeBreakdownMeta(student.notes);
               const baseFee = getStudentFeeAmount(student);
-              const amount =
-                isPaid && payment && payment.amount > 0 ? payment.amount : baseFee;
+              const isPrepaidFollowup =
+                payment?.status === 'paid' &&
+                payment.amount === 0 &&
+                (payment.total_fee ?? 0) === 0 &&
+                (payment.due_amount ?? 0) === 0;
+
+              let totalFee = baseFee;
+              let discount = 0;
+              let paidAmount = 0;
+              let dueAmount = baseFee;
+              let paymentMode = meta?.paymentMode || 'Cash';
+              let receiptType: 'Admission' | 'Renewal' =
+                meta?.receiptType === 'Renewal' ? 'Renewal' : 'Admission';
+
+              if (isPrepaidFollowup) {
+                totalFee = 0;
+                discount = 0;
+                paidAmount = 0;
+                dueAmount = 0;
+                paymentMode = payment?.payment_mode || paymentMode;
+                receiptType = payment?.receipt_type === 'Renewal' ? 'Renewal' : receiptType;
+              } else if (payment) {
+                totalFee =
+                  payment.total_fee ??
+                  (meta && meta.paidAmount === payment.amount ? meta.totalFee : undefined) ??
+                  (payment.amount > 0 ? payment.amount : baseFee);
+                discount =
+                  payment.discount ??
+                  (meta && meta.paidAmount === payment.amount ? meta.discount : 0) ??
+                  0;
+                paidAmount =
+                  payment.status === 'paid'
+                    ? payment.paid_amount ?? payment.amount ?? 0
+                    : 0;
+                dueAmount =
+                  payment.due_amount !== undefined && payment.due_amount !== null
+                    ? Math.max(0, Number(payment.due_amount) || 0)
+                    : payment.status === 'paid'
+                    ? Math.max(0, totalFee - discount - paidAmount)
+                    : Math.max(0, totalFee - discount);
+                paymentMode = payment.payment_mode || paymentMode;
+                receiptType = payment.receipt_type === 'Renewal' ? 'Renewal' : receiptType;
+              } else if (meta && (student.subscription_start || '').slice(0, 7) === feeMonth) {
+                totalFee = meta.totalFee;
+                discount = meta.discount;
+                paidAmount = meta.paidAmount;
+                dueAmount = meta.dueAmount;
+              }
+
+              const hasDue = dueAmount > 0 || payment?.status !== 'paid';
+              const isPartialPaid = payment?.status === 'paid' && dueAmount > 0;
+              const isFullyPaid = !hasDue;
+              const daysLeft = calculateDaysRemaining(student.subscription_end);
+              const isUpcomingRenewal = !isStudentExited(student) && daysLeft <= 5;
+              const paymentDate =
+                payment?.status === 'paid' || paidAmount > 0 ? payment?.payment_date || null : null;
+              const updatedAt =
+                payment?.updated_at || payment?.created_at || payment?.payment_date || '';
+
               return {
                 student,
-                status: (isPaid ? 'paid' : 'due') as 'paid' | 'due',
-                amount,
-                paymentDate: isPaid ? payment?.payment_date || null : null,
+                status: (hasDue ? 'due' : 'paid') as 'paid' | 'due',
+                hasDue,
+                isFullyPaid,
+                isPartialPaid,
+                isPrepaidFollowup,
+                isUpcomingRenewal,
+                daysLeft,
+                totalFee,
+                discount,
+                paidAmount,
+                dueAmount,
+                paymentMode,
+                receiptType,
+                paymentDate,
+                updatedAt,
               };
-            })
+            });
+
+          const collectedRevenue = monthlyEntries.reduce((sum, e) => sum + e.paidAmount, 0);
+          const pendingDueFees = monthlyEntries.reduce((sum, e) => sum + e.dueAmount, 0);
+          const totalExpected = collectedRevenue + pendingDueFees;
+
+          const paidCount = monthlyEntries.filter((e) => e.status === 'paid').length;
+          const dueCount = monthlyEntries.filter((e) => e.status === 'due').length;
+
+          const duesAndRenewalsEntries = monthlyEntries
+            .filter((entry) => !isStudentExited(entry.student) && (entry.hasDue || entry.isUpcomingRenewal))
             .sort((a, b) => {
-              if (a.status !== b.status) return a.status === 'due' ? -1 : 1;
+              if (a.hasDue !== b.hasDue) return a.hasDue ? -1 : 1;
+              if (a.hasDue && b.hasDue && a.dueAmount !== b.dueAmount) {
+                return b.dueAmount - a.dueAmount;
+              }
+              if (a.isUpcomingRenewal && b.isUpcomingRenewal && a.daysLeft !== b.daysLeft) {
+                return a.daysLeft - b.daysLeft;
+              }
               return normalizeSeatLabel(a.student.seat_number).localeCompare(
                 normalizeSeatLabel(b.student.seat_number),
                 undefined,
@@ -4323,72 +4873,108 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               );
             });
 
-          const collectedRevenue = monthlyEntries
-            .filter((e) => e.status === 'paid')
-            .reduce((sum, e) => sum + e.amount, 0);
-          const pendingDueFees = monthlyEntries
-            .filter((e) => e.status === 'due')
-            .reduce((sum, e) => sum + e.amount, 0);
-          const totalExpected = collectedRevenue + pendingDueFees;
-
-          const paidCount = monthlyEntries.filter((e) => e.status === 'paid').length;
-          const dueCount = monthlyEntries.filter((e) => e.status === 'due').length;
-
-          const visibleEntries = monthlyEntries.filter((entry) => {
-            if (feeFilter === 'all') return true;
-            return entry.status === feeFilter;
-          });
+          const historyEntries = monthlyEntries
+            .filter(
+              (entry) =>
+                entry.paidAmount > 0 ||
+                entry.isPrepaidFollowup ||
+                (entry.status === 'paid' && Boolean(entry.paymentDate))
+            )
+            .sort((a, b) => {
+              const dateA = a.paymentDate || '';
+              const dateB = b.paymentDate || '';
+              if (dateA !== dateB) return dateB.localeCompare(dateA);
+              const tsA = new Date(a.updatedAt || 0).getTime();
+              const tsB = new Date(b.updatedAt || 0).getTime();
+              if (tsA !== tsB) return tsB - tsA;
+              return normalizeSeatLabel(a.student.seat_number).localeCompare(
+                normalizeSeatLabel(b.student.seat_number),
+                undefined,
+                { numeric: true }
+              );
+            });
 
           const selectedMonthLabel = formatMonthYearLabel(feeMonth);
 
-          const handleMarkStudentFeePaid = async (student: Student, amount: number) => {
-            setFeeActionError(null);
-            setMarkingPaidStudentId(student.id);
-            const todayIso = getLocalDateKey();
-            try {
-              const saved = await dataService.markFeePaymentPaid({
-                libraryId,
-                student,
-                monthKey: feeMonth,
-                amount,
-                paymentDate: todayIso,
-              });
-              setFeePayments((prev) => [
-                saved,
-                ...prev.filter(
-                  (f) => !(f.student_id === student.id && f.month_key === feeMonth)
-                ),
-              ]);
-              playSound('success');
-              fireDuolingoConfetti();
-            } catch (err: any) {
-              setFeeActionError(err?.message || 'Could not update fee payment status.');
-            } finally {
-              setMarkingPaidStudentId(null);
-            }
-          };
-
           return (
             <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-              {/* Top Bar with Month-Year Selector */}
+              {/* Top Bar with Month-Year Selector + Bulk A4 Batch Export */}
               <div className="bg-white p-2.5 sm:px-4 sm:py-3 duo-card flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <div className="w-8 h-8 rounded-xl bg-emerald-500 text-white flex items-center justify-center border-b-2 border-emerald-700 shrink-0">
                     <IndianRupee className="w-4 h-4 stroke-[2.6]" />
                   </div>
                   <div className="min-w-0">
-                    <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] leading-tight truncate">
-                      Fees Management
-                    </h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] leading-tight truncate">
+                        Fees &amp; Revenue
+                      </h2>
+                      {feeSyncing && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-600">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Syncing
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[10px] sm:text-xs font-semibold text-slate-500 truncate">
-                      {monthlyEntries.length} student{monthlyEntries.length === 1 ? '' : 's'} ·{' '}
+                      {duesAndRenewalsEntries.length} pending/renewal · {historyEntries.length} paid ·{' '}
                       {selectedMonthLabel}
                     </p>
                   </div>
                 </div>
 
-                {/* Month-Year Selector */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                {/* Month-Year Selector + Monthly Revenue PDF + 4-in-1 A4 Batch Print */}
+                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!library) return;
+                      playSound('pop');
+                      downloadMonthlyRevenuePdf({
+                        library,
+                        monthLabel: selectedMonthLabel,
+                        monthKey: feeMonth,
+                        rows: monthlyEntries.map((entry) => ({
+                          studentName: entry.student.name,
+                          phone: entry.student.phone,
+                          seatNumber: entry.student.seat_number,
+                          shift: entry.student.shift,
+                          startDate: entry.student.subscription_start,
+                          endDate: entry.student.subscription_end,
+                          totalFee: entry.totalFee,
+                          discount: entry.discount,
+                          paidAmount: entry.paidAmount,
+                          dueAmount: entry.dueAmount,
+                          isPrepaidFollowup: entry.isPrepaidFollowup,
+                          isExited: isStudentExited(entry.student),
+                        })),
+                        totalExpectedRevenue: totalExpected,
+                        totalCollectedRevenue: collectedRevenue,
+                        totalPendingDues: pendingDueFees,
+                      });
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[2px] text-white text-[11px] font-black flex items-center gap-1.5 cursor-pointer min-h-[34px] transition-all"
+                    title={`Download Monthly Revenue PDF for ${selectedMonthLabel}`}
+                  >
+                    <FileDown className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Download Monthly Revenue PDF</span>
+                    <span className="sm:hidden">Revenue PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSound('pop');
+                      setShowBulkReceiptModal(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black flex items-center gap-1.5 cursor-pointer min-h-[34px]"
+                    title="Export or Print 4-in-1 A4 Receipts Batch"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Print / Export A4 Batch</span>
+                    <span className="sm:hidden">A4 Batch</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -4475,41 +5061,40 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Filter Pills: All, Due, Paid */}
-              <div className="flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-1.5">
-                  {(
-                    [
-                      { id: 'all', label: 'All', count: monthlyEntries.length },
-                      { id: 'due', label: 'Due', count: dueCount },
-                      { id: 'paid', label: 'Paid', count: paidCount },
-                    ] as const
-                  ).map((pill) => {
-                    const active = feeFilter === pill.id;
-                    const activeClass =
-                      pill.id === 'paid'
-                        ? 'bg-emerald-600 text-white border-emerald-700'
-                        : pill.id === 'due'
-                        ? 'bg-[#E53935] text-white border-[#B71C1C]'
-                        : 'bg-[#1cb0f6] text-white border-[#1899d6]';
-                    return (
-                      <button
-                        key={pill.id}
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setFeeFilter(pill.id);
-                        }}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-black border-2 transition-all cursor-pointer tabular-nums ${
-                          active
-                            ? activeClass
-                            : 'bg-white text-slate-600 border-[#e5e5e5] hover:bg-slate-50'
-                        }`}
-                      >
-                        {pill.label} ({pill.count})
-                      </button>
-                    );
-                  })}
+              {/* View Tabs: Dues & Renewals (Default) vs History */}
+              <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">
+                <div className="inline-flex items-center gap-1.5 bg-slate-100 p-1 rounded-2xl border border-[#e5e5e5]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSound('pop');
+                      setFeeTab('dues_renewals');
+                    }}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer tabular-nums flex items-center gap-1.5 ${
+                      feeTab === 'dues_renewals'
+                        ? 'bg-[#E53935] text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    <span>Dues &amp; Renewals ({duesAndRenewalsEntries.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSound('pop');
+                      setFeeTab('history');
+                    }}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer tabular-nums flex items-center gap-1.5 ${
+                      feeTab === 'history'
+                        ? 'bg-slate-900 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>History ({historyEntries.length})</span>
+                  </button>
                 </div>
 
                 {feeActionError && (
@@ -4519,48 +5104,233 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 )}
               </div>
 
-              {/* Scrollable Monthly Student Fees List */}
+              {/* Scrollable Main List: Dues & Renewals OR Payment History */}
               <div className="bg-white duo-card flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
-                {visibleEntries.length === 0 ? (
+                {feeTab === 'dues_renewals' ? (
+                  duesAndRenewalsEntries.length === 0 ? (
+                    <div className="h-full min-h-[180px] flex flex-col items-center justify-center p-6 text-center">
+                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center mb-2">
+                        <CheckCircle2 className="w-6 h-6" />
+                      </div>
+                      <p className="font-display text-sm font-black text-slate-800">
+                        All Clear for {selectedMonthLabel}!
+                      </p>
+                      <p className="text-xs font-semibold text-slate-500 mt-0.5 max-w-xs">
+                        No students have pending fee dues or upcoming renewals right now. Check the
+                        History tab to view completed payments.
+                      </p>
+                    </div>
+                  ) : (
+                    duesAndRenewalsEntries.map(
+                      ({
+                        student,
+                        hasDue,
+                        isPartialPaid,
+                        isUpcomingRenewal,
+                        daysLeft,
+                        totalFee,
+                        discount,
+                        paidAmount,
+                        dueAmount,
+                        paymentMode,
+                        receiptType,
+                      }) => {
+                        const cleanSeat = normalizeSeatLabel(student.seat_number);
+                        const renewalLabel =
+                          daysLeft < 0
+                            ? `Expired ${Math.abs(daysLeft)}d ago`
+                            : daysLeft === 0
+                            ? 'Expires Today'
+                            : `Renews in ${daysLeft}d`;
+
+                        const whatsappRemindUrl = hasDue
+                          ? generateWhatsAppFeeReminderUrl(
+                              student.phone,
+                              student.name,
+                              library?.name || 'Study Library',
+                              cleanSeat,
+                              selectedMonthLabel,
+                              dueAmount > 0 ? dueAmount : totalFee,
+                              student.shift
+                            )
+                          : generateWhatsAppReminderUrl(
+                              student.phone,
+                              student.name,
+                              library?.name || 'Study Library',
+                              cleanSeat,
+                              student.subscription_end,
+                              daysLeft,
+                              studentPinMap[student.id] || student.student_pin
+                            );
+
+                        return (
+                          <div
+                            key={student.id}
+                            className="p-3 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 transition-colors"
+                          >
+                            <div className="flex items-start sm:items-center justify-between gap-2 min-w-0 flex-1">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
+                                    {student.name}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 text-[10px] sm:text-xs font-black tabular-nums shrink-0">
+                                    Seat #{cleanSeat}
+                                  </span>
+                                  {hasDue && (
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide shrink-0 ${
+                                        isPartialPaid
+                                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                          : 'bg-red-100 text-[#E53935] border border-red-200'
+                                      }`}
+                                    >
+                                      {isPartialPaid
+                                        ? `Partial · Due ₹${dueAmount.toLocaleString('en-IN')}`
+                                        : 'Fee Due'}
+                                    </span>
+                                  )}
+                                  {isUpcomingRenewal && (
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide shrink-0 ${
+                                        daysLeft < 0
+                                          ? 'bg-red-100 text-[#E53935] border border-red-200'
+                                          : 'bg-amber-100 text-amber-800 border border-amber-300'
+                                      }`}
+                                    >
+                                      {renewalLabel}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-semibold text-slate-500 mt-1">
+                                  <span className="truncate max-w-[200px] sm:max-w-[260px]">
+                                    {student.shift}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">
+                                    Valid till {formatFriendlyDate(student.subscription_end)}
+                                  </span>
+                                  {isPartialPaid && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="tabular-nums font-bold text-slate-700">
+                                        Paid ₹{paidAmount.toLocaleString('en-IN')} of ₹
+                                        {Math.max(0, totalFee - discount).toLocaleString('en-IN')}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0">
+                                {hasDue ? (
+                                  <>
+                                    <div className="font-display text-base sm:text-lg font-black text-[#E53935] tabular-nums">
+                                      ₹{dueAmount.toLocaleString('en-IN')}
+                                    </div>
+                                    <div className="text-[10px] font-bold text-slate-400">
+                                      {isPartialPaid ? 'Balance Due' : selectedMonthLabel}
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    <div className="font-display text-sm sm:text-base font-black text-amber-700 tabular-nums">
+                                      ₹{getShiftFeeByString(student.shift).toLocaleString('en-IN')}/mo
+                                    </div>
+                                    <div className="text-[10px] font-bold text-amber-600">
+                                      Renewal Due
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Quick Actions (No individual receipt button here) */}
+                            <div className="flex items-center gap-2 shrink-0 sm:pl-2 flex-wrap">
+                              {hasDue && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openPayDueModal({
+                                      student,
+                                      monthKey: feeMonth,
+                                      totalFee,
+                                      discount,
+                                      previousPaid: paidAmount,
+                                      remainingDue: dueAmount,
+                                      paymentMode,
+                                      receiptType,
+                                    })
+                                  }
+                                  className="flex-1 sm:flex-none px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[3px] text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all min-h-[34px] whitespace-nowrap"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>{isPartialPaid ? 'Clear Balance' : 'Pay Due'}</span>
+                                </button>
+                              )}
+
+                              {isUpcomingRenewal && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenRenewModal(student)}
+                                  className="flex-1 sm:flex-none px-3 py-1.5 rounded-xl duo-btn-blue text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer min-h-[34px] whitespace-nowrap"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  <span>Renew</span>
+                                </button>
+                              )}
+
+                              <a
+                                {...getWhatsAppLinkProps(whatsappRemindUrl)}
+                                onClick={() => playSound('pop')}
+                                className="flex-1 sm:flex-none px-3 py-1.5 rounded-xl bg-[#25d366]/12 hover:bg-[#25d366]/20 border border-[#25d366]/40 text-[#075e54] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors min-h-[34px] whitespace-nowrap"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5 text-[#16a34a]" />
+                                <span>WhatsApp Remind</span>
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      }
+                    )
+                  )
+                ) : historyEntries.length === 0 ? (
                   <div className="h-full min-h-[180px] flex flex-col items-center justify-center p-6 text-center">
                     <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-2">
-                      <IndianRupee className="w-6 h-6" />
+                      <Clock className="w-6 h-6" />
                     </div>
                     <p className="font-display text-sm font-black text-slate-700">
-                      {monthlyEntries.length === 0
-                        ? `No Students Active in ${selectedMonthLabel}`
-                        : `No ${feeFilter === 'due' ? 'Due' : feeFilter === 'paid' ? 'Paid' : ''} Records`}
+                      No Payment History in {selectedMonthLabel}
                     </p>
                     <p className="text-xs font-semibold text-slate-400 mt-0.5 max-w-xs">
-                      {monthlyEntries.length === 0
-                        ? 'Select another month above or add students to track monthly fees.'
-                        : 'Try switching the filter pill above to see other students.'}
+                      Completed fee payments for {selectedMonthLabel} will appear here with paid
+                      amounts and payment dates.
                     </p>
                   </div>
                 ) : (
-                  visibleEntries.map(({ student, status, amount, paymentDate }) => {
-                    const cleanSeat = normalizeSeatLabel(student.seat_number);
-                    const isPaid = status === 'paid';
-                    const isSavingThis = markingPaidStudentId === student.id;
-                    const whatsappRemindUrl = generateWhatsAppFeeReminderUrl(
-                      student.phone,
-                      student.name,
-                      library?.name || 'Study Library',
-                      cleanSeat,
-                      selectedMonthLabel,
-                      amount,
-                      student.shift
-                    );
+                  historyEntries.map(
+                    ({
+                      student,
+                      isPartialPaid,
+                      isPrepaidFollowup,
+                      discount,
+                      paidAmount,
+                      dueAmount,
+                      paymentMode,
+                      receiptType,
+                      paymentDate,
+                    }) => {
+                      const cleanSeat = normalizeSeatLabel(student.seat_number);
+                      const exited = isStudentExited(student);
 
-                    return (
-                      <div
-                        key={student.id}
-                        className="p-3 sm:px-4 sm:py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 transition-colors"
-                      >
-                        {/* Student Core Info */}
-                        <div className="flex items-start sm:items-center justify-between gap-2 min-w-0 flex-1">
+                      return (
+                        <div
+                          key={`${student.id}-history`}
+                          className="p-3 sm:px-4 sm:py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                        >
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
                                 {student.name}
                               </span>
@@ -4569,70 +5339,74 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                               </span>
                               <span
                                 className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide shrink-0 ${
-                                  isPaid
-                                    ? 'bg-emerald-100 text-emerald-700 border border-emerald-200'
-                                    : 'bg-red-100 text-[#E53935] border border-red-200'
+                                  isPartialPaid
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                    : 'bg-emerald-100 text-emerald-700 border border-emerald-200'
                                 }`}
                               >
-                                {isPaid ? 'Paid' : 'Due'}
+                                {isPrepaidFollowup
+                                  ? 'Paid · Multi-Month'
+                                  : isPartialPaid
+                                  ? `Partial · Due ₹${dueAmount.toLocaleString('en-IN')}`
+                                  : 'Paid'}
                               </span>
+                              {exited && (
+                                <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200 text-[9.5px] font-black uppercase">
+                                  Exited
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-semibold text-slate-500 mt-1">
-                              <span className="truncate max-w-[200px] sm:max-w-[260px]">
+                              <span className="truncate max-w-[180px] sm:max-w-[240px]">
                                 {student.shift}
                               </span>
                               <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                {isPaid && paymentDate
-                                  ? `Paid: ${formatFriendlyDate(paymentDate)}`
-                                  : 'Payment Date: —'}
+                              <span className="font-bold text-slate-700 tabular-nums">
+                                {paymentDate
+                                  ? `Paid on ${formatFriendlyDate(paymentDate)}`
+                                  : `Recorded (${selectedMonthLabel})`}
                               </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-black">
+                                {paymentMode} · {receiptType}
+                              </span>
+                              {discount > 0 && !isPrepaidFollowup && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-sky-700 font-bold tabular-nums">
+                                    Disc ₹{discount.toLocaleString('en-IN')}
+                                  </span>
+                                </>
+                              )}
                             </div>
                           </div>
 
                           <div className="text-right shrink-0">
-                            <div className="font-display text-base sm:text-lg font-black text-[#3c3c3c] tabular-nums">
-                              ₹{amount.toLocaleString('en-IN')}
-                            </div>
-                            <div className="text-[10px] font-bold text-slate-400">
-                              {selectedMonthLabel}
-                            </div>
+                            {isPrepaidFollowup ? (
+                              <>
+                                <div className="font-display text-sm sm:text-base font-black text-emerald-700">
+                                  Multi-Month
+                                </div>
+                                <div className="text-[10px] font-bold text-slate-400">
+                                  Covered in plan
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="font-display text-base sm:text-lg font-black text-emerald-700 tabular-nums">
+                                  +₹{paidAmount.toLocaleString('en-IN')}
+                                </div>
+                                <div className="text-[10px] font-bold text-slate-400 tabular-nums">
+                                  {paymentDate ? formatFriendlyDate(paymentDate) : selectedMonthLabel}
+                                </div>
+                              </>
+                            )}
                           </div>
                         </div>
-
-                        {/* Quick Actions for Due Students */}
-                        {!isPaid && (
-                          <div className="flex items-center gap-2 shrink-0 sm:pl-2">
-                            <button
-                              type="button"
-                              disabled={isSavingThis}
-                              onClick={() => void handleMarkStudentFeePaid(student, amount)}
-                              className="flex-1 sm:flex-none px-3 py-1.5 rounded-xl bg-[#58cc02] hover:bg-[#61e002] border-b-[3px] border-[#46a302] active:border-b-0 active:translate-y-[3px] disabled:opacity-60 text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all min-h-[34px] whitespace-nowrap"
-                            >
-                              {isSavingThis ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                              )}
-                              <span>{isSavingThis ? 'Saving...' : 'Mark Paid'}</span>
-                            </button>
-
-                            <a
-                              href={whatsappRemindUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={() => playSound('pop')}
-                              className="flex-1 sm:flex-none px-3 py-1.5 rounded-xl bg-[#25d366]/12 hover:bg-[#25d366]/20 border border-[#25d366]/40 text-[#075e54] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors min-h-[34px] whitespace-nowrap"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5 text-[#16a34a]" />
-                              <span>WhatsApp Remind</span>
-                            </a>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
+                      );
+                    }
+                  )
                 )}
               </div>
             </div>
@@ -5656,43 +6430,221 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                {/* Row 2: Editable Monthly Fee + Student Name */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {/* Row 2: Student Name & Plan Duration Selector (placed prominently above Fee & Valid Till) */}
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                    Student Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Arjun Mehta"
+                    value={studentForm.name}
+                    onChange={(e) => setStudentForm({ ...studentForm, name: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
+                  />
+                </div>
+
+                {/* Prominent Plan Duration Selector (Auto-multiplies Monthly Fee & updates Valid Till) */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                      Plan Duration
+                    </label>
+                    <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
+                      ₹{studentForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {studentForm.plan_months}{' '}
+                      {studentForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
+                      {studentForm.monthly_fee.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {[
+                      { label: '+1 Mo', months: 1 },
+                      { label: '+2 Mo', months: 2 },
+                      { label: '+3 Mo', months: 3 },
+                      { label: '+6 Mo', months: 6 },
+                      { label: '+1 Yr', months: 12 },
+                    ].map((dur) => {
+                      const active = studentForm.plan_months === dur.months;
+                      return (
+                        <button
+                          key={dur.months}
+                          type="button"
+                          onClick={() => applyDurationMonths(dur.months)}
+                          className={`py-2 px-1 rounded-xl text-xs font-black transition-all cursor-pointer border-2 whitespace-nowrap ${
+                            active
+                              ? 'bg-[#58cc02] border-[#46a302] text-white shadow-xs'
+                              : 'bg-white border-[#e5e5e5] text-slate-700 hover:border-[#58cc02]/60'
+                          }`}
+                        >
+                          {dur.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Row 3: Total Fee + Start Date + Valid Till */}
+                <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Monthly Fee (Editable) *
+                      Total Fee (₹) *
                     </label>
                     <div className="relative">
-                      <IndianRupee className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <IndianRupee className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                       <input
                         type="number"
                         min="0"
                         required
                         value={studentForm.monthly_fee}
-                        onChange={(e) =>
-                          setStudentForm({ ...studentForm, monthly_fee: parseInt(e.target.value, 10) || 0 })
-                        }
-                        className="w-full pl-8 pr-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
+                        onChange={(e) => {
+                          const nextFee = Math.max(0, parseInt(e.target.value, 10) || 0);
+                          setStudentForm((prev) => ({
+                            ...prev,
+                            monthly_fee: nextFee,
+                            base_monthly_fee: Math.round(nextFee / Math.max(1, prev.plan_months || 1)),
+                            paid_amount: Math.max(0, nextFee - prev.discount),
+                          }));
+                        }}
+                        className="w-full pl-7 pr-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
                       />
                     </div>
                   </div>
 
                   <div>
                     <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Student Name *
+                      Start Date
                     </label>
                     <input
-                      type="text"
+                      type="date"
+                      value={studentForm.subscription_start}
+                      onChange={(e) => {
+                        const nextStart = e.target.value;
+                        setStudentForm((prev) => ({
+                          ...prev,
+                          subscription_start: nextStart,
+                          subscription_end: nextStart
+                            ? addDaysToLocalDate(nextStart, Math.max(1, prev.plan_months || 1) * 30)
+                            : prev.subscription_end,
+                        }));
+                      }}
+                      className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                      Valid Till *
+                    </label>
+                    <input
+                      type="date"
                       required
-                      placeholder="e.g. Arjun Mehta"
-                      value={studentForm.name}
-                      onChange={(e) => setStudentForm({ ...studentForm, name: e.target.value })}
-                      className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
+                      value={studentForm.subscription_end}
+                      onChange={(e) => setStudentForm({ ...studentForm, subscription_end: e.target.value })}
+                      className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
                     />
                   </div>
                 </div>
 
-                {/* Row 3: WhatsApp Number + Student Pin */}
+                {/* Row 4: Fee Breakdown for Receipt (Discount, Paid, Due, Mode) */}
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                        Discount (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={studentForm.discount}
+                        onChange={(e) => {
+                          const nextDisc = Math.max(0, parseInt(e.target.value, 10) || 0);
+                          setStudentForm((prev) => ({
+                            ...prev,
+                            discount: nextDisc,
+                            paid_amount: Math.max(0, prev.monthly_fee - nextDisc),
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[10px] font-black uppercase text-slate-500">
+                          Paid (₹)
+                        </label>
+                        {(() => {
+                          const duePreview = Math.max(
+                            0,
+                            studentForm.monthly_fee - studentForm.discount - studentForm.paid_amount
+                          );
+                          return duePreview > 0 ? (
+                            <span className="text-[9.5px] font-black text-red-600 tabular-nums">
+                              Due ₹{duePreview.toLocaleString('en-IN')}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        value={studentForm.paid_amount}
+                        onChange={(e) =>
+                          setStudentForm({
+                            ...studentForm,
+                            paid_amount: Math.max(0, parseInt(e.target.value, 10) || 0),
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black text-emerald-700 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                        Pay Mode
+                      </label>
+                      <select
+                        value={studentForm.payment_mode}
+                        onChange={(e) =>
+                          setStudentForm({ ...studentForm, payment_mode: e.target.value })
+                        }
+                        className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
+                      >
+                        <option value="Cash">Cash</option>
+                        <option value="UPI">UPI</option>
+                        <option value="Online">Online</option>
+                        <option value="Card">Card</option>
+                        <option value="Bank Transfer">Bank Transfer</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const netPayable = Math.max(0, studentForm.monthly_fee - studentForm.discount);
+                    const duePreview = Math.max(0, netPayable - studentForm.paid_amount);
+                    if (studentForm.discount <= 0 && duePreview <= 0) return null;
+                    return (
+                      <div
+                        className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 tabular-nums ${
+                          duePreview > 0
+                            ? 'bg-red-50 border-red-200 text-red-800'
+                            : 'bg-sky-50 border-sky-200 text-sky-900'
+                        }`}
+                      >
+                        <span>
+                          Net Payable: ₹{netPayable.toLocaleString('en-IN')} · Paid: ₹
+                          {studentForm.paid_amount.toLocaleString('en-IN')}
+                        </span>
+                        <span className="font-black">
+                          {duePreview > 0 ? `Due: ₹${duePreview.toLocaleString('en-IN')}` : 'No Due'}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Row 5: WhatsApp Number + Student Pin */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
@@ -5738,56 +6690,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold font-mono tracking-widest"
                     />
                   </div>
-                </div>
-
-                {/* Row 4: Start Date & Valid Till + Quick Duration Chips */}
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Start Date
-                    </label>
-                    <input
-                      type="date"
-                      value={studentForm.subscription_start}
-                      onChange={(e) => setStudentForm({ ...studentForm, subscription_start: e.target.value })}
-                      className="w-full px-2.5 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Valid Till *
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={studentForm.subscription_end}
-                      onChange={(e) => setStudentForm({ ...studentForm, subscription_end: e.target.value })}
-                      className="w-full px-2.5 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[10px] font-black uppercase text-slate-400 mr-0.5">
-                    Duration:
-                  </span>
-                  {[
-                    { label: '+1 Mo', months: 1 },
-                    { label: '+2 Mo', months: 2 },
-                    { label: '+3 Mo', months: 3 },
-                    { label: '+6 Mo', months: 6 },
-                    { label: '+1 Yr', months: 12 },
-                  ].map((dur) => (
-                    <button
-                      key={dur.label}
-                      type="button"
-                      onClick={() => applyDurationMonths(dur.months)}
-                      className="px-2 py-1 rounded-lg text-[10px] font-black bg-slate-100 hover:bg-sky-50 hover:text-[#1899d6] text-slate-600 transition-colors cursor-pointer"
-                    >
-                      {dur.label}
-                    </button>
-                  ))}
                 </div>
 
                 {/* Row 5: Optional Notes */}
@@ -6296,7 +7198,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     const studentFee = feeMatch ? Number(feeMatch[1]) : activeSlide.shiftFee;
                     const cleanNotes = stripSystemNoteTags(rawNotes);
 
-                    const waUrl = generateWhatsAppBlankChatUrl(st.phone);
                     const callUrl = generatePhoneCallUrl(st.phone);
 
                     return (
@@ -6381,6 +7282,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           )}
                         </div>
 
+                        {quickWaError?.studentId === st.id && (
+                          <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-[#E53935] text-[11px] font-bold flex items-center justify-between gap-2">
+                            <span className="leading-snug">{quickWaError.message}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setQuickWaError(null);
+                                setSelectedSeatForDetails(null);
+                                handleEditClick(st);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[#E53935] text-white text-[10px] font-black shrink-0 cursor-pointer hover:bg-[#c62828]"
+                            >
+                              Add Phone
+                            </button>
+                          </div>
+                        )}
+
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <a
                             href={callUrl}
@@ -6390,15 +7308,42 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                             <Phone className="w-3.5 h-3.5" />
                             <span className="hidden sm:inline">Call</span>
                           </a>
-                          <a
-                            href={waUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="flex-1 py-2.5 px-3 rounded-xl text-xs font-black duo-btn-green flex items-center justify-center gap-1.5 cursor-pointer"
+                          {(() => {
+                            const seatWaUrl = getInstantReceiptWhatsAppUrl(st);
+                            return seatWaUrl ? (
+                              <a
+                                {...getWhatsAppLinkProps(seatWaUrl)}
+                                onClick={() => playSound('success')}
+                                className="flex-1 py-2.5 px-3 rounded-xl text-xs font-black bg-[#25d366] hover:bg-[#1ebe5d] border-b-[3px] border-[#169c49] active:border-b-0 active:translate-y-[2px] text-white flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                                title={`Send seat receipt to ${st.name} on WhatsApp`}
+                              >
+                                <MessageCircle className="w-4 h-4 fill-white" />
+                                <span>Send on WhatsApp</span>
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMissingPhoneForWhatsApp(st)}
+                                className="flex-1 py-2.5 px-3 rounded-xl text-xs font-black bg-[#25d366] hover:bg-[#1ebe5d] border-b-[3px] border-[#169c49] active:border-b-0 active:translate-y-[2px] text-white flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                                title={`Send seat receipt to ${st.name} on WhatsApp`}
+                              >
+                                <MessageCircle className="w-4 h-4 fill-white" />
+                                <span>Send on WhatsApp</span>
+                              </button>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedSeatForDetails(null);
+                              playSound('pop');
+                              setReceiptTarget({ student: st });
+                            }}
+                            className="py-2.5 px-2.5 rounded-xl text-xs font-black duo-btn-white text-emerald-700 flex items-center justify-center gap-1 cursor-pointer"
+                            title={`View Receipt for ${st.name}`}
                           >
-                            <MessageCircle className="w-4 h-4 fill-white" />
-                            <span>WhatsApp</span>
-                          </a>
+                            <IndianRupee className="w-3.5 h-3.5 stroke-[2.5]" />
+                          </button>
                           {(isExp || isExpiring) && (
                             <button
                               type="button"
@@ -7035,23 +7980,25 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                {/* 1-Tap Renewal Duration Selector */}
+                {/* 1-Tap Renewal Duration Selector (Auto-multiplies monthly fee & extends Valid Till) */}
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
                       Renewal Plan Duration
                     </label>
-                    <span className="text-[10px] font-bold text-[#46a302] tabular-nums">
-                      New validity: {formatFriendlyDate(renewForm.subscription_end)}
+                    <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
+                      ₹{renewForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {renewForm.plan_months}{' '}
+                      {renewForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
+                      {renewForm.monthly_fee.toLocaleString('en-IN')}
                     </span>
                   </div>
                   <div className="grid grid-cols-5 gap-1.5">
                     {[
-                      { label: '1 Mo', months: 1 },
-                      { label: '2 Mo', months: 2 },
-                      { label: '3 Mo', months: 3 },
-                      { label: '6 Mo', months: 6 },
-                      { label: '1 Yr', months: 12 },
+                      { label: '+1 Mo', months: 1 },
+                      { label: '+2 Mo', months: 2 },
+                      { label: '+3 Mo', months: 3 },
+                      { label: '+6 Mo', months: 6 },
+                      { label: '+1 Yr', months: 12 },
                     ].map((opt) => {
                       const active = renewForm.plan_months === opt.months;
                       return (
@@ -7245,7 +8192,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
-                      Fee (₹)
+                      Total Fee (₹)
                     </label>
                     <div className="relative">
                       <IndianRupee className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -7254,12 +8201,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         min="0"
                         required
                         value={renewForm.monthly_fee}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextFee = Math.max(0, parseInt(e.target.value, 10) || 0);
                           setRenewForm((prev) => ({
                             ...prev,
-                            monthly_fee: parseInt(e.target.value, 10) || 0,
-                          }))
-                        }
+                            monthly_fee: nextFee,
+                            base_monthly_fee: Math.round(nextFee / Math.max(1, prev.plan_months || 1)),
+                            paid_amount: Math.max(0, nextFee - prev.discount),
+                          }));
+                        }}
                         className="w-full pl-7 pr-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
                       />
                     </div>
@@ -7272,9 +8222,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     <input
                       type="date"
                       value={renewForm.subscription_start}
-                      onChange={(e) =>
-                        setRenewForm((prev) => ({ ...prev, subscription_start: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        const nextStart = e.target.value;
+                        setRenewForm((prev) => {
+                          const { nextEndStr } = renewStudentTarget
+                            ? computeRenewalDates(
+                                renewStudentTarget,
+                                Math.max(1, prev.plan_months || 1),
+                                nextStart || undefined
+                              )
+                            : { nextEndStr: prev.subscription_end };
+                          return {
+                            ...prev,
+                            subscription_start: nextStart,
+                            subscription_end: nextEndStr,
+                          };
+                        });
+                      }}
                       className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
                     />
                   </div>
@@ -7293,6 +8257,104 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
                     />
                   </div>
+                </div>
+
+                {/* Renewal Receipt Breakdown (Discount, Paid, Due, Mode) */}
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                        Discount (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={renewForm.discount}
+                        onChange={(e) => {
+                          const nextDisc = Math.max(0, parseInt(e.target.value, 10) || 0);
+                          setRenewForm((prev) => ({
+                            ...prev,
+                            discount: nextDisc,
+                            paid_amount: Math.max(0, prev.monthly_fee - nextDisc),
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500">
+                          Paid (₹)
+                        </label>
+                        {(() => {
+                          const duePreview = Math.max(
+                            0,
+                            renewForm.monthly_fee - renewForm.discount - renewForm.paid_amount
+                          );
+                          return duePreview > 0 ? (
+                            <span className="text-[9.5px] font-black text-red-600 tabular-nums">
+                              Due ₹{duePreview.toLocaleString('en-IN')}
+                            </span>
+                          ) : null;
+                        })()}
+                      </div>
+                      <input
+                        type="number"
+                        min="0"
+                        value={renewForm.paid_amount}
+                        onChange={(e) =>
+                          setRenewForm((prev) => ({
+                            ...prev,
+                            paid_amount: Math.max(0, parseInt(e.target.value, 10) || 0),
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black text-emerald-700 tabular-nums"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                        Pay Mode
+                      </label>
+                      <select
+                        value={renewForm.payment_mode}
+                        onChange={(e) =>
+                          setRenewForm((prev) => ({ ...prev, payment_mode: e.target.value }))
+                        }
+                        className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
+                      >
+                        <option value="Cash">Cash</option>
+                        <option value="UPI">UPI</option>
+                        <option value="Online">Online</option>
+                        <option value="Card">Card</option>
+                        <option value="Bank Transfer">Bank Transfer</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const netPayable = Math.max(0, renewForm.monthly_fee - renewForm.discount);
+                    const duePreview = Math.max(0, netPayable - renewForm.paid_amount);
+                    if (renewForm.discount <= 0 && duePreview <= 0) return null;
+                    return (
+                      <div
+                        className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 tabular-nums ${
+                          duePreview > 0
+                            ? 'bg-red-50 border-red-200 text-red-800'
+                            : 'bg-sky-50 border-sky-200 text-sky-900'
+                        }`}
+                      >
+                        <span>
+                          Net Payable: ₹{netPayable.toLocaleString('en-IN')} · Paid: ₹
+                          {renewForm.paid_amount.toLocaleString('en-IN')}
+                        </span>
+                        <span className="font-black">
+                          {duePreview > 0 ? `Due: ₹${duePreview.toLocaleString('en-IN')}` : 'No Due'}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Notes */}
@@ -7349,31 +8411,346 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         );
       })()}
 
-      {/* Non-blocking Renewal Confirmation Toast */}
-      {renewSuccessToast && (
+      {/* Pay Due / Clear Balance Modal */}
+      {payDueTarget && (
         <div
-          role="status"
-          className="fixed bottom-20 sm:bottom-6 left-1/2 -translate-x-1/2 z-[80] max-w-sm w-[calc(100%-1.5rem)] bg-[#111b21] text-white px-4 py-3 rounded-2xl shadow-xl border border-white/10 flex items-center justify-between gap-3 animate-in fade-in slide-in-from-bottom-2 duration-150"
+          className="fixed inset-0 z-[82] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => !savingPayDue && setPayDueTarget(null)}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <CheckCircle2 className="w-5 h-5 text-[#58cc02] shrink-0" />
-            <div className="min-w-0">
-              <p className="text-xs font-black truncate">
-                {renewSuccessToast.studentName} renewed till {formatFriendlyDate(renewSuccessToast.validTill)}
-              </p>
-              <p className="text-[11px] font-semibold text-emerald-300 truncate">
-                Renewal alert sent to Master Admin&apos;s Students queue
-              </p>
+          <div
+            className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-md w-full duo-card shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center border-b-2 border-emerald-800 shrink-0">
+                  <IndianRupee className="w-4 h-4 stroke-[2.5]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display text-base font-black text-[#3c3c3c] truncate">
+                    Pay Due / Clear Balance
+                  </h3>
+                  <p className="text-[11px] font-bold text-slate-500 truncate">
+                    {payDueTarget.student.name} · Seat #{normalizeSeatLabel(payDueTarget.student.seat_number)}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingPayDue}
+                onClick={() => setPayDueTarget(null)}
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Close pay due modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmPayDue} className="p-4 space-y-3">
+              <div className="grid grid-cols-3 gap-2 bg-slate-50 border border-slate-200 rounded-2xl p-2.5 text-center tabular-nums">
+                <div>
+                  <div className="text-[9.5px] font-black uppercase text-slate-400">Net Total</div>
+                  <div className="text-xs font-black text-slate-800">
+                    ₹{Math.max(0, payDueTarget.totalFee - payDueTarget.discount).toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] font-black uppercase text-slate-400">Paid So Far</div>
+                  <div className="text-xs font-black text-emerald-700">
+                    ₹{payDueTarget.previousPaid.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9.5px] font-black uppercase text-slate-400">Balance Due</div>
+                  <div className="text-xs font-black text-[#E53935]">
+                    ₹{payDueTarget.remainingDue.toLocaleString('en-IN')}
+                  </div>
+                </div>
+              </div>
+
+              {payDueError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 rounded-xl text-xs font-bold text-red-700">
+                  {payDueError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                    Collecting Now (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={payDueAmountInput}
+                    onChange={(e) => setPayDueAmountInput(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                    className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-emerald-500 focus:outline-hidden text-sm font-black text-emerald-700 tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                    Payment Mode
+                  </label>
+                  <select
+                    value={payDueMode}
+                    onChange={(e) => setPayDueMode(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-emerald-500 focus:outline-hidden text-xs font-bold"
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Online">Online</option>
+                    <option value="Card">Card</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                  </select>
+                </div>
+              </div>
+
+              {(() => {
+                const afterDue = Math.max(
+                  0,
+                  payDueTarget.totalFee -
+                    payDueTarget.discount -
+                    (payDueTarget.previousPaid + Math.max(0, Number(payDueAmountInput) || 0))
+                );
+                return (
+                  <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-900 flex items-center justify-between tabular-nums">
+                    <span>
+                      Updated Paid: ₹
+                      {(payDueTarget.previousPaid + Math.max(0, Number(payDueAmountInput) || 0)).toLocaleString(
+                        'en-IN'
+                      )}
+                    </span>
+                    <span className={afterDue > 0 ? 'text-red-600 font-black' : 'text-emerald-700 font-black'}>
+                      {afterDue > 0 ? `Remaining Due: ₹${afterDue.toLocaleString('en-IN')}` : 'Balance Cleared (₹0 Due)'}
+                    </span>
+                  </div>
+                );
+              })()}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={savingPayDue}
+                  onClick={() => setPayDueTarget(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPayDue}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[3px] text-white text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {savingPayDue ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Confirm &amp; Generate Receipt</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Prominent Centered Receipt Confirmation Modal (Admission, Renewal, Balance Clearance) */}
+      {receiptSuccessPopup && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[85] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setReceiptSuccessPopup(null)}
+        >
+          <div
+            className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-md w-full duo-card shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header Banner */}
+            <div className="bg-slate-900 text-white px-5 py-4 border-t-4 border-[#E53935] flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-[#58cc02] text-white flex items-center justify-center shrink-0 shadow-md">
+                  <CheckCircle2 className="w-6 h-6 stroke-[2.6]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display text-base sm:text-lg font-black leading-tight truncate">
+                    {receiptSuccessPopup.title}
+                  </h3>
+                  <p className="text-xs font-semibold text-emerald-300 truncate mt-0.5">
+                    {receiptSuccessPopup.student.name} · {receiptSuccessPopup.subtitle}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceiptSuccessPopup(null)}
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
+                aria-label="Close popup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Summary Body */}
+            <div className="p-4 sm:p-5 space-y-3.5">
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-500">Valid Till</span>
+                  <span className="font-black text-slate-900 tabular-nums">
+                    {formatFriendlyDate(receiptSuccessPopup.validTill)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-200/80 text-center tabular-nums">
+                  <div className="bg-white rounded-xl p-2 border border-slate-200/70">
+                    <div className="text-[9.5px] font-black uppercase text-slate-400">Total</div>
+                    <div className="text-xs font-black text-slate-900 mt-0.5">
+                      ₹{receiptSuccessPopup.totalFee.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div className="bg-emerald-50 rounded-xl p-2 border border-emerald-200">
+                    <div className="text-[9.5px] font-black uppercase text-emerald-700">Paid</div>
+                    <div className="text-xs font-black text-emerald-700 mt-0.5">
+                      ₹{receiptSuccessPopup.paidAmount.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div
+                    className={`rounded-xl p-2 border ${
+                      receiptSuccessPopup.dueAmount > 0
+                        ? 'bg-red-50 border-red-200'
+                        : 'bg-slate-100 border-slate-200'
+                    }`}
+                  >
+                    <div
+                      className={`text-[9.5px] font-black uppercase ${
+                        receiptSuccessPopup.dueAmount > 0 ? 'text-[#E53935]' : 'text-slate-500'
+                      }`}
+                    >
+                      Due Balance
+                    </div>
+                    <div
+                      className={`text-xs font-black mt-0.5 ${
+                        receiptSuccessPopup.dueAmount > 0 ? 'text-[#E53935]' : 'text-slate-700'
+                      }`}
+                    >
+                      ₹{receiptSuccessPopup.dueAmount.toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {quickWaError?.studentId === receiptSuccessPopup.student.id && (
+                <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-[#E53935] text-xs font-bold flex items-center justify-between gap-2">
+                  <span>{quickWaError.message}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const stu = receiptSuccessPopup.student;
+                      setQuickWaError(null);
+                      setReceiptSuccessPopup(null);
+                      handleEditClick(stu);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[#E53935] text-white text-[10px] font-black shrink-0 cursor-pointer hover:bg-[#c62828]"
+                  >
+                    Add Phone
+                  </button>
+                </div>
+              )}
+
+              {/* Primary & Secondary Actions */}
+              {(() => {
+                const successWaUrl = getInstantReceiptWhatsAppUrl(receiptSuccessPopup.student, {
+                  receiptType: receiptSuccessPopup.receiptType,
+                  monthKey: receiptSuccessPopup.monthKey,
+                  overrides: {
+                    receiptType: receiptSuccessPopup.receiptType,
+                    totalFees: receiptSuccessPopup.totalFee,
+                    discount: receiptSuccessPopup.discount,
+                    paidAmount: receiptSuccessPopup.paidAmount,
+                    dueAmount: receiptSuccessPopup.dueAmount,
+                  },
+                });
+                return successWaUrl ? (
+                  <a
+                    {...getWhatsAppLinkProps(successWaUrl)}
+                    onClick={() => playSound('success')}
+                    className="w-full py-3 px-4 rounded-2xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[4px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
+                  >
+                    <MessageCircle className="w-4 h-4 fill-white" />
+                    <span>Send on WhatsApp</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleMissingPhoneForWhatsApp(receiptSuccessPopup.student)}
+                    className="w-full py-3 px-4 rounded-2xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[4px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
+                  >
+                    <MessageCircle className="w-4 h-4 fill-white" />
+                    <span>Send on WhatsApp</span>
+                  </button>
+                );
+              })()}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const target = receiptSuccessPopup;
+                  setReceiptSuccessPopup(null);
+                  playSound('pop');
+                  setReceiptTarget({
+                    student: target.student,
+                    receiptType: target.receiptType,
+                    monthKey: target.monthKey,
+                  });
+                }}
+                className="w-full py-2.5 px-4 rounded-2xl duo-btn-white text-xs font-black text-slate-800 flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <IndianRupee className="w-3.5 h-3.5 text-emerald-600 stroke-[2.5]" />
+                <span>Preview / Edit Receipt</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const data = buildReceiptDataFromStudent({
+                      student: receiptSuccessPopup.student,
+                      library,
+                      feePayments,
+                      shifts,
+                      monthKey: receiptSuccessPopup.monthKey,
+                      overrides: {
+                        receiptType: receiptSuccessPopup.receiptType,
+                        totalFees: receiptSuccessPopup.totalFee,
+                        discount: receiptSuccessPopup.discount,
+                        paidAmount: receiptSuccessPopup.paidAmount,
+                        dueAmount: receiptSuccessPopup.dueAmount,
+                      },
+                    });
+                    void downloadReceiptPng(data);
+                    playSound('pop');
+                  }}
+                  className="py-2.5 px-3 rounded-xl duo-btn-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-700" />
+                  <span>Download PNG</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setReceiptSuccessPopup(null)}
+                  className="py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-black flex items-center justify-center cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setRenewSuccessToast(null)}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer shrink-0"
-            aria-label="Dismiss confirmation"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
         </div>
       )}
 
@@ -7404,6 +8781,32 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </button>
         </div>
       )}
+
+      {/* Single Student Visual Receipt & WhatsApp Share Modal */}
+      <SingleReceiptModal
+        isOpen={Boolean(receiptTarget)}
+        onClose={() => setReceiptTarget(null)}
+        libraryId={libraryId}
+        library={library}
+        student={receiptTarget?.student || null}
+        feePayments={feePayments}
+        shifts={shifts}
+        monthKey={receiptTarget?.monthKey}
+        initialReceiptType={receiptTarget?.receiptType}
+        onFeeDataUpdated={() => void loadData()}
+      />
+
+      {/* Bulk 4-in-1 A4 Batch Print & PDF Export Modal */}
+      <BulkReceiptBatchModal
+        isOpen={showBulkReceiptModal}
+        onClose={() => setShowBulkReceiptModal(false)}
+        libraryId={libraryId}
+        library={library}
+        students={students}
+        feePayments={feePayments}
+        shifts={shifts}
+        monthKey={feeMonth}
+      />
 
     </div>
   );

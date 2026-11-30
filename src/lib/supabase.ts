@@ -22,6 +22,7 @@ import {
   getQrScanBaseOrigin,
   normalizeSeatLabel,
 } from './seatQrGenerator';
+import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag } from './utils';
 
 // Storage keys for dynamic Supabase settings
 const STORAGE_KEY_URL = 'studylingo_supabase_url';
@@ -570,12 +571,25 @@ CREATE TABLE IF NOT EXISTS public.fee_payments (
   student_id TEXT REFERENCES public.students(id) ON DELETE CASCADE NOT NULL,
   month_key TEXT NOT NULL,
   amount INTEGER NOT NULL DEFAULT 0,
+  total_fee INTEGER,
+  discount INTEGER DEFAULT 0,
+  paid_amount INTEGER,
+  due_amount INTEGER DEFAULT 0,
+  payment_mode TEXT DEFAULT 'Cash',
+  receipt_type TEXT DEFAULT 'Admission',
   status TEXT DEFAULT 'due' NOT NULL,
   payment_date DATE,
   created_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL,
   UNIQUE (library_id, student_id, month_key)
 );
+
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS total_fee INTEGER;
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS discount INTEGER DEFAULT 0;
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS paid_amount INTEGER;
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS due_amount INTEGER DEFAULT 0;
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS payment_mode TEXT DEFAULT 'Cash';
+ALTER TABLE public.fee_payments ADD COLUMN IF NOT EXISTS receipt_type TEXT DEFAULT 'Admission';
 
 GRANT ALL ON TABLE public.fee_payments TO anon, authenticated;
 ALTER TABLE public.fee_payments ENABLE ROW LEVEL SECURITY;
@@ -619,6 +633,29 @@ BEGIN
     END;
   END IF;
 END $$;
+
+-- 9. Create public Supabase Storage bucket for cloud-hosted student fee receipts
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('receipts', 'receipts', true)
+ON CONFLICT (id) DO UPDATE SET public = true;
+
+DROP POLICY IF EXISTS "Public read access for receipts" ON storage.objects;
+CREATE POLICY "Public read access for receipts"
+  ON storage.objects FOR SELECT
+  TO anon, authenticated
+  USING (bucket_id = 'receipts');
+
+DROP POLICY IF EXISTS "Allow upload to receipts bucket" ON storage.objects;
+CREATE POLICY "Allow upload to receipts bucket"
+  ON storage.objects FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (bucket_id = 'receipts');
+
+DROP POLICY IF EXISTS "Allow update to receipts bucket" ON storage.objects;
+CREATE POLICY "Allow update to receipts bucket"
+  ON storage.objects FOR UPDATE
+  TO anon, authenticated
+  USING (bucket_id = 'receipts');
 
 -- Initial master admin access code
 INSERT INTO public.all_logins (code, role, is_active) 
@@ -681,6 +718,7 @@ function parseFeePaymentsFromStudentNotes(
   const regex = /\[FEE_PAID:(\d{4}-\d{2}):(\d{4}-\d{2}-\d{2}):(\d+)\]/gi;
   for (const stu of students) {
     if (!stu?.id || !stu.notes) continue;
+    const meta = parseFeeBreakdownMeta(stu.notes);
     let match: RegExpExecArray | null;
     regex.lastIndex = 0;
     while ((match = regex.exec(stu.notes)) !== null) {
@@ -693,6 +731,16 @@ function parseFeePaymentsFromStudentNotes(
         student_id: stu.id,
         month_key: monthKey,
         amount,
+        ...(meta
+          ? {
+              total_fee: meta.totalFee,
+              discount: meta.discount,
+              paid_amount: meta.paidAmount,
+              due_amount: meta.dueAmount,
+              payment_mode: meta.paymentMode,
+              receipt_type: meta.receiptType,
+            }
+          : {}),
         status: 'paid',
         payment_date: paymentDate,
       });
@@ -3143,43 +3191,178 @@ export const dataService = {
     return result;
   },
 
+  async getFeePaymentsByLibraryMonth(
+    libraryId: string,
+    monthKey: string,
+    studentsHint?: Student[]
+  ): Promise<FeePayment[]> {
+    const cleanLibId = (libraryId || '').trim();
+    const cleanMonth = (monthKey || '').trim();
+    if (!cleanLibId || !cleanMonth) return [];
+
+    const db = getLocalDatabase();
+    const localRows = (Array.isArray(db.feePayments) ? db.feePayments : []).filter(
+      (f) => f.library_id === cleanLibId && f.month_key === cleanMonth
+    );
+    const mergedMap = new Map<string, FeePayment>();
+    const putRecord = (rec: FeePayment) => {
+      if (rec.month_key !== cleanMonth) return;
+      const key = `${rec.student_id}::${rec.month_key}`;
+      const prev = mergedMap.get(key);
+      if (!prev) {
+        mergedMap.set(key, rec);
+        return;
+      }
+      if (rec.status === 'paid' && prev.status !== 'paid') {
+        mergedMap.set(key, rec);
+        return;
+      }
+      if (rec.status === prev.status) {
+        const ta = new Date(prev.updated_at || prev.created_at || prev.payment_date || 0).getTime();
+        const tb = new Date(rec.updated_at || rec.created_at || rec.payment_date || 0).getTime();
+        if (tb >= ta) mergedMap.set(key, rec);
+      }
+    };
+
+    for (const item of localRows) putRecord(item);
+
+    const client = getSupabaseClient();
+    if (client && !feePaymentsTableMissing) {
+      try {
+        const { data, error } = await client
+          .from('fee_payments')
+          .select('*')
+          .eq('library_id', cleanLibId)
+          .eq('month_key', cleanMonth);
+
+        if (error) {
+          if (isMissingRelationError(error)) {
+            feePaymentsTableMissing = true;
+          } else {
+            console.warn('Supabase fee_payments month read error:', error.message);
+          }
+        } else if (Array.isArray(data)) {
+          for (const row of data as FeePayment[]) {
+            putRecord({
+              ...row,
+              amount: Number(row.amount) || 0,
+              status: row.status === 'paid' ? 'paid' : 'due',
+            });
+          }
+        }
+      } catch {
+        // Fallback to local/notes cache
+      }
+    }
+
+    if (Array.isArray(studentsHint)) {
+      for (const parsed of parseFeePaymentsFromStudentNotes(studentsHint, cleanLibId)) {
+        putRecord(parsed);
+      }
+    }
+
+    const monthRows = Array.from(mergedMap.values());
+    const preservedRows = (Array.isArray(db.feePayments) ? db.feePayments : []).filter(
+      (f) => !(f.library_id === cleanLibId && f.month_key === cleanMonth)
+    );
+    db.feePayments = [...monthRows, ...preservedRows];
+    saveLocalDatabase(db);
+    return monthRows;
+  },
+
   async markFeePaymentsPaid({
     libraryId,
     student,
     monthKeys,
     amount,
     paymentDate,
+    totalFee,
+    discount,
+    paidAmount,
+    dueAmount,
+    paymentMode,
+    receiptType,
   }: {
     libraryId: string;
     student: Student;
     monthKeys: string[];
     amount: number;
     paymentDate?: string;
+    totalFee?: number;
+    discount?: number;
+    paidAmount?: number;
+    dueAmount?: number;
+    paymentMode?: string;
+    receiptType?: 'Admission' | 'Renewal';
   }): Promise<FeePayment[]> {
     const cleanLibId = (libraryId || '').trim();
     const resolvedDate = paymentDate || getLocalDateIso();
     const cleanAmount = Math.max(0, Math.round(Number(amount) || 0));
+    const resolvedTotalFee = Math.max(
+      0,
+      Math.round(totalFee !== undefined ? Number(totalFee) || 0 : cleanAmount)
+    );
+    const resolvedDiscount = Math.max(0, Math.round(Number(discount) || 0));
+    const resolvedPaid = Math.max(
+      0,
+      Math.round(
+        paidAmount !== undefined
+          ? Number(paidAmount) || 0
+          : Math.max(0, resolvedTotalFee - resolvedDiscount)
+      )
+    );
+    const resolvedDue = Math.max(
+      0,
+      Math.round(
+        dueAmount !== undefined
+          ? Number(dueAmount) || 0
+          : Math.max(0, resolvedTotalFee - resolvedDiscount - resolvedPaid)
+      )
+    );
+    const resolvedMode = (paymentMode || 'Cash').trim() || 'Cash';
+    const resolvedType: 'Admission' | 'Renewal' =
+      receiptType === 'Renewal' ? 'Renewal' : 'Admission';
+
     const nowIso = new Date().toISOString();
     const uniqueMonths = Array.from(
       new Set(monthKeys.map((m) => String(m || '').trim()).filter((m) => /^\d{4}-\d{2}$/.test(m)))
     );
     if (uniqueMonths.length === 0) return [];
 
-    const records: FeePayment[] = uniqueMonths.map((monthKey) => ({
+    const records: FeePayment[] = uniqueMonths.map((monthKey, idx) => ({
       id: `fee_${cleanLibId}_${student.id}_${monthKey}`,
       library_id: cleanLibId,
       student_id: student.id,
       month_key: monthKey,
-      amount: cleanAmount,
+      amount: idx === 0 ? resolvedPaid : 0,
+      total_fee: idx === 0 ? resolvedTotalFee : 0,
+      discount: idx === 0 ? resolvedDiscount : 0,
+      paid_amount: idx === 0 ? resolvedPaid : 0,
+      due_amount: idx === 0 ? resolvedDue : 0,
+      payment_mode: resolvedMode,
+      receipt_type: resolvedType,
       status: 'paid',
       payment_date: resolvedDate,
       created_at: nowIso,
       updated_at: nowIso,
     }));
 
+    const coreRecords = records.map(
+      ({
+        total_fee: _tf,
+        discount: _d,
+        paid_amount: _pa,
+        due_amount: _da,
+        payment_mode: _pm,
+        receipt_type: _rt,
+        ...core
+      }) => core
+    );
+
     const client = getSupabaseClient();
     if (client) {
       let persistedInTable = false;
+      let usedLegacyColumnsFallback = false;
       if (!feePaymentsTableMissing) {
         try {
           const { error } = await client
@@ -3189,6 +3372,21 @@ export const dataService = {
             persistedInTable = true;
           } else if (isMissingRelationError(error)) {
             feePaymentsTableMissing = true;
+          } else if (
+            (error.message || '').toLowerCase().includes('column') ||
+            error.code === 'PGRST204' ||
+            error.code === '42703'
+          ) {
+            // Table exists without the optional breakdown columns yet: retry core columns & persist breakdown in notes
+            const retry = await client
+              .from('fee_payments')
+              .upsert(coreRecords, { onConflict: 'library_id,student_id,month_key' });
+            if (!retry.error) {
+              persistedInTable = true;
+              usedLegacyColumnsFallback = true;
+            } else {
+              throw new Error(retry.error.message);
+            }
           } else {
             throw new Error(error.message);
           }
@@ -3199,17 +3397,29 @@ export const dataService = {
         }
       }
 
-      if (!persistedInTable) {
-        let updatedNotes = student.notes || '';
-        for (const monthKey of uniqueMonths) {
-          updatedNotes = upsertFeePaidNoteTag(updatedNotes, monthKey, resolvedDate, cleanAmount);
-        }
+      if (!persistedInTable || usedLegacyColumnsFallback) {
+        let updatedNotes = upsertFeeBreakdownMetaTag(student.notes, {
+          totalFee: resolvedTotalFee,
+          discount: resolvedDiscount,
+          paidAmount: resolvedPaid,
+          dueAmount: resolvedDue,
+          paymentMode: resolvedMode,
+          receiptType: resolvedType,
+        });
+        uniqueMonths.forEach((monthKey, idx) => {
+          updatedNotes = upsertFeePaidNoteTag(
+            updatedNotes,
+            monthKey,
+            resolvedDate,
+            idx === 0 ? resolvedPaid : 0
+          );
+        });
         if (updatedNotes !== (student.notes || '')) {
           const { error: stuErr } = await client
             .from('students')
             .update({ notes: updatedNotes })
             .eq('id', student.id);
-          if (stuErr) {
+          if (stuErr && !persistedInTable) {
             throw new Error(stuErr.message);
           }
         }
@@ -3226,10 +3436,22 @@ export const dataService = {
       ),
     ];
     if (!client) {
-      let updatedNotes = student.notes || '';
-      for (const monthKey of uniqueMonths) {
-        updatedNotes = upsertFeePaidNoteTag(updatedNotes, monthKey, resolvedDate, cleanAmount);
-      }
+      let updatedNotes = upsertFeeBreakdownMetaTag(student.notes, {
+        totalFee: resolvedTotalFee,
+        discount: resolvedDiscount,
+        paidAmount: resolvedPaid,
+        dueAmount: resolvedDue,
+        paymentMode: resolvedMode,
+        receiptType: resolvedType,
+      });
+      uniqueMonths.forEach((monthKey, idx) => {
+        updatedNotes = upsertFeePaidNoteTag(
+          updatedNotes,
+          monthKey,
+          resolvedDate,
+          idx === 0 ? resolvedPaid : 0
+        );
+      });
       const stuIdx = db.students.findIndex((s) => s.id === student.id);
       if (stuIdx !== -1) {
         db.students[stuIdx] = { ...db.students[stuIdx], notes: updatedNotes };
@@ -3252,12 +3474,24 @@ export const dataService = {
     monthKey,
     amount,
     paymentDate,
+    totalFee,
+    discount,
+    paidAmount,
+    dueAmount,
+    paymentMode,
+    receiptType,
   }: {
     libraryId: string;
     student: Student;
     monthKey: string;
     amount: number;
     paymentDate?: string;
+    totalFee?: number;
+    discount?: number;
+    paidAmount?: number;
+    dueAmount?: number;
+    paymentMode?: string;
+    receiptType?: 'Admission' | 'Renewal';
   }): Promise<FeePayment> {
     const saved = await this.markFeePaymentsPaid({
       libraryId,
@@ -3265,8 +3499,266 @@ export const dataService = {
       monthKeys: [monthKey],
       amount,
       paymentDate,
+      totalFee,
+      discount,
+      paidAmount,
+      dueAmount,
+      paymentMode,
+      receiptType,
     });
     return saved[0];
+  },
+
+  async clearStudentDueBalance({
+    libraryId,
+    student,
+    monthKey,
+    totalFee,
+    discount,
+    previousPaid,
+    collectingNow,
+    paymentMode,
+    paymentDate,
+    receiptType,
+  }: {
+    libraryId: string;
+    student: Student;
+    monthKey: string;
+    totalFee: number;
+    discount: number;
+    previousPaid: number;
+    collectingNow: number;
+    paymentMode?: string;
+    paymentDate?: string;
+    receiptType?: 'Admission' | 'Renewal';
+  }): Promise<{ updatedStudent: Student; savedPayment: FeePayment }> {
+    const cleanLibId = (libraryId || '').trim();
+    const resolvedDate = paymentDate || getLocalDateIso();
+    const cleanTotal = Math.max(0, Math.round(totalFee));
+    const cleanDiscount = Math.max(0, Math.round(discount));
+    const cleanPrevPaid = Math.max(0, Math.round(previousPaid));
+    const cleanCollecting = Math.max(0, Math.round(collectingNow));
+    const newPaid = cleanPrevPaid + cleanCollecting;
+    const newDue = Math.max(0, cleanTotal - cleanDiscount - newPaid);
+    const resolvedMode = (paymentMode || 'Cash').trim() || 'Cash';
+    const resolvedType: 'Admission' | 'Renewal' =
+      receiptType === 'Renewal' ? 'Renewal' : 'Admission';
+
+    let nextNotes = upsertFeeBreakdownMetaTag(student.notes, {
+      totalFee: cleanTotal,
+      discount: cleanDiscount,
+      paidAmount: newPaid,
+      dueAmount: newDue,
+      paymentMode: resolvedMode,
+      receiptType: resolvedType,
+    });
+    nextNotes = upsertFeePaidNoteTag(nextNotes, monthKey, resolvedDate, newPaid);
+
+    const updatedStudent: Student = {
+      ...student,
+      notes: nextNotes,
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      await client
+        .from('students')
+        .update({ notes: nextNotes })
+        .eq('id', student.id);
+      // Clear any stale due_amount on other month rows for the same student if due is now 0
+      if (!feePaymentsTableMissing && newDue === 0) {
+        try {
+          await client
+            .from('fee_payments')
+            .update({ due_amount: 0 })
+            .eq('library_id', cleanLibId)
+            .eq('student_id', student.id)
+            .neq('month_key', monthKey);
+        } catch {
+          // ignore if optional column doesn't exist
+        }
+      }
+    } else {
+      const db = getLocalDatabase();
+      const idx = db.students.findIndex((s) => s.id === student.id);
+      if (idx !== -1) {
+        db.students[idx] = { ...db.students[idx], notes: nextNotes };
+      }
+      if (Array.isArray(db.feePayments) && newDue === 0) {
+        db.feePayments = db.feePayments.map((fp) =>
+          fp.library_id === cleanLibId && fp.student_id === student.id && fp.month_key !== monthKey
+            ? { ...fp, due_amount: 0 }
+            : fp
+        );
+      }
+      saveLocalDatabase(db);
+    }
+
+    const savedPayment = await this.markFeePaymentPaid({
+      libraryId: cleanLibId,
+      student: updatedStudent,
+      monthKey,
+      amount: newPaid,
+      paymentDate: resolvedDate,
+      totalFee: cleanTotal,
+      discount: cleanDiscount,
+      paidAmount: newPaid,
+      dueAmount: newDue,
+      paymentMode: resolvedMode,
+      receiptType: resolvedType,
+    });
+
+    return { updatedStudent, savedPayment };
+  },
+
+  async fetchReceiptSourceData(libraryId: string): Promise<{
+    library: Library | null;
+    students: Student[];
+    feePayments: FeePayment[];
+    shifts: Shift[];
+  }> {
+    const cleanLibId = (libraryId || '').trim();
+    const [library, students, shifts] = await Promise.all([
+      this.getLibraryById(cleanLibId).catch(() => null),
+      this.getStudentsByLibrary(cleanLibId).catch(() => [] as Student[]),
+      this.getShiftsByLibrary(cleanLibId).catch(() => [] as Shift[]),
+    ]);
+    const feePayments = await this.getFeePaymentsByLibrary(cleanLibId, students).catch(
+      () => [] as FeePayment[]
+    );
+    return { library, students, feePayments, shifts };
+  },
+
+  async uploadReceiptToStorage({
+    libraryId,
+    studentId,
+    receiptNo,
+    fileName,
+    blob,
+    meta,
+  }: {
+    libraryId: string;
+    studentId: string;
+    receiptNo: string;
+    fileName: string;
+    blob: Blob;
+    meta?: {
+      studentName?: string;
+      seatNo?: string;
+      receiptType?: string;
+      receiptNo?: string;
+      libraryName?: string;
+    };
+  }): Promise<{
+    publicUrl: string;
+    viewerUrl: string;
+    storageProvider: 'supabase' | 'server_fallback';
+    storagePath: string;
+  }> {
+    const cleanLib = (libraryId || 'library').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const cleanStu = (studentId || 'student').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const cleanRcp = (receiptNo || `rcp_${Date.now()}`).replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const storagePath = `${cleanLib}/${cleanStu}/${cleanRcp}_${Date.now()}.png`;
+    const appOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin.replace(/\/+$/, '')
+        : getQrScanBaseOrigin();
+
+    const buildViewerUrl = (params: Record<string, string>) => {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v) qs.set(k, v);
+      }
+      return `${appOrigin}/receipt?${qs.toString()}`;
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      try {
+        let uploadRes = await client.storage.from('receipts').upload(storagePath, blob, {
+          contentType: 'image/png',
+          cacheControl: '3600',
+          upsert: true,
+        });
+
+        // Self-heal if bucket wasn't created yet and role permits creating it
+        if (
+          uploadRes.error &&
+          /bucket.*not.*found|does not exist|not found/i.test(uploadRes.error.message || '')
+        ) {
+          await client.storage.createBucket('receipts', { public: true }).catch(() => {});
+          uploadRes = await client.storage.from('receipts').upload(storagePath, blob, {
+            contentType: 'image/png',
+            cacheControl: '3600',
+            upsert: true,
+          });
+        }
+
+        if (!uploadRes.error) {
+          const { data: urlData } = client.storage.from('receipts').getPublicUrl(storagePath);
+          const publicUrl = urlData?.publicUrl;
+          if (publicUrl) {
+            const viewerUrl = buildViewerUrl({
+              img: publicUrl,
+              student: meta?.studentName || '',
+              seat: meta?.seatNo || '',
+              type: meta?.receiptType || '',
+              no: meta?.receiptNo || receiptNo || '',
+              lib: meta?.libraryName || '',
+            });
+            return {
+              publicUrl,
+              viewerUrl,
+              storageProvider: 'supabase',
+              storagePath,
+            };
+          }
+        } else {
+          console.warn('Supabase Storage upload fallback triggered:', uploadRes.error.message);
+        }
+      } catch (err) {
+        console.warn('Supabase Storage upload error, falling back to server storage:', err);
+      }
+    }
+
+    // Fallback: upload base64 PNG to Express server (/api/receipts/upload)
+    const pngDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Could not read receipt PNG blob.'));
+      reader.readAsDataURL(blob);
+    });
+
+    const uploadResp = await apiPostJson<{
+      id: string;
+      fileUrl: string;
+      viewerPath: string;
+    }>('/api/receipts/upload', {
+      pngDataUrl,
+      fileName,
+      meta: meta || {},
+    });
+
+    if (!uploadResp || !uploadResp.fileUrl) {
+      throw new Error('Could not upload receipt image to cloud storage or server.');
+    }
+
+    const publicUrl = `${appOrigin}${uploadResp.fileUrl}`;
+    const viewerUrl = buildViewerUrl({
+      id: uploadResp.id,
+      student: meta?.studentName || '',
+      seat: meta?.seatNo || '',
+      type: meta?.receiptType || '',
+      no: meta?.receiptNo || receiptNo || '',
+      lib: meta?.libraryName || '',
+    });
+
+    return {
+      publicUrl,
+      viewerUrl,
+      storageProvider: 'server_fallback',
+      storagePath: uploadResp.fileUrl,
+    };
   },
 
   subscribeToFeeUpdates({

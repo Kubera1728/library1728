@@ -20,7 +20,7 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react';
-import { AttendanceRecord, AuthSession, Library, Student } from '../types/database';
+import { AttendanceRecord, Library, Student } from '../types/database';
 import { dataService, DUPLICATE_ATTENDANCE_MESSAGE, isValidStudentPin } from '../lib/supabase';
 import {
   encodeSeatQrPayload,
@@ -44,7 +44,6 @@ interface PublicQrScanPageProps {
   seatParam: string;
   libraryIdParam: string;
   onNavigateHome: () => void;
-  onOpenStudentSession: (session: AuthSession) => void;
 }
 
 interface ScanResultSuccess {
@@ -53,14 +52,12 @@ interface ScanResultSuccess {
   library: Library;
   record: AttendanceRecord;
   shiftWindow: string;
-  session: AuthSession;
 }
 
 export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
   seatParam,
   libraryIdParam,
   onNavigateHome,
-  onOpenStudentSession,
 }) => {
   const normalizedSeat = seatParam ? normalizeSeatLabel(seatParam) : '';
   const cleanLibId = (libraryIdParam || '').trim();
@@ -353,14 +350,6 @@ export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
 
       const qrPayload = encodeSeatQrPayload(student.library_id, assignedSeat);
 
-      const verifiedSession: AuthSession = {
-        code: loginRecord.code,
-        role: 'student',
-        reference_id: loginRecord.reference_id,
-        library: parentLibrary,
-        student,
-      };
-
       if (isCheckingOut && activeSession) {
         const checkInMs = new Date(activeSession.check_in_time || now.toISOString()).getTime();
         const durationMinutes = Math.max(1, Math.round((now.getTime() - checkInMs) / 60000));
@@ -379,7 +368,6 @@ export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
           library: parentLibrary,
           record: updatedRecord,
           shiftWindow: timingResult.shiftWindow,
-          session: verifiedSession,
         });
       } else {
         const dateKey = getLocalDateKey(now);
@@ -408,7 +396,6 @@ export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
           library: parentLibrary,
           record: newRecord,
           shiftWindow: timingResult.shiftWindow,
-          session: verifiedSession,
         });
       }
     } catch (err: any) {
@@ -501,7 +488,7 @@ export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
                 Library Branch Not Found
               </h2>
               <p className="text-xs font-semibold text-slate-500 leading-relaxed">
-                We couldn&apos;t locate the library associated with this QR sticker. Ask your library owner for an updated QR code or log in to your pass.
+                We couldn&apos;t locate the library associated with this QR sticker. Please ask your library owner for an updated QR code.
               </p>
             </div>
             <button
@@ -616,23 +603,15 @@ export const PublicQrScanPage: React.FC<PublicQrScanPageProps> = ({
             <div className="space-y-2">
               <button
                 type="button"
-                onClick={() => onOpenStudentSession(successResult.session)}
-                className="w-full py-3.5 px-5 rounded-2xl text-sm font-black duo-btn-green flex items-center justify-center gap-2 cursor-pointer uppercase tracking-wide"
-              >
-                <span>Open My Student Pass</span>
-                <ArrowRight className="w-4 h-4 stroke-[3]" />
-              </button>
-              <button
-                type="button"
                 onClick={() => {
                   setSuccessResult(null);
                   setPinDigits(['', '', '', '']);
                   setErrorState(null);
                   setTimeout(() => pinInputRefs.current[0]?.focus(), 50);
                 }}
-                className="w-full py-2.5 px-4 rounded-2xl text-xs font-black duo-btn-white cursor-pointer"
+                className="w-full py-3.5 px-5 rounded-2xl text-sm font-black duo-btn-green flex items-center justify-center gap-2 cursor-pointer uppercase tracking-wide"
               >
-                Check In Another Student
+                <span>Done / Check In Another Student</span>
               </button>
             </div>
           </div>

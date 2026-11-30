@@ -79,10 +79,9 @@ export interface AttendanceRecord {
 
 export interface AuthSession {
   code: string;
-  role: UserRole;
+  role: 'admin' | 'owner';
   reference_id: string | null;
   library?: Library | null;
-  student?: Student | null;
 }
 
 export interface SeatQrReference {

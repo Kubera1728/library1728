@@ -5,7 +5,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Building2, KeyRound, AlertCircle, ShieldCheck, Loader2 } from 'lucide-react';
-import { dataService, isValidStudentPin } from '../lib/supabase';
+import { dataService } from '../lib/supabase';
 import { playSound, fireDuolingoConfetti } from '../lib/utils';
 import { AuthSession, Library } from '../types/database';
 import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
@@ -66,7 +66,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       setError(
         targetOwnerLibraryId
           ? 'Please enter your Library Owner Access Code.'
-          : 'Please enter your 4-digit Student Pin or login code.'
+          : 'Please enter your Admin or Library Owner Access Code.'
       );
       return;
     }
@@ -81,7 +81,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         setError(
           targetOwnerLibraryId
             ? 'Invalid or inactive Owner Access Code. Please verify your library code.'
-            : 'Invalid or inactive Student Pin / login code. Please double-check or consult your library owner.'
+            : 'Invalid or inactive Admin / Owner Access Code. Please double-check and try again.'
         );
         setLoading(false);
         return;
@@ -151,67 +151,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
-      // 3. STUDENT LOGIN: Exclusively validate strict 4-digit numeric PIN (1000-9999) + parent library status
-      if (record.role === 'student') {
-        if (!isValidStudentPin(cleanCode) || !isValidStudentPin(record.code)) {
-          playSound('pop');
-          setError('Students must sign in with a valid 4-digit numeric Student Pin (1000–9999).');
-          setLoading(false);
-          return;
-        }
-
-        if (!record.reference_id) {
-          playSound('pop');
-          setError('No student profile is linked to this Student Pin. Please contact your library owner.');
-          setLoading(false);
-          return;
-        }
-
-        const student = await dataService.getStudentById(record.reference_id);
-        if (!student) {
-          playSound('pop');
-          setError('Student record could not be found. Please contact your library administrator.');
-          setLoading(false);
-          return;
-        }
-
-        if (student.is_active === false) {
-          playSound('pop');
-          setError('This student pass has been marked as exited. Please contact your library owner to re-enroll.');
-          setLoading(false);
-          return;
-        }
-
-        // Query the 'libraries' table for the student's parent library
-        const parentLibrary = await dataService.getLibraryById(student.library_id);
-        if (!parentLibrary) {
-          playSound('pop');
-          setError('Associated library could not be found. Please contact your library administrator.');
-          setLoading(false);
-          return;
-        }
-
-        // Block student only if their parent library is 'inactive' (or not 'active')
-        const parentLibraryStatus = (parentLibrary.subscription_status || '').trim().toLowerCase();
-        if (parentLibraryStatus !== 'active') {
-          playSound('pop');
-          setError('Your library subscription is inactive or expired. Please contact your library administrator.');
-          setLoading(false);
-          return;
-        }
-
-        // Student's parent library is active: allow login normally
-        playSound('success');
-        fireDuolingoConfetti();
-        onLoginSuccess({
-          code: record.code,
-          role: 'student',
-          reference_id: record.reference_id,
-          library: parentLibrary,
-          student,
-        });
-        return;
-      }
+      // Student portal login has been retired in favor of desk QR check-in/out
+      playSound('pop');
+      setError(
+        'Student portal login has been removed. Please scan your study desk QR sticker with your 4-digit PIN to check in or check out.'
+      );
     } catch (err: any) {
       setError(`Verification error: ${err.message || 'Could not verify code'}`);
     } finally {
@@ -236,7 +180,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <p className="mt-2.5 text-sm font-semibold text-[#777777] max-w-xs mx-auto">
             {targetOwnerLibraryId
               ? 'Owner Desk Access · Enter your Library Owner Code to open your branch dashboard.'
-              : 'Enter your 4-digit Student Pin or Admin/Owner Code to open your portal.'}
+              : 'Enter your Admin or Library Owner Access Code to open your portal.'}
           </p>
         </div>
 
@@ -274,7 +218,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 htmlFor="accessCode"
                 className="block text-xs font-black uppercase tracking-wider text-[#777777] mb-2"
               >
-                {targetOwnerLibraryId ? 'Owner Access Code' : 'Student Pin / Login Code'}
+                {targetOwnerLibraryId ? 'Owner Access Code' : 'Admin / Owner Access Code'}
               </label>
               <div className="relative">
                 <input
@@ -283,7 +227,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   placeholder={
                     targetOwnerLibraryId
                       ? 'Enter your Owner Access Code'
-                      : '4-digit Student Pin (1000–9999) or Login Code'
+                      : 'Enter Admin or Library Owner Code'
                   }
                   value={code}
                   onChange={(e) => {
@@ -323,7 +267,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 onClick={onClearTargetLibrary}
                 className="w-full py-2 text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
               >
-                Switch to standard Student / Admin login
+                Switch to standard Admin / Owner login
               </button>
             )}
           </form>

@@ -9,7 +9,6 @@ import { Navbar } from './components/Navbar';
 import { LoginScreen } from './components/LoginScreen';
 import { AdminDashboard } from './components/AdminDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
-import { StudentDashboard } from './components/StudentDashboard';
 import { PublicQrScanPage } from './components/PublicQrScanPage';
 import { PublicReceiptViewPage, ReceiptRouteParams } from './components/PublicReceiptViewPage';
 import { SupabaseModal } from './components/SupabaseModal';
@@ -90,7 +89,13 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(() => {
     try {
       const saved = sessionStorage.getItem('studylingo_session');
-      return saved ? JSON.parse(saved) : null;
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      if (parsed?.role !== 'admin' && parsed?.role !== 'owner') {
+        sessionStorage.removeItem('studylingo_session');
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -196,7 +201,13 @@ export default function App() {
   };
 
   const needsOwnerQrLogin = Boolean(ownerRouteLibId && !isOwnerQrAlreadySignedIn);
-  const isDashboardMode = Boolean(session && !scanRoute && !receiptRoute && !needsOwnerQrLogin);
+  const isDashboardMode = Boolean(
+    session &&
+      (session.role === 'admin' || session.role === 'owner') &&
+      !scanRoute &&
+      !receiptRoute &&
+      !needsOwnerQrLogin
+  );
 
   return (
     <div
@@ -233,7 +244,6 @@ export default function App() {
             seatParam={scanRoute.seat}
             libraryIdParam={scanRoute.lib}
             onNavigateHome={navigateToHome}
-            onOpenStudentSession={handleLoginSuccess}
           />
         ) : needsOwnerQrLogin || !session ? (
           <LoginScreen
@@ -254,13 +264,6 @@ export default function App() {
             key={`owner_${session.reference_id || session.library?.id || ''}_${configVersion}`}
             ownerCode={session.code}
             libraryId={session.reference_id || session.library?.id || ''}
-            onLogout={handleLogout}
-          />
-        ) : session.role === 'student' && session.student ? (
-          <StudentDashboard
-            studentCode={session.code}
-            student={session.student}
-            library={session.library}
             onLogout={handleLogout}
           />
         ) : (

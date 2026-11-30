@@ -29,6 +29,7 @@ export interface ReceiptData {
   libraryPhone?: string;
   studentId: string;
   studentName: string;
+  studentPin?: string;
   whatsappNo: string;
   admissionDate: string; // YYYY-MM-DD
   startDate: string; // YYYY-MM-DD
@@ -209,6 +210,7 @@ export function buildReceiptDataFromStudent(params: {
     libraryPhone: overrides?.libraryPhone ?? library?.contact_phone ?? '',
     studentId: student.id,
     studentName: overrides?.studentName || student.name,
+    studentPin: (overrides?.studentPin || student.student_pin || '').trim() || undefined,
     whatsappNo: overrides?.whatsappNo || student.phone || 'N/A',
     admissionDate: overrides?.admissionDate || resolvedStartOrAdmissionDate,
     startDate: overrides?.startDate || resolvedStartOrAdmissionDate,
@@ -720,6 +722,81 @@ export async function downloadReceiptPng(
   triggerDownloadUrl(dataUrl, `${safeStudent}_${safeSeat}_Receipt.png`);
 }
 
+export async function downloadReceiptPdf(
+  data: ReceiptData,
+  element?: HTMLElement | null
+): Promise<string> {
+  const pngDataUrl = await convertReceiptElementToPngDataUrl(element, data);
+  const pdf = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+
+  const imgProps = pdf.getImageProperties(pngDataUrl);
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const margin = 12;
+  const maxWidth = pageWidth - margin * 2;
+  const maxHeight = pageHeight - margin * 2;
+  const aspect = imgProps.width > 0 && imgProps.height > 0 ? imgProps.width / imgProps.height : 950 / 1320;
+
+  let renderW = maxWidth;
+  let renderH = renderW / aspect;
+  if (renderH > maxHeight) {
+    renderH = maxHeight;
+    renderW = renderH * aspect;
+  }
+  const offsetX = (pageWidth - renderW) / 2;
+  const offsetY = Math.max(margin, (pageHeight - renderH) / 2);
+
+  pdf.addImage(pngDataUrl, 'PNG', offsetX, offsetY, renderW, renderH, undefined, 'FAST');
+
+  const safeStudent = (data.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const safeSeat = (data.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt';
+  const fileName = `${safeStudent}_${safeSeat}_Receipt.pdf`;
+  pdf.save(fileName);
+  return fileName;
+}
+
+export async function downloadImageReceiptPdf(imgUrl: string, fileName: string): Promise<void> {
+  const response = await fetch(imgUrl, { mode: 'cors' });
+  if (!response.ok) throw new Error('Failed to fetch receipt image for PDF');
+  const blob = await response.blob();
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read receipt image'));
+    reader.readAsDataURL(blob);
+  });
+
+  const pdf = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+    compress: true,
+  });
+  const imgProps = pdf.getImageProperties(dataUrl);
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const margin = 12;
+  const maxWidth = pageWidth - margin * 2;
+  const maxHeight = pageHeight - margin * 2;
+  const aspect = imgProps.width > 0 && imgProps.height > 0 ? imgProps.width / imgProps.height : 950 / 1320;
+
+  let renderW = maxWidth;
+  let renderH = renderW / aspect;
+  if (renderH > maxHeight) {
+    renderH = maxHeight;
+    renderW = renderH * aspect;
+  }
+  const offsetX = (pageWidth - renderW) / 2;
+  const offsetY = Math.max(margin, (pageHeight - renderH) / 2);
+  pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, renderW, renderH, undefined, 'FAST');
+  pdf.save(fileName.replace(/\.png$/i, '.pdf'));
+}
+
 export function buildReceiptWhatsAppText(data: ReceiptData): string {
   return [
     `*${data.libraryName}*`,
@@ -753,7 +830,11 @@ export function buildReceiptLinkWhatsAppMessage(
   receiptPublicUrl: string
 ): string {
   const libName = (data.libraryName || 'Vidya Library').trim();
-  return `Hello ${data.studentName}, your library seat (# ${data.seatNo}) receipt is ready! View/Download here: ${receiptPublicUrl} - ${libName}`;
+  const pin = (data.studentPin || '').trim();
+  if (pin) {
+    return `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready! Open link: ${receiptPublicUrl} | Your Passcode (PIN): ${pin} - ${libName}`;
+  }
+  return `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready! Open link: ${receiptPublicUrl} - ${libName}`;
 }
 
 export interface InstantReceiptWhatsAppShare {
@@ -771,6 +852,7 @@ function getReceiptSnapshotSignature(data: ReceiptData): string {
   return [
     data.libraryId || '',
     data.studentId || '',
+    data.studentPin || '',
     data.receiptNo || '',
     data.receiptType || '',
     data.seatNo || '',

@@ -3,26 +3,33 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
   Download,
-  ExternalLink,
+  FileDown,
+  KeyRound,
   Loader2,
+  Lock,
   Printer,
   ReceiptIndianRupee,
+  ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { EkaSigmaIcon } from './EkaLogoMark';
+import { AdSenseBanner } from './AdSenseBanner';
 import { ReceiptHtmlTemplate } from './ReceiptPrintModal';
 import {
+  downloadImageReceiptPdf,
+  downloadReceiptPdf,
   downloadReceiptPng,
   generateReceiptPngDataUrl,
   ReceiptData,
   ReceiptKind,
 } from '../lib/receiptGenerator';
-import { dataService } from '../lib/supabase';
+import { dataService, isValidStudentPin } from '../lib/supabase';
 import { playSound } from '../lib/utils';
 
 export interface ReceiptRouteParams {
@@ -110,7 +117,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
   const initialLocalShortReceipt = useMemo(() => {
     if (!route.receiptId || hasInlineParams || route.imgUrl) return null;
     const localData = dataService.getShortReceiptLocal(route.receiptId);
-    return localData ? (localData as ReceiptData) : null;
+    if (!localData || !isValidStudentPin(localData.studentPin)) return null;
+    return localData as ReceiptData;
   }, [route.receiptId, hasInlineParams, route.imgUrl]);
 
   const [resolvedShortReceipt, setResolvedShortReceipt] = useState<ReceiptData | null>(
@@ -129,8 +137,12 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
   }, [activeReceiptData]);
 
   const inlineCardRef = useRef<HTMLDivElement | null>(null);
+  const pinInputRefs = useRef<Array<HTMLInputElement | null>>([null, null, null, null]);
 
   const [resolvedImgUrl, setResolvedImgUrl] = useState<string>(route.imgUrl || '');
+  const [resolvedPin, setResolvedPin] = useState<string>(
+    (initialLocalShortReceipt?.studentPin || '').trim()
+  );
   const [meta, setMeta] = useState(() => ({
     studentName: initialLocalShortReceipt?.studentName || route.studentName,
     seatNo: initialLocalShortReceipt?.seatNo || route.seatNo,
@@ -145,10 +157,32 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     !hasInlineParams && !initialLocalShortReceipt
   );
   const [imgError, setImgError] = useState<string | null>(null);
-  const [downloading, setDownloading] = useState<boolean>(false);
-  const [downloadedFeedback, setDownloadedFeedback] = useState<boolean>(false);
 
+  // Passcode Lock Screen State
+  const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
+  const [pendingUnlockCheck, setPendingUnlockCheck] = useState<boolean>(false);
+
+  // Download & Interstitial Ad State
+  const [downloadingType, setDownloadingType] = useState<'pdf' | 'png' | null>(null);
+  const [downloadedMessage, setDownloadedMessage] = useState<string | null>(null);
+  const [interstitialOpen, setInterstitialOpen] = useState<boolean>(false);
+  const [interstitialCountdown, setInterstitialCountdown] = useState<number>(5);
+
+  const enteredPin = pinDigits.join('');
+  const expectedPin = useMemo(() => {
+    return (activeReceiptData?.studentPin || resolvedPin || '').trim();
+  }, [activeReceiptData?.studentPin, resolvedPin]);
+
+  // Background fetch of receipt record + student PIN from Supabase
   useEffect(() => {
+    setIsUnlocked(false);
+    setPinDigits(['', '', '', '']);
+    setPinError(null);
+    setPendingUnlockCheck(false);
+    setDownloadedMessage(null);
+
     if (hasInlineParams) {
       setLoading(false);
       setImgLoading(false);
@@ -168,6 +202,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
 
     if (initialLocalShortReceipt) {
       setResolvedShortReceipt(initialLocalShortReceipt);
+      setResolvedPin((initialLocalShortReceipt.studentPin || '').trim());
       setMeta({
         studentName: initialLocalShortReceipt.studentName || route.studentName,
         seatNo: initialLocalShortReceipt.seatNo || route.seatNo,
@@ -191,7 +226,22 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
         if (cancelled) return;
         if (shortData) {
           const parsed = shortData as ReceiptData;
+          let pin = (parsed.studentPin || '').trim();
+          if (!isValidStudentPin(pin)) {
+            pin =
+              (await dataService.resolveStudentPin({
+                studentId: parsed.studentId,
+                libraryId: parsed.libraryId,
+                seatNo: parsed.seatNo,
+                studentName: parsed.studentName,
+              })) || '';
+            if (cancelled) return;
+            if (pin) {
+              parsed.studentPin = pin;
+            }
+          }
           setResolvedShortReceipt(parsed);
+          setResolvedPin(pin);
           setMeta({
             studentName: parsed.studentName || route.studentName,
             seatNo: parsed.seatNo || route.seatNo,
@@ -204,7 +254,6 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
           return;
         }
 
-        // Legacy server PNG receipt fallback for old /receipt?id=rcp_... links
         if (route.receiptId.startsWith('rcpt_')) {
           setImgLoading(false);
           setImgError(
@@ -240,29 +289,147 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [hasInlineParams, route.imgUrl, route.receiptId, initialLocalShortReceipt, route.studentName, route.seatNo, route.receiptType, route.receiptNo, route.libraryName]);
+  }, [
+    hasInlineParams,
+    route.imgUrl,
+    route.receiptId,
+    initialLocalShortReceipt,
+    route.studentName,
+    route.seatNo,
+    route.receiptType,
+    route.receiptNo,
+    route.libraryName,
+  ]);
+
+  const verifyEnteredPin = useCallback(
+    (candidatePin: string) => {
+      if (candidatePin.length < 4) {
+        setPinError('Please enter your 4-digit passcode.');
+        playSound('pop');
+        return;
+      }
+      if (loading) {
+        setPinError(null);
+        setPendingUnlockCheck(true);
+        return;
+      }
+      if (imgError && !activeReceiptData && !resolvedImgUrl) {
+        setPendingUnlockCheck(false);
+        setPinError(imgError);
+        return;
+      }
+      if (!isValidStudentPin(expectedPin)) {
+        setPendingUnlockCheck(false);
+        setPinError(
+          'Passcode could not be verified for this receipt. Please request a fresh link from your library owner.'
+        );
+        playSound('pop');
+        return;
+      }
+      if (candidatePin === expectedPin) {
+        setPendingUnlockCheck(false);
+        setPinError(null);
+        setIsUnlocked(true);
+        playSound('success');
+      } else {
+        setPendingUnlockCheck(false);
+        setPinError('Incorrect 4-digit PIN. Please check your WhatsApp message and try again.');
+        playSound('pop');
+        setPinDigits(['', '', '', '']);
+        window.setTimeout(() => pinInputRefs.current[0]?.focus(), 30);
+      }
+    },
+    [loading, imgError, activeReceiptData, resolvedImgUrl, expectedPin]
+  );
+
+  // If user submitted PIN while background fetch was still resolving, complete check immediately when ready
+  useEffect(() => {
+    if (!pendingUnlockCheck || loading) return;
+    verifyEnteredPin(enteredPin);
+  }, [pendingUnlockCheck, loading, enteredPin, verifyEnteredPin]);
 
   const safeFileName = `${(meta.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_')}_${
     (meta.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt'
   }_Receipt.png`;
 
-  const handleDownload = async () => {
+  const safePdfName = safeFileName.replace(/\.png$/i, '.pdf');
+
+  const triggerActualPdfDownload = useCallback(async () => {
     if (activeReceiptData) {
-      setDownloading(true);
-      setDownloadedFeedback(false);
+      setDownloadingType('pdf');
+      setDownloadedMessage(null);
       try {
-        await downloadReceiptPng(activeReceiptData, inlineCardRef.current);
+        const downloadedName = await downloadReceiptPdf(activeReceiptData, inlineCardRef.current);
         playSound('success');
-        setDownloadedFeedback(true);
+        setDownloadedMessage(`Receipt PDF saved as ${downloadedName}!`);
       } finally {
-        setDownloading(false);
+        setDownloadingType(null);
       }
       return;
     }
 
     if (!resolvedImgUrl) return;
-    setDownloading(true);
-    setDownloadedFeedback(false);
+    setDownloadingType('pdf');
+    setDownloadedMessage(null);
+    try {
+      await downloadImageReceiptPdf(resolvedImgUrl, safePdfName);
+      playSound('success');
+      setDownloadedMessage(`Receipt PDF saved as ${safePdfName}!`);
+    } catch {
+      const link = document.createElement('a');
+      link.href = resolvedImgUrl;
+      link.download = safeFileName;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      playSound('pop');
+    } finally {
+      setDownloadingType(null);
+    }
+  }, [activeReceiptData, resolvedImgUrl, safePdfName, safeFileName]);
+
+  // 5-second Interstitial Ad Countdown Timer
+  useEffect(() => {
+    if (!interstitialOpen) return;
+    if (interstitialCountdown <= 0) {
+      setInterstitialOpen(false);
+      void triggerActualPdfDownload();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setInterstitialCountdown((prev) => prev - 1);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [interstitialOpen, interstitialCountdown, triggerActualPdfDownload]);
+
+  const handleStartPdfDownloadWithAd = () => {
+    if (downloadingType || interstitialOpen) return;
+    playSound('pop');
+    setDownloadedMessage(null);
+    setInterstitialCountdown(5);
+    setInterstitialOpen(true);
+  };
+
+  const handleDownloadPng = async () => {
+    if (activeReceiptData) {
+      setDownloadingType('png');
+      setDownloadedMessage(null);
+      try {
+        await downloadReceiptPng(activeReceiptData, inlineCardRef.current);
+        playSound('success');
+        setDownloadedMessage(`Receipt PNG saved as ${safeFileName}!`);
+      } finally {
+        setDownloadingType(null);
+      }
+      return;
+    }
+
+    if (!resolvedImgUrl) return;
+    setDownloadingType('png');
+    setDownloadedMessage(null);
     try {
       const response = await fetch(resolvedImgUrl, { mode: 'cors' });
       if (!response.ok) throw new Error('Fetch failed');
@@ -277,7 +444,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(blobUrl), 6000);
       playSound('success');
-      setDownloadedFeedback(true);
+      setDownloadedMessage(`Receipt PNG saved as ${safeFileName}!`);
     } catch {
       const link = document.createElement('a');
       link.href = resolvedImgUrl;
@@ -290,7 +457,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
       document.body.removeChild(link);
       playSound('pop');
     } finally {
-      setDownloading(false);
+      setDownloadingType(null);
     }
   };
 
@@ -299,7 +466,59 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     window.print();
   };
 
+  const handleDigitChange = (index: number, rawVal: string) => {
+    const digitsOnly = rawVal.replace(/\D/g, '');
+    if (!digitsOnly) {
+      setPinError(null);
+      setPinDigits((prev) => {
+        const next = [...prev];
+        next[index] = '';
+        return next;
+      });
+      return;
+    }
+
+    if (digitsOnly.length > 1) {
+      const pasted = digitsOnly.slice(0, 4).split('');
+      const next = ['', '', '', ''];
+      pasted.forEach((d, idx) => {
+        next[idx] = d;
+      });
+      setPinDigits(next);
+      setPinError(null);
+      const focusIdx = Math.min(3, pasted.length);
+      pinInputRefs.current[focusIdx]?.focus();
+      return;
+    }
+
+    setPinError(null);
+    setPinDigits((prev) => {
+      const next = [...prev];
+      next[index] = digitsOnly;
+      return next;
+    });
+    if (index < 3) {
+      pinInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleDigitKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Backspace' && !pinDigits[index] && index > 0) {
+      pinInputRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowLeft' && index > 0) {
+      pinInputRefs.current[index - 1]?.focus();
+    } else if (e.key === 'ArrowRight' && index < 3) {
+      pinInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handleUnlockSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    verifyEnteredPin(enteredPin);
+  };
+
   const canShowActions = Boolean(activeReceiptData || (resolvedImgUrl && !imgError));
+  const showUnavailableCard = Boolean(!loading && imgError && !activeReceiptData && !resolvedImgUrl);
 
   return (
     <div className="min-h-screen bg-[#f7f9fa] flex flex-col">
@@ -312,11 +531,16 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
             </div>
             <div className="min-w-0">
               <h1 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
-                {meta.libraryName || 'Ekā Library Receipt'}
+                {isUnlocked
+                  ? meta.libraryName || 'Ekā Library Receipt'
+                  : 'Ekā Digital Receipt'}
               </h1>
               <p className="text-[11px] font-bold text-slate-500 truncate">
-                {meta.receiptType || 'Official Fee Receipt'}
-                {meta.receiptNo ? ` · ${meta.receiptNo}` : ''}
+                {isUnlocked
+                  ? `${meta.receiptType || 'Official Fee Receipt'}${
+                      meta.receiptNo ? ` · ${meta.receiptNo}` : ''
+                    }`
+                  : 'PIN-Protected Verification'}
               </p>
             </div>
           </div>
@@ -333,129 +557,286 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 px-3 py-4 sm:p-6 flex flex-col items-center justify-start">
-        <div className="max-w-xl w-full space-y-3.5">
-          {/* Student Summary Banner */}
-          {(meta.studentName || meta.seatNo) && (
-            <div className="bg-white duo-card px-4 py-3 flex items-center justify-between gap-2 print:hidden">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
-                  <ReceiptIndianRupee className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className="font-display text-sm font-black text-[#3c3c3c] truncate">
-                    {meta.studentName || 'Student Receipt'}
-                  </p>
-                  <p className="text-[11px] font-bold text-slate-500 truncate">
-                    {meta.seatNo ? `Seat #${meta.seatNo}` : 'Verified Digital Receipt'}
-                  </p>
-                </div>
-              </div>
-              <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black uppercase shrink-0">
-                Verified Copy
-              </span>
+      <main
+        className={`flex-1 px-3 py-4 sm:p-6 flex flex-col items-center justify-start ${
+          isUnlocked && !showUnavailableCard ? 'pb-28 sm:pb-32' : 'pb-10'
+        }`}
+      >
+        <div className="max-w-xl w-full space-y-4">
+          {showUnavailableCard ? (
+            <div className="bg-white duo-card p-6 sm:p-8 text-center space-y-3">
+              <AlertCircle className="w-10 h-10 text-red-500 mx-auto" />
+              <p className="font-display text-base font-black text-slate-800">
+                Receipt Unavailable
+              </p>
+              <p className="text-xs font-semibold text-slate-500 max-w-xs mx-auto">
+                {imgError}
+              </p>
             </div>
-          )}
-
-          {/* Action Buttons */}
-          {canShowActions && (
-            <div className="grid grid-cols-2 sm:flex items-center gap-2 print:hidden">
-              <button
-                type="button"
-                disabled={downloading}
-                onClick={() => void handleDownload()}
-                className="col-span-2 sm:flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[2px] text-white text-xs sm:text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60"
+          ) : !isUnlocked ? (
+            /* Step 2: 4-Digit PIN Passcode Lock Screen */
+            <div className="space-y-4">
+              <form
+                onSubmit={handleUnlockSubmit}
+                className="bg-white duo-card p-5 sm:p-7 space-y-5 text-center"
               >
-                {downloading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Downloading...</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-4 h-4" />
-                    <span>Download Receipt PNG</span>
-                  </>
-                )}
-              </button>
+                <div className="w-14 h-14 rounded-2xl bg-slate-900 text-white flex items-center justify-center mx-auto shadow-sm">
+                  <Lock className="w-7 h-7" />
+                </div>
 
-              <button
-                type="button"
-                onClick={handlePrint}
-                className="py-2.5 px-3.5 rounded-xl duo-btn-white text-xs font-black text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print / PDF</span>
-              </button>
+                <div className="space-y-1.5">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-black uppercase tracking-wide">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Protected Digital Receipt</span>
+                  </div>
+                  <h2 className="font-display text-xl sm:text-2xl font-black text-[#3c3c3c]">
+                    Enter 4-Digit Passcode
+                  </h2>
+                  <p className="text-xs sm:text-sm font-semibold text-slate-500 max-w-sm mx-auto">
+                    Enter the 4-digit Student PIN shared in your WhatsApp receipt message to unlock and download your fee receipt.
+                  </p>
+                </div>
 
-              {(resolvedImgUrl || inlinePreviewDataUrl) && (
-                <a
-                  href={resolvedImgUrl || inlinePreviewDataUrl}
-                  download={!resolvedImgUrl ? safeFileName : undefined}
-                  target={resolvedImgUrl ? '_blank' : undefined}
-                  rel={resolvedImgUrl ? 'noopener noreferrer' : undefined}
-                  className="py-2.5 px-3.5 rounded-xl duo-btn-white text-xs font-black text-slate-700 flex items-center justify-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Save Image</span>
-                </a>
-              )}
-            </div>
-          )}
+                {/* 4-Digit PIN Inputs */}
+                <div className="flex items-center justify-center gap-2.5 sm:gap-3.5 pt-1">
+                  {pinDigits.map((digit, idx) => (
+                    <input
+                      key={`pin-slot-${idx}`}
+                      ref={(el) => {
+                        pinInputRefs.current[idx] = el;
+                      }}
+                      type="tel"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={4}
+                      autoFocus={idx === 0}
+                      autoComplete="one-time-code"
+                      aria-label={`Passcode digit ${idx + 1}`}
+                      value={digit}
+                      onChange={(e) => handleDigitChange(idx, e.target.value)}
+                      onKeyDown={(e) => handleDigitKeyDown(idx, e)}
+                      className={`w-13 h-14 sm:w-14 sm:h-16 rounded-2xl border-2 text-center font-mono text-2xl font-black text-slate-900 bg-slate-50 focus:bg-white focus:outline-hidden transition-all ${
+                        pinError
+                          ? 'border-red-400 bg-red-50/40 focus:border-red-500'
+                          : 'border-[#e5e5e5] focus:border-[#1cb0f6]'
+                      }`}
+                    />
+                  ))}
+                </div>
 
-          {downloadedFeedback && (
-            <div className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2 print:hidden">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Receipt saved as {safeFileName}!</span>
-            </div>
-          )}
-
-          {/* Receipt Card Display */}
-          <div className="bg-white duo-card p-3 sm:p-4 flex flex-col items-center justify-center min-h-[260px] print:border-0 print:shadow-none print:p-0">
-            {activeReceiptData ? (
-              <div ref={inlineCardRef} className="w-full max-w-md mx-auto bg-white rounded-xl">
-                <ReceiptHtmlTemplate data={activeReceiptData} />
-              </div>
-            ) : loading ? (
-              <div className="py-12 flex flex-col items-center gap-2 text-slate-500">
-                <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-                <p className="text-xs font-bold">Loading digital receipt...</p>
-              </div>
-            ) : imgError ? (
-              <div className="py-10 text-center space-y-2.5 max-w-xs">
-                <AlertCircle className="w-9 h-9 text-red-500 mx-auto" />
-                <p className="font-display text-sm font-black text-slate-800">
-                  Receipt Unavailable
-                </p>
-                <p className="text-xs font-semibold text-slate-500">{imgError}</p>
-              </div>
-            ) : (
-              <div className="w-full relative">
-                {imgLoading && (
-                  <div className="py-12 flex flex-col items-center gap-2 text-slate-400">
-                    <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
-                    <span className="text-xs font-bold">Rendering receipt image...</span>
+                {loading && (
+                  <div className="flex items-center justify-center gap-1.5 text-[11px] font-bold text-slate-400">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                    <span>Syncing encrypted receipt record...</span>
                   </div>
                 )}
-                <img
-                  src={resolvedImgUrl}
-                  alt={`${meta.studentName || 'Student'} Receipt`}
-                  onLoad={() => setImgLoading(false)}
-                  onError={() => {
-                    setImgLoading(false);
-                    setImgError(
-                      'Could not load the receipt image. Please request a fresh receipt link from your library owner.'
-                    );
-                  }}
-                  className={`w-full max-w-md mx-auto rounded-xl border border-slate-200 shadow-xs ${
-                    imgLoading ? 'hidden' : 'block'
-                  }`}
-                />
+
+                {pinError && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-[#E53935] text-xs font-bold flex items-center justify-center gap-2 text-left">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{pinError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={enteredPin.length < 4 || pendingUnlockCheck}
+                  className="w-full py-3.5 px-5 rounded-2xl bg-[#58cc02] hover:bg-[#4eb802] border-b-[4px] border-[#46a302] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm sm:text-base font-black flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {pendingUnlockCheck ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying Passcode...</span>
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="w-4 h-4" />
+                      <span>Unlock Receipt</span>
+                    </>
+                  )}
+                </button>
+              </form>
+
+              {/* AdSense Banner Ad Slot on 4-Digit PIN Lock Screen */}
+              <AdSenseBanner variant="inline" />
+            </div>
+          ) : (
+            /* Unlocked Fee & Admission Receipt View */
+            <div className="space-y-3.5">
+              {/* Student Summary Banner */}
+              {(meta.studentName || meta.seatNo) && (
+                <div className="bg-white duo-card px-4 py-3 flex items-center justify-between gap-2 print:hidden">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                      <ReceiptIndianRupee className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-display text-sm font-black text-[#3c3c3c] truncate">
+                        {meta.studentName || 'Student Receipt'}
+                      </p>
+                      <p className="text-[11px] font-bold text-slate-500 truncate">
+                        {meta.seatNo ? `Seat #${meta.seatNo}` : 'Verified Digital Receipt'}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black uppercase shrink-0">
+                    Verified Copy
+                  </span>
+                </div>
+              )}
+
+              {/* Action Buttons */}
+              {canShowActions && (
+                <div className="grid grid-cols-2 sm:flex items-center gap-2 print:hidden">
+                  <button
+                    type="button"
+                    disabled={Boolean(downloadingType) || interstitialOpen}
+                    onClick={handleStartPdfDownloadWithAd}
+                    className="col-span-2 sm:flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[2px] text-white text-xs sm:text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60"
+                  >
+                    {downloadingType === 'pdf' ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Preparing PDF...</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileDown className="w-4 h-4" />
+                        <span>Download PDF</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={Boolean(downloadingType)}
+                    onClick={() => void handleDownloadPng()}
+                    className="py-2.5 px-3.5 rounded-xl duo-btn-white text-xs font-black text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {downloadingType === 'png' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Save PNG</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handlePrint}
+                    className="py-2.5 px-3.5 rounded-xl duo-btn-white text-xs font-black text-slate-800 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print</span>
+                  </button>
+                </div>
+              )}
+
+              {downloadedMessage && (
+                <div className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2 print:hidden">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{downloadedMessage}</span>
+                </div>
+              )}
+
+              {/* Receipt Card Display */}
+              <div className="bg-white duo-card p-3 sm:p-4 flex flex-col items-center justify-center min-h-[260px] print:border-0 print:shadow-none print:p-0">
+                {activeReceiptData ? (
+                  <div ref={inlineCardRef} className="w-full max-w-md mx-auto bg-white rounded-xl">
+                    <ReceiptHtmlTemplate data={activeReceiptData} />
+                  </div>
+                ) : loading ? (
+                  <div className="py-12 flex flex-col items-center gap-2 text-slate-500">
+                    <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
+                    <p className="text-xs font-bold">Loading digital receipt...</p>
+                  </div>
+                ) : imgError ? (
+                  <div className="py-10 text-center space-y-2.5 max-w-xs">
+                    <AlertCircle className="w-9 h-9 text-red-500 mx-auto" />
+                    <p className="font-display text-sm font-black text-slate-800">
+                      Receipt Unavailable
+                    </p>
+                    <p className="text-xs font-semibold text-slate-500">{imgError}</p>
+                  </div>
+                ) : (
+                  <div className="w-full relative">
+                    {imgLoading && (
+                      <div className="py-12 flex flex-col items-center gap-2 text-slate-400">
+                        <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                        <span className="text-xs font-bold">Rendering receipt image...</span>
+                      </div>
+                    )}
+                    <img
+                      src={resolvedImgUrl || inlinePreviewDataUrl}
+                      alt={`${meta.studentName || 'Student'} Receipt`}
+                      onLoad={() => setImgLoading(false)}
+                      onError={() => {
+                        setImgLoading(false);
+                        setImgError(
+                          'Could not load the receipt image. Please request a fresh receipt link from your library owner.'
+                        );
+                      }}
+                      className={`w-full max-w-md mx-auto rounded-xl border border-slate-200 shadow-xs ${
+                        imgLoading ? 'hidden' : 'block'
+                      }`}
+                    />
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </main>
+
+      {/* Fixed Bottom AdSense Banner on Unlocked Receipt View */}
+      {isUnlocked && !showUnavailableCard && <AdSenseBanner variant="sticky-bottom" />}
+
+      {/* 5-Second Full-Screen Interstitial Ad Overlay on PDF Download */}
+      {interstitialOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="interstitial-ad-title"
+          className="fixed inset-0 z-[90] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4 print:hidden"
+        >
+          <div className="bg-white border-3 border-slate-200 rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 text-sky-700 text-[10px] font-black uppercase">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Preparing PDF Receipt</span>
+              </div>
+              <span className="px-3 py-1 rounded-full bg-slate-900 text-white font-mono text-xs font-black tabular-nums">
+                {interstitialCountdown}s
+              </span>
+            </div>
+
+            <div className="space-y-1.5 text-center">
+              <h3
+                id="interstitial-ad-title"
+                className="font-display text-base sm:text-lg font-black text-[#3c3c3c]"
+              >
+                Your download will start in {interstitialCountdown}s...
+              </h3>
+              <p className="text-xs font-semibold text-slate-500">
+                Please wait a moment while your verified PDF receipt is generated.
+              </p>
+              <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden mt-2">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-1000 ease-linear"
+                  style={{ width: `${((5 - interstitialCountdown) / 5) * 100}%` }}
+                />
+              </div>
+            </div>
+
+            <AdSenseBanner variant="interstitial" />
+
+            <div className="flex items-center justify-center gap-2 text-[11px] font-bold text-slate-500 pt-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+              <span>Auto-starting PDF download when timer completes...</span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

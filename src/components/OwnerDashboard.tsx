@@ -660,6 +660,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setQuickWaError(null);
     if (receiptSuccessPopup) {
       try {
+        const resolvedPin =
+          receiptSuccessPopup.student.student_pin ||
+          studentPinMap[receiptSuccessPopup.student.id] ||
+          '';
         const receiptData = buildReceiptDataFromStudent({
           student: receiptSuccessPopup.student,
           library,
@@ -672,6 +676,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             discount: receiptSuccessPopup.discount,
             paidAmount: receiptSuccessPopup.paidAmount,
             dueAmount: receiptSuccessPopup.dueAmount,
+            ...(resolvedPin ? { studentPin: resolvedPin } : {}),
           },
         });
         persistShortReceiptInBackground(receiptData);
@@ -679,7 +684,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         // ignore
       }
     }
-  }, [selectedSeatForDetails, receiptSuccessPopup]);
+  }, [selectedSeatForDetails, receiptSuccessPopup, studentPinMap]);
 
   const forcePersistReceiptForStudent = (
     student: Student,
@@ -696,15 +701,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   ) => {
     try {
+      const resolvedPin = studentPinMap[student.id] || student.student_pin || '';
+      const baseOverrides =
+        options?.overrides ||
+        (options?.receiptType ? { receiptType: options.receiptType } : undefined);
       const receiptData = buildReceiptDataFromStudent({
         student,
         library,
         feePayments,
         shifts,
         monthKey: options?.monthKey,
-        overrides:
-          options?.overrides ||
-          (options?.receiptType ? { receiptType: options.receiptType } : undefined),
+        overrides: {
+          ...(baseOverrides || {}),
+          ...(resolvedPin ? { studentPin: resolvedPin } : {}),
+        },
       });
       persistShortReceiptInBackground(receiptData, undefined, true);
     } catch {
@@ -728,15 +738,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   ): string | null => {
     if (!isValidWhatsAppPhone(student.phone)) return null;
     try {
+      const resolvedPin = studentPinMap[student.id] || student.student_pin || '';
+      const baseOverrides =
+        options?.overrides ||
+        (options?.receiptType ? { receiptType: options.receiptType } : undefined);
       const receiptData = buildReceiptDataFromStudent({
         student,
         library,
         feePayments,
         shifts,
         monthKey: options?.monthKey,
-        overrides:
-          options?.overrides ||
-          (options?.receiptType ? { receiptType: options.receiptType } : undefined),
+        overrides: {
+          ...(baseOverrides || {}),
+          ...(resolvedPin ? { studentPin: resolvedPin } : {}),
+        },
       });
       return buildInstantReceiptShareUrl(receiptData).waUrl;
     } catch {
@@ -1964,6 +1979,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         if (nextPinToSave) {
           await dataService.updateStudentPin(editingStudent.id, nextPinToSave);
         }
+        const resolvedEditPin =
+          nextPinToSave || editingStudent.student_pin || studentPinMap[editingStudent.id] || '';
+        if (resolvedEditPin) {
+          setStudentPinMap((prev) => ({ ...prev, [editingStudent.id]: resolvedEditPin }));
+        }
         const updatedStudentPayload: Student = {
           ...editingStudent,
           name: studentForm.name.trim(),
@@ -1972,6 +1992,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           shift: studentForm.shift,
           subscription_start: studentForm.subscription_start,
           subscription_end: studentForm.subscription_end,
+          student_pin: resolvedEditPin || editingStudent.student_pin,
           notes: editNotesWithFeeTags,
         };
         await dataService.updateStudent({
@@ -2091,11 +2112,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         subscription_start: studentForm.subscription_start,
         subscription_end: studentForm.subscription_end,
         is_active: true,
+        student_pin: generatedPin,
         notes: finalNewNotes,
       };
 
       try {
         await dataService.createStudent(newStudent, generatedPin);
+        setStudentPinMap((prev) => ({ ...prev, [studentId]: generatedPin }));
         const savedFees = await dataService
           .markFeePaymentsPaid({
             libraryId,
@@ -8858,6 +8881,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         libraryId={libraryId}
         library={library}
         student={receiptTarget?.student || null}
+        studentPin={
+          receiptTarget
+            ? studentPinMap[receiptTarget.student.id] || receiptTarget.student.student_pin || ''
+            : ''
+        }
         feePayments={feePayments}
         shifts={shifts}
         monthKey={receiptTarget?.monthKey}

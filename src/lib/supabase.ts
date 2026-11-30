@@ -671,6 +671,7 @@ CREATE TABLE IF NOT EXISTS public.receipts (
   library_phone TEXT,
   student_name TEXT NOT NULL,
   phone TEXT,
+  student_pin TEXT,
   seat_number TEXT NOT NULL,
   shift TEXT,
   admission_date TEXT,
@@ -689,6 +690,8 @@ CREATE TABLE IF NOT EXISTS public.receipts (
   created_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL,
   updated_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL
 );
+
+ALTER TABLE public.receipts ADD COLUMN IF NOT EXISTS student_pin TEXT;
 
 GRANT ALL ON TABLE public.receipts TO anon, authenticated;
 ALTER TABLE public.receipts ENABLE ROW LEVEL SECURITY;
@@ -3851,18 +3854,122 @@ export const dataService = {
     }
   },
 
+  async resolveStudentPin(params: {
+    studentId?: string | null;
+    libraryId?: string | null;
+    seatNo?: string | null;
+    studentName?: string | null;
+  }): Promise<string | null> {
+    const cleanStuId =
+      params.studentId && params.studentId !== 'public' ? String(params.studentId).trim() : '';
+    const cleanLibId = params.libraryId ? String(params.libraryId).trim() : '';
+    const cleanSeat = params.seatNo ? normalizeSeatLabel(String(params.seatNo)) : '';
+    const cleanName = params.studentName ? String(params.studentName).trim() : '';
+
+    if (!getSupabaseClient()) {
+      await hydrateSupabaseConfigFromServer().catch(() => false);
+    }
+    const client = getSupabaseClient();
+
+    if (client) {
+      if (cleanStuId) {
+        try {
+          const [stuRes, loginRes] = await Promise.all([
+            client.from('students').select('student_pin').eq('id', cleanStuId).maybeSingle(),
+            client
+              .from('all_logins')
+              .select('code')
+              .eq('reference_id', cleanStuId)
+              .eq('role', 'student')
+              .maybeSingle(),
+          ]);
+          const stuPin = String(stuRes.data?.student_pin || '').trim();
+          if (isValidStudentPin(stuPin)) return stuPin;
+          const loginPin = String(loginRes.data?.code || '').trim();
+          if (isValidStudentPin(loginPin)) return loginPin;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (cleanLibId && (cleanSeat || cleanName)) {
+        try {
+          let query = client
+            .from('students')
+            .select('id, student_pin, seat_number, name')
+            .eq('library_id', cleanLibId);
+          if (cleanSeat) {
+            query = query.ilike('seat_number', cleanSeat);
+          }
+          const { data: rows } = await query.limit(5);
+          const matched = (rows || []).find((r: any) => {
+            if (cleanName && String(r.name || '').trim().toLowerCase() === cleanName.toLowerCase()) {
+              return true;
+            }
+            return Boolean(cleanSeat && normalizeSeatLabel(r.seat_number || '') === cleanSeat);
+          }) || (rows || [])[0];
+          if (matched) {
+            const directPin = String(matched.student_pin || '').trim();
+            if (isValidStudentPin(directPin)) return directPin;
+            const { data: loginRow } = await client
+              .from('all_logins')
+              .select('code')
+              .eq('reference_id', matched.id)
+              .eq('role', 'student')
+              .maybeSingle();
+            const codePin = String(loginRow?.code || '').trim();
+            if (isValidStudentPin(codePin)) return codePin;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const db = getLocalDatabase();
+    if (cleanStuId) {
+      const stu = (db.students || []).find((s) => s.id === cleanStuId);
+      if (stu && isValidStudentPin(stu.student_pin)) return stu.student_pin!.trim();
+      const login = (db.logins || []).find(
+        (l) => l.role === 'student' && l.reference_id === cleanStuId && isValidStudentPin(l.code)
+      );
+      if (login) return login.code.trim();
+    }
+    return null;
+  },
+
   async saveShortReceipt(id: string, receiptData: Record<string, any>): Promise<void> {
     const cleanId = String(id || '')
       .replace(/[^a-zA-Z0-9_-]/g, '')
       .slice(0, 64);
     if (!cleanId || !receiptData || typeof receiptData !== 'object') return;
 
+    if (!getSupabaseClient()) {
+      await hydrateSupabaseConfigFromServer().catch(() => false);
+    }
+
+    let resolvedPin = String(receiptData.studentPin || '').trim();
+    if (!isValidStudentPin(resolvedPin)) {
+      resolvedPin =
+        (await this.resolveStudentPin({
+          studentId: receiptData.studentId,
+          libraryId: receiptData.libraryId,
+          seatNo: receiptData.seatNo,
+          studentName: receiptData.studentName,
+        })) || resolvedPin;
+    }
+
+    const enrichedReceiptData =
+      resolvedPin && resolvedPin !== receiptData.studentPin
+        ? { ...receiptData, studentPin: resolvedPin }
+        : receiptData;
+
     // 1. Always save locally synchronously
-    this.saveShortReceiptLocal(cleanId, receiptData);
+    this.saveShortReceiptLocal(cleanId, enrichedReceiptData);
 
     const payload = {
       id: cleanId,
-      receiptData,
+      receiptData: enrichedReceiptData,
       createdAt: new Date().toISOString(),
     };
 
@@ -3872,13 +3979,9 @@ export const dataService = {
     tasks.push(
       apiPostJson('/api/receipts/short', {
         id: cleanId,
-        receiptData,
+        receiptData: enrichedReceiptData,
       }).catch(() => null)
     );
-
-    if (!getSupabaseClient()) {
-      await hydrateSupabaseConfigFromServer().catch(() => false);
-    }
 
     const client = getSupabaseClient();
     if (client) {
@@ -3890,33 +3993,35 @@ export const dataService = {
             try {
               const row = {
                 id: cleanId,
-                library_id: receiptData.libraryId || null,
+                library_id: enrichedReceiptData.libraryId || null,
                 student_id:
-                  receiptData.studentId && receiptData.studentId !== 'public'
-                    ? String(receiptData.studentId)
+                  enrichedReceiptData.studentId && enrichedReceiptData.studentId !== 'public'
+                    ? String(enrichedReceiptData.studentId)
                     : null,
-                receipt_no: receiptData.receiptNo || null,
-                receipt_type: receiptData.receiptType || 'Admission Receipt',
-                library_name: receiptData.libraryName || null,
-                library_location: receiptData.libraryLocation || null,
-                library_phone: receiptData.libraryPhone || null,
-                student_name: receiptData.studentName || 'Student',
-                phone: receiptData.whatsappNo || null,
-                seat_number: receiptData.seatNo || '-',
-                shift: receiptData.shift || null,
-                admission_date: receiptData.admissionDate || null,
-                start_date: receiptData.startDate || null,
-                valid_till: receiptData.validTill || null,
-                total_fees: Number(receiptData.totalFees) || 0,
-                discount: Number(receiptData.discount) || 0,
-                paid_amount: Number(receiptData.paidAmount) || 0,
-                due_amount: Number(receiptData.dueAmount) || 0,
-                payment_mode: receiptData.paymentMode || 'Cash',
-                payment_date: receiptData.paymentDate || null,
-                next_due_date: receiptData.nextDueDate || null,
-                owner_name: receiptData.ownerName || null,
-                authorised_sign_label: receiptData.authorisedSignLabel || 'Authorised Signatory',
-                receipt_json: receiptData,
+                receipt_no: enrichedReceiptData.receiptNo || null,
+                receipt_type: enrichedReceiptData.receiptType || 'Admission Receipt',
+                library_name: enrichedReceiptData.libraryName || null,
+                library_location: enrichedReceiptData.libraryLocation || null,
+                library_phone: enrichedReceiptData.libraryPhone || null,
+                student_name: enrichedReceiptData.studentName || 'Student',
+                phone: enrichedReceiptData.whatsappNo || null,
+                student_pin: resolvedPin || null,
+                seat_number: enrichedReceiptData.seatNo || '-',
+                shift: enrichedReceiptData.shift || null,
+                admission_date: enrichedReceiptData.admissionDate || null,
+                start_date: enrichedReceiptData.startDate || null,
+                valid_till: enrichedReceiptData.validTill || null,
+                total_fees: Number(enrichedReceiptData.totalFees) || 0,
+                discount: Number(enrichedReceiptData.discount) || 0,
+                paid_amount: Number(enrichedReceiptData.paidAmount) || 0,
+                due_amount: Number(enrichedReceiptData.dueAmount) || 0,
+                payment_mode: enrichedReceiptData.paymentMode || 'Cash',
+                payment_date: enrichedReceiptData.paymentDate || null,
+                next_due_date: enrichedReceiptData.nextDueDate || null,
+                owner_name: enrichedReceiptData.ownerName || null,
+                authorised_sign_label:
+                  enrichedReceiptData.authorisedSignLabel || 'Authorised Signatory',
+                receipt_json: enrichedReceiptData,
                 updated_at: new Date().toISOString(),
               };
 
@@ -3936,10 +4041,10 @@ export const dataService = {
                 const retry = await client.from('receipts').upsert(
                   {
                     id: cleanId,
-                    student_name: receiptData.studentName || 'Student',
-                    phone: receiptData.whatsappNo || null,
-                    seat_number: receiptData.seatNo || '-',
-                    receipt_json: receiptData,
+                    student_name: enrichedReceiptData.studentName || 'Student',
+                    phone: enrichedReceiptData.whatsappNo || null,
+                    seat_number: enrichedReceiptData.seatNo || '-',
+                    receipt_json: enrichedReceiptData,
                   },
                   { onConflict: 'id' }
                 );
@@ -4022,9 +4127,9 @@ export const dataService = {
       .slice(0, 64);
     if (!cleanId) return null;
 
-    // 1. Immediate localStorage check (same-device instant hit)
+    // 1. Immediate localStorage check if complete with studentPin
     const localHit = this.getShortReceiptLocal(cleanId);
-    if (localHit) return localHit;
+    if (localHit && isValidStudentPin(localHit.studentPin)) return localHit;
 
     // Ensure Supabase config is hydrated on fresh public tabs (/r?id=...)
     if (!getSupabaseClient()) {
@@ -4045,17 +4150,34 @@ export const dataService = {
         if (!error && data) {
           const jsonPayload =
             data.receipt_json && typeof data.receipt_json === 'object' ? data.receipt_json : {};
+          let resolvedPin = String(jsonPayload.studentPin || data.student_pin || '').trim();
+          const studentId = jsonPayload.studentId || data.student_id || 'public';
+          const libraryId = jsonPayload.libraryId || data.library_id || undefined;
+          const studentName = jsonPayload.studentName || data.student_name || 'Student';
+          const seatNo = jsonPayload.seatNo || data.seat_number || '-';
+
+          if (!isValidStudentPin(resolvedPin)) {
+            resolvedPin =
+              (await this.resolveStudentPin({
+                studentId,
+                libraryId,
+                seatNo,
+                studentName,
+              })) || resolvedPin;
+          }
+
           const normalized: Record<string, any> = {
             receiptNo: jsonPayload.receiptNo || data.receipt_no || cleanId,
             receiptType: jsonPayload.receiptType || data.receipt_type || 'Admission Receipt',
-            libraryId: jsonPayload.libraryId || data.library_id || undefined,
+            libraryId,
             libraryName: jsonPayload.libraryName || data.library_name || 'Study Library & Reading Hall',
             libraryLocation: jsonPayload.libraryLocation ?? data.library_location ?? undefined,
             libraryPhone: jsonPayload.libraryPhone ?? data.library_phone ?? undefined,
-            studentId: jsonPayload.studentId || data.student_id || 'public',
-            studentName: jsonPayload.studentName || data.student_name || 'Student',
+            studentId,
+            studentName,
+            ...(resolvedPin ? { studentPin: resolvedPin } : {}),
             whatsappNo: jsonPayload.whatsappNo ?? data.phone ?? '',
-            seatNo: jsonPayload.seatNo || data.seat_number || '-',
+            seatNo,
             shift: jsonPayload.shift || data.shift || 'Regular Shift',
             admissionDate:
               jsonPayload.admissionDate || data.admission_date || data.start_date || data.payment_date || '',
@@ -4167,6 +4289,11 @@ export const dataService = {
             const seed = String(stuRow.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '001';
             const datePart = String(paymentDate).replace(/-/g, '').slice(2);
 
+            const resolvedStuPin =
+              (isValidStudentPin(stuRow.student_pin) ? stuRow.student_pin : null) ||
+              (await this.resolveStudentPin({ studentId: stuRow.id })) ||
+              undefined;
+
             return {
               receiptNo: `EKA-${datePart}-${cleanSeat.replace(/[^A-Z0-9]/g, '')}-${seed}`,
               receiptType,
@@ -4176,6 +4303,7 @@ export const dataService = {
               libraryPhone: lib?.contact_phone || undefined,
               studentId: stuRow.id,
               studentName: stuRow.name || 'Student',
+              ...(resolvedStuPin ? { studentPin: resolvedStuPin } : {}),
               whatsappNo: stuRow.phone || '',
               seatNo: cleanSeat,
               shift: stuRow.shift || 'Regular Shift',
@@ -4243,11 +4371,22 @@ export const dataService = {
     const results = await Promise.allSettled(resolvers);
     for (const r of results) {
       if (r.status === 'fulfilled' && r.value) {
-        this.saveShortReceiptLocal(cleanId, r.value);
-        return r.value;
+        const val = { ...r.value };
+        if (!isValidStudentPin(val.studentPin)) {
+          const pin = await this.resolveStudentPin({
+            studentId: val.studentId,
+            libraryId: val.libraryId,
+            seatNo: val.seatNo,
+            studentName: val.studentName,
+          });
+          if (pin) val.studentPin = pin;
+        }
+        this.saveShortReceiptLocal(cleanId, val);
+        return val;
       }
     }
 
+    if (localHit) return localHit;
     return null;
   },
 

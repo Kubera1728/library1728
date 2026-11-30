@@ -334,6 +334,7 @@ interface SingleReceiptModalProps {
   libraryId: string;
   library: Library | null;
   student: Student | null;
+  studentPin?: string;
   feePayments: FeePayment[];
   shifts: Shift[];
   monthKey?: string;
@@ -347,6 +348,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
   libraryId,
   library,
   student,
+  studentPin,
   feePayments,
   shifts,
   monthKey,
@@ -356,6 +358,9 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
   const [freshLibrary, setFreshLibrary] = useState<Library | null>(library);
   const [freshStudent, setFreshStudent] = useState<Student | null>(student);
   const [freshPayments, setFreshPayments] = useState<FeePayment[]>(feePayments);
+  const [resolvedStudentPin, setResolvedStudentPin] = useState<string>(
+    (studentPin || student?.student_pin || '').trim()
+  );
   const [syncingSupabase, setSyncingSupabase] = useState(false);
 
   const [receiptType, setReceiptType] = useState<ReceiptKind>(
@@ -384,6 +389,8 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     setFreshLibrary(library);
     setFreshStudent(student);
     setFreshPayments(feePayments);
+    const initialPin = (studentPin || student.student_pin || '').trim();
+    setResolvedStudentPin(initialPin);
 
     const initialData = buildReceiptDataFromStudent({
       student,
@@ -391,7 +398,10 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
       feePayments,
       shifts,
       monthKey,
-      overrides: initialReceiptType ? { receiptType: initialReceiptType } : undefined,
+      overrides: {
+        ...(initialReceiptType ? { receiptType: initialReceiptType } : {}),
+        ...(initialPin ? { studentPin: initialPin } : {}),
+      },
     });
     setReceiptType(initialData.receiptType);
     setTotalFees(initialData.totalFees);
@@ -402,12 +412,30 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
 
     let cancelled = false;
     setSyncingSupabase(true);
-    dataService
-      .fetchReceiptSourceData(libraryId)
-      .then((res) => {
+    Promise.all([
+      dataService.fetchReceiptSourceData(libraryId),
+      initialPin
+        ? Promise.resolve(initialPin)
+        : dataService
+            .resolveStudentPin({
+              studentId: student.id,
+              libraryId,
+              seatNo: student.seat_number,
+              studentName: student.name,
+            })
+            .catch(() => null),
+    ])
+      .then(([res, fetchedPin]) => {
         if (cancelled) return;
         if (res.library) setFreshLibrary(res.library);
         const latestStu = res.students.find((s) => s.id === student.id) || student;
+        const effectivePin = (
+          initialPin ||
+          fetchedPin ||
+          latestStu.student_pin ||
+          ''
+        ).trim();
+        if (effectivePin) setResolvedStudentPin(effectivePin);
         setFreshStudent(latestStu);
         setFreshPayments(res.feePayments);
 
@@ -417,7 +445,10 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
           feePayments: res.feePayments,
           shifts: res.shifts.length > 0 ? res.shifts : shifts,
           monthKey,
-          overrides: initialReceiptType ? { receiptType: initialReceiptType } : undefined,
+          overrides: {
+            ...(initialReceiptType ? { receiptType: initialReceiptType } : {}),
+            ...(effectivePin ? { studentPin: effectivePin } : {}),
+          },
         });
         setReceiptType(refreshed.receiptType);
         setTotalFees(refreshed.totalFees);
@@ -433,12 +464,18 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, student?.id, libraryId]);
+  }, [isOpen, student?.id, libraryId, studentPin]);
 
   const dueAmount = Math.max(0, Math.round(totalFees - discount - paidAmount));
 
   const receiptData: ReceiptData | null = useMemo(() => {
     if (!freshStudent) return null;
+    const effectivePin = (
+      resolvedStudentPin ||
+      studentPin ||
+      freshStudent.student_pin ||
+      ''
+    ).trim();
     return buildReceiptDataFromStudent({
       student: freshStudent,
       library: freshLibrary,
@@ -453,6 +490,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
         dueAmount,
         paymentMode,
         nextDueDate: nextDueDate || freshStudent.subscription_end,
+        ...(effectivePin ? { studentPin: effectivePin } : {}),
       },
     });
   }, [
@@ -468,6 +506,8 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     dueAmount,
     paymentMode,
     nextDueDate,
+    resolvedStudentPin,
+    studentPin,
   ]);
 
   const previewPngUrl = useMemo(() => {

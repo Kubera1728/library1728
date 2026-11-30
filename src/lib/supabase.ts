@@ -3761,6 +3761,175 @@ export const dataService = {
     };
   },
 
+  saveShortReceiptLocal(id: string, receiptData: Record<string, any>): void {
+    if (typeof window === 'undefined' || !id || !receiptData) return;
+    const cleanId = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!cleanId) return;
+    try {
+      const storageKey = 'eka_short_receipts_v1';
+      const raw = localStorage.getItem(storageKey);
+      const map: Record<string, { id: string; receiptData: Record<string, any>; createdAt: string }> =
+        raw ? JSON.parse(raw) : {};
+      map[cleanId] = {
+        id: cleanId,
+        receiptData,
+        createdAt: new Date().toISOString(),
+      };
+      const entries = Object.entries(map);
+      if (entries.length > 150) {
+        entries.sort(
+          (a, b) =>
+            new Date(b[1]?.createdAt || 0).getTime() - new Date(a[1]?.createdAt || 0).getTime()
+        );
+        const trimmed = Object.fromEntries(entries.slice(0, 150));
+        localStorage.setItem(storageKey, JSON.stringify(trimmed));
+      } else {
+        localStorage.setItem(storageKey, JSON.stringify(map));
+      }
+    } catch {
+      // ignore localStorage quota errors
+    }
+  },
+
+  getShortReceiptLocal(id: string): Record<string, any> | null {
+    if (typeof window === 'undefined' || !id) return null;
+    const cleanId = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!cleanId) return null;
+    try {
+      const raw = localStorage.getItem('eka_short_receipts_v1');
+      if (!raw) return null;
+      const map = JSON.parse(raw) as Record<string, { receiptData?: Record<string, any> }>;
+      const entry = map?.[cleanId];
+      return entry?.receiptData && typeof entry.receiptData === 'object' ? entry.receiptData : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async saveShortReceipt(id: string, receiptData: Record<string, any>): Promise<void> {
+    const cleanId = String(id || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    if (!cleanId || !receiptData || typeof receiptData !== 'object') return;
+
+    // 1. Always save locally synchronously
+    this.saveShortReceiptLocal(cleanId, receiptData);
+
+    const payload = {
+      id: cleanId,
+      receiptData,
+      createdAt: new Date().toISOString(),
+    };
+
+    const tasks: Promise<unknown>[] = [];
+
+    // 2. Persist to Express server fallback (/api/receipts/short)
+    tasks.push(
+      apiPostJson('/api/receipts/short', {
+        id: cleanId,
+        receiptData,
+      }).catch(() => null)
+    );
+
+    // 3. Persist lightweight JSON to Supabase Storage ('receipts' bucket -> links/<id>.json)
+    const client = getSupabaseClient();
+    if (client) {
+      tasks.push(
+        (async () => {
+          try {
+            const storagePath = `links/${cleanId}.json`;
+            const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+            let uploadRes = await client.storage.from('receipts').upload(storagePath, blob, {
+              contentType: 'application/json',
+              cacheControl: '3600',
+              upsert: true,
+            });
+            if (
+              uploadRes.error &&
+              /bucket.*not.*found|does not exist|not found/i.test(uploadRes.error.message || '')
+            ) {
+              await client.storage.createBucket('receipts', { public: true }).catch(() => {});
+              await client.storage.from('receipts').upload(storagePath, blob, {
+                contentType: 'application/json',
+                cacheControl: '3600',
+                upsert: true,
+              });
+            }
+          } catch {
+            // ignore background storage error
+          }
+        })()
+      );
+    }
+
+    await Promise.allSettled(tasks);
+  },
+
+  async getShortReceipt(id: string): Promise<Record<string, any> | null> {
+    const cleanId = String(id || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    if (!cleanId) return null;
+
+    // 1. Immediate localStorage check
+    const localHit = this.getShortReceiptLocal(cleanId);
+    if (localHit) return localHit;
+
+    // 2. Check Supabase Storage & Express server in parallel
+    const resolvers: Promise<Record<string, any> | null>[] = [];
+
+    const client = getSupabaseClient();
+    if (client) {
+      resolvers.push(
+        (async () => {
+          try {
+            const storagePath = `links/${cleanId}.json`;
+            const dl = await client.storage.from('receipts').download(storagePath);
+            if (!dl.error && dl.data) {
+              const txt = await dl.data.text();
+              const parsed = JSON.parse(txt);
+              if (parsed?.receiptData && typeof parsed.receiptData === 'object') {
+                return parsed.receiptData as Record<string, any>;
+              }
+            }
+            const { data: urlData } = client.storage.from('receipts').getPublicUrl(storagePath);
+            if (urlData?.publicUrl) {
+              const resp = await fetch(`${urlData.publicUrl}?t=${Date.now()}`);
+              if (resp.ok) {
+                const parsed = await resp.json();
+                if (parsed?.receiptData && typeof parsed.receiptData === 'object') {
+                  return parsed.receiptData as Record<string, any>;
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return null;
+        })()
+      );
+    }
+
+    resolvers.push(
+      (async () => {
+        const res = await apiGetJson<{ receiptData?: Record<string, any> }>(
+          `/api/receipts/short/${encodeURIComponent(cleanId)}`
+        );
+        return res?.receiptData && typeof res.receiptData === 'object' ? res.receiptData : null;
+      })()
+    );
+
+    const results = await Promise.allSettled(resolvers);
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value) {
+        this.saveShortReceiptLocal(cleanId, r.value);
+        return r.value;
+      }
+    }
+
+    return null;
+  },
+
   subscribeToFeeUpdates({
     libraryId,
     onUpdate,

@@ -1140,6 +1140,61 @@ async function startServer() {
     }
   });
 
+  app.post('/api/receipts/short', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        id?: string;
+        receiptData?: Record<string, unknown>;
+      };
+      const cleanId = String(body.id || '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64);
+      if (!cleanId || !body.receiptData || typeof body.receiptData !== 'object') {
+        res.status(400).json({ error: 'Valid receipt ID and receiptData payload are required.' });
+        return;
+      }
+
+      if (!fs.existsSync(RECEIPTS_DIR)) {
+        fs.mkdirSync(RECEIPTS_DIR, { recursive: true });
+      }
+
+      const payload = {
+        id: cleanId,
+        receiptData: body.receiptData,
+        createdAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(path.join(RECEIPTS_DIR, `${cleanId}.json`), JSON.stringify(payload), 'utf8');
+      res.json({ ok: true, id: cleanId });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not save short receipt.' });
+    }
+  });
+
+  app.get('/api/receipts/short/:id', (req: Request, res: Response) => {
+    const cleanId = String(req.params.id || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    if (!cleanId) {
+      res.status(400).json({ error: 'Invalid receipt ID' });
+      return;
+    }
+    const jsonPath = path.join(RECEIPTS_DIR, `${cleanId}.json`);
+    if (!fs.existsSync(jsonPath)) {
+      res.status(404).json({ error: 'Short receipt not found' });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      if (!parsed || typeof parsed.receiptData !== 'object') {
+        res.status(404).json({ error: 'Short receipt payload not found' });
+        return;
+      }
+      res.json(parsed);
+    } catch {
+      res.status(500).json({ error: 'Failed to read short receipt' });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

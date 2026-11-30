@@ -752,20 +752,82 @@ export function buildReceiptLinkWhatsAppMessage(
   data: ReceiptData,
   receiptPublicUrl: string
 ): string {
-  return `Hello ${data.studentName}, here is your library receipt for Seat ${data.seatNo}: ${receiptPublicUrl}`;
+  const libName = (data.libraryName || 'Vidya Library').trim();
+  return `Hello ${data.studentName}, your library seat (# ${data.seatNo}) receipt is ready! View/Download here: ${receiptPublicUrl} - ${libName}`;
 }
 
 export interface InstantReceiptWhatsAppShare {
   method: 'wa_instant_link';
+  shortId: string;
   waUrl: string;
   viewerUrl: string;
   message: string;
 }
 
+const shortReceiptIdCache = new Map<string, string>();
+const persistedShortReceiptSignatures = new Set<string>();
+
+function getReceiptSnapshotSignature(data: ReceiptData): string {
+  return [
+    data.libraryId || '',
+    data.studentId || '',
+    data.receiptNo || '',
+    data.receiptType || '',
+    data.seatNo || '',
+    data.studentName || '',
+    data.whatsappNo || '',
+    data.shift || '',
+    data.admissionDate || '',
+    data.startDate || '',
+    data.validTill || '',
+    data.paymentDate || '',
+    data.nextDueDate || '',
+    data.paymentMode || '',
+    String(data.totalFees ?? 0),
+    String(data.discount ?? 0),
+    String(data.paidAmount ?? 0),
+    String(data.dueAmount ?? 0),
+    data.libraryName || '',
+  ].join('|');
+}
+
+export function generateShortReceiptId(data: ReceiptData): string {
+  const sig = getReceiptSnapshotSignature(data);
+  const cached = shortReceiptIdCache.get(sig);
+  if (cached) return cached;
+
+  const cleanSeat =
+    (data.seatNo || 'SEAT')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 6) || 'SEAT';
+  const randCode = Math.random().toString(36).slice(2, 5).padEnd(3, '7');
+  const shortId = `rcpt_${cleanSeat}_${randCode}`;
+  shortReceiptIdCache.set(sig, shortId);
+  return shortId;
+}
+
+export function persistShortReceiptInBackground(data: ReceiptData, shortId?: string): string {
+  const id = shortId || generateShortReceiptId(data);
+  const sig = getReceiptSnapshotSignature(data);
+  const syncKey = `${id}::${sig}`;
+
+  // Always update localStorage synchronously so immediate reloads work offline
+  dataService.saveShortReceiptLocal(id, data);
+
+  if (!persistedShortReceiptSignatures.has(syncKey)) {
+    persistedShortReceiptSignatures.add(syncKey);
+    void dataService.saveShortReceipt(id, data).catch(() => {
+      persistedShortReceiptSignatures.delete(syncKey);
+    });
+  }
+  return id;
+}
+
 /**
- * Constructs an instant, lightweight dynamic receipt URL on-the-fly with zero file uploads or image rendering delays.
+ * Constructs a short, instant receipt URL (`https://.../r?id=rcpt_...`) with zero blocking delays.
  */
-export function buildInstantReceiptViewerUrl(data: ReceiptData): string {
+export function buildInstantReceiptViewerUrl(data: ReceiptData, shortId?: string): string {
   const host = typeof window !== 'undefined' ? window.location?.hostname || '' : '';
   const useProductionOrigin =
     !host || host.includes('run.app') || host === 'localhost' || host === '127.0.0.1';
@@ -773,35 +835,8 @@ export function buildInstantReceiptViewerUrl(data: ReceiptData): string {
     ? getQrScanBaseOrigin().replace(/\/+$/, '')
     : window.location.origin.replace(/\/+$/, '');
 
-  const qs = new URLSearchParams();
-  const setIf = (key: string, val?: string | number | null) => {
-    if (val === undefined || val === null) return;
-    const str = String(val).trim();
-    if (str) qs.set(key, str);
-  };
-
-  setIf('name', data.studentName);
-  setIf('seat', data.seatNo);
-  setIf('paid', data.paidAmount);
-  setIf('total', data.totalFees);
-  setIf('disc', data.discount);
-  setIf('due', data.dueAmount);
-  setIf('valid', data.validTill);
-  setIf('start', data.startDate);
-  setIf('adm', data.admissionDate);
-  setIf('dt', data.paymentDate);
-  setIf('next', data.nextDueDate);
-  setIf('shift', data.shift);
-  setIf('mode', data.paymentMode);
-  setIf('type', data.receiptType);
-  setIf('no', data.receiptNo);
-  setIf('lib', data.libraryName);
-  setIf('loc', data.libraryLocation);
-  setIf('lph', data.libraryPhone);
-  setIf('wa', data.whatsappNo);
-  setIf('auth', data.ownerName);
-
-  return `${origin}/receipt?${qs.toString()}`;
+  const id = persistShortReceiptInBackground(data, shortId);
+  return `${origin}/r?id=${encodeURIComponent(id)}`;
 }
 
 export function buildInstantReceiptShareUrl(
@@ -811,12 +846,14 @@ export function buildInstantReceiptShareUrl(
     throw new Error('Student phone number is missing. Please add the student phone number first.');
   }
 
-  const viewerUrl = buildInstantReceiptViewerUrl(data);
+  const shortId = generateShortReceiptId(data);
+  const viewerUrl = buildInstantReceiptViewerUrl(data, shortId);
   const message = buildReceiptLinkWhatsAppMessage(data, viewerUrl);
   const waUrl = generateDirectWhatsAppUrl(data.whatsappNo, message);
 
   return {
     method: 'wa_instant_link',
+    shortId,
     waUrl,
     viewerUrl,
     message,

@@ -22,6 +22,7 @@ import {
   ReceiptData,
   ReceiptKind,
 } from '../lib/receiptGenerator';
+import { dataService } from '../lib/supabase';
 import { playSound } from '../lib/utils';
 
 export interface ReceiptRouteParams {
@@ -106,29 +107,43 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     };
   }, [hasInlineParams, route]);
 
+  const initialLocalShortReceipt = useMemo(() => {
+    if (!route.receiptId || hasInlineParams || route.imgUrl) return null;
+    const localData = dataService.getShortReceiptLocal(route.receiptId);
+    return localData ? (localData as ReceiptData) : null;
+  }, [route.receiptId, hasInlineParams, route.imgUrl]);
+
+  const [resolvedShortReceipt, setResolvedShortReceipt] = useState<ReceiptData | null>(
+    initialLocalShortReceipt
+  );
+
+  const activeReceiptData = inlineReceiptData || resolvedShortReceipt;
+
   const inlinePreviewDataUrl = useMemo(() => {
-    if (!inlineReceiptData) return '';
+    if (!activeReceiptData) return '';
     try {
-      return generateReceiptPngDataUrl(inlineReceiptData);
+      return generateReceiptPngDataUrl(activeReceiptData);
     } catch {
       return '';
     }
-  }, [inlineReceiptData]);
+  }, [activeReceiptData]);
 
   const inlineCardRef = useRef<HTMLDivElement | null>(null);
 
   const [resolvedImgUrl, setResolvedImgUrl] = useState<string>(route.imgUrl || '');
-  const [meta, setMeta] = useState({
-    studentName: route.studentName,
-    seatNo: route.seatNo,
-    receiptType: route.receiptType,
-    receiptNo: route.receiptNo,
-    libraryName: route.libraryName,
-  });
+  const [meta, setMeta] = useState(() => ({
+    studentName: initialLocalShortReceipt?.studentName || route.studentName,
+    seatNo: initialLocalShortReceipt?.seatNo || route.seatNo,
+    receiptType: initialLocalShortReceipt?.receiptType || route.receiptType,
+    receiptNo: initialLocalShortReceipt?.receiptNo || route.receiptNo,
+    libraryName: initialLocalShortReceipt?.libraryName || route.libraryName,
+  }));
   const [loading, setLoading] = useState<boolean>(
-    !hasInlineParams && !route.imgUrl && Boolean(route.receiptId)
+    !hasInlineParams && !route.imgUrl && Boolean(route.receiptId) && !initialLocalShortReceipt
   );
-  const [imgLoading, setImgLoading] = useState<boolean>(!hasInlineParams);
+  const [imgLoading, setImgLoading] = useState<boolean>(
+    !hasInlineParams && !initialLocalShortReceipt
+  );
   const [imgError, setImgError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<boolean>(false);
   const [downloadedFeedback, setDownloadedFeedback] = useState<boolean>(false);
@@ -151,43 +166,92 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
       return;
     }
 
+    if (initialLocalShortReceipt) {
+      setResolvedShortReceipt(initialLocalShortReceipt);
+      setMeta({
+        studentName: initialLocalShortReceipt.studentName || route.studentName,
+        seatNo: initialLocalShortReceipt.seatNo || route.seatNo,
+        receiptType: initialLocalShortReceipt.receiptType || route.receiptType,
+        receiptNo: initialLocalShortReceipt.receiptNo || route.receiptNo,
+        libraryName: initialLocalShortReceipt.libraryName || route.libraryName,
+      });
+      setLoading(false);
+      setImgLoading(false);
+      setImgError(null);
+      return;
+    }
+
     let cancelled = false;
     setLoading(true);
     setImgError(null);
-    setResolvedImgUrl(`/api/receipts/file/${encodeURIComponent(route.receiptId)}.png`);
 
-    fetch(`/api/receipts/meta/${encodeURIComponent(route.receiptId)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled || !data?.meta) return;
-        setMeta((prev) => ({
-          studentName: data.meta.studentName || prev.studentName,
-          seatNo: data.meta.seatNo || prev.seatNo,
-          receiptType: data.meta.receiptType || prev.receiptType,
-          receiptNo: data.meta.receiptNo || prev.receiptNo,
-          libraryName: data.meta.libraryName || prev.libraryName,
-        }));
-      })
-      .catch(() => {})
-      .finally(() => {
+    const resolveById = async () => {
+      try {
+        const shortData = await dataService.getShortReceipt(route.receiptId);
+        if (cancelled) return;
+        if (shortData) {
+          const parsed = shortData as ReceiptData;
+          setResolvedShortReceipt(parsed);
+          setMeta({
+            studentName: parsed.studentName || route.studentName,
+            seatNo: parsed.seatNo || route.seatNo,
+            receiptType: parsed.receiptType || route.receiptType,
+            receiptNo: parsed.receiptNo || route.receiptNo,
+            libraryName: parsed.libraryName || route.libraryName,
+          });
+          setImgLoading(false);
+          setLoading(false);
+          return;
+        }
+
+        // Legacy server PNG receipt fallback for old /receipt?id=rcp_... links
+        if (route.receiptId.startsWith('rcpt_')) {
+          setImgLoading(false);
+          setImgError(
+            'Could not find this receipt. Please request a fresh receipt link from your library owner.'
+          );
+          setLoading(false);
+          return;
+        }
+
+        setResolvedImgUrl(`/api/receipts/file/${encodeURIComponent(route.receiptId)}.png`);
+        const metaRes = await fetch(`/api/receipts/meta/${encodeURIComponent(route.receiptId)}`);
+        const data = metaRes.ok ? await metaRes.json() : null;
+        if (!cancelled && data?.meta) {
+          setMeta((prev) => ({
+            studentName: data.meta.studentName || prev.studentName,
+            seatNo: data.meta.seatNo || prev.seatNo,
+            receiptType: data.meta.receiptType || prev.receiptType,
+            receiptNo: data.meta.receiptNo || prev.receiptNo,
+            libraryName: data.meta.libraryName || prev.libraryName,
+          }));
+        }
+      } catch {
+        if (!cancelled) {
+          setImgError('Could not load this receipt. Please try again or contact your library owner.');
+        }
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    };
+
+    void resolveById();
 
     return () => {
       cancelled = true;
     };
-  }, [hasInlineParams, route.imgUrl, route.receiptId]);
+  }, [hasInlineParams, route.imgUrl, route.receiptId, initialLocalShortReceipt, route.studentName, route.seatNo, route.receiptType, route.receiptNo, route.libraryName]);
 
   const safeFileName = `${(meta.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_')}_${
     (meta.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt'
   }_Receipt.png`;
 
   const handleDownload = async () => {
-    if (inlineReceiptData) {
+    if (activeReceiptData) {
       setDownloading(true);
       setDownloadedFeedback(false);
       try {
-        await downloadReceiptPng(inlineReceiptData, inlineCardRef.current);
+        await downloadReceiptPng(activeReceiptData, inlineCardRef.current);
         playSound('success');
         setDownloadedFeedback(true);
       } finally {
@@ -235,7 +299,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     window.print();
   };
 
-  const canShowActions = Boolean(inlineReceiptData || (resolvedImgUrl && !imgError));
+  const canShowActions = Boolean(activeReceiptData || (resolvedImgUrl && !imgError));
 
   return (
     <div className="min-h-screen bg-[#f7f9fa] flex flex-col">
@@ -348,9 +412,9 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
 
           {/* Receipt Card Display */}
           <div className="bg-white duo-card p-3 sm:p-4 flex flex-col items-center justify-center min-h-[260px] print:border-0 print:shadow-none print:p-0">
-            {inlineReceiptData ? (
+            {activeReceiptData ? (
               <div ref={inlineCardRef} className="w-full max-w-md mx-auto bg-white rounded-xl">
-                <ReceiptHtmlTemplate data={inlineReceiptData} />
+                <ReceiptHtmlTemplate data={activeReceiptData} />
               </div>
             ) : loading ? (
               <div className="py-12 flex flex-col items-center gap-2 text-slate-500">

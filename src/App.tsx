@@ -49,7 +49,8 @@ function parseReceiptRouteFromLocation(): ReceiptRouteParams | null {
   if (typeof window === 'undefined') return null;
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
-  const isReceiptPath = pathname === '/receipt' || params.get('receipt') === '1';
+  const isReceiptPath =
+    pathname === '/r' || pathname === '/receipt' || params.get('receipt') === '1';
   if (!isReceiptPath) return null;
 
   const parseOptNum = (key: string): number | undefined => {

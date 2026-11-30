@@ -681,6 +681,37 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   }, [selectedSeatForDetails, receiptSuccessPopup]);
 
+  const forcePersistReceiptForStudent = (
+    student: Student,
+    options?: {
+      receiptType?: ReceiptKind;
+      monthKey?: string;
+      overrides?: {
+        receiptType?: ReceiptKind;
+        totalFees?: number;
+        discount?: number;
+        paidAmount?: number;
+        dueAmount?: number;
+      };
+    }
+  ) => {
+    try {
+      const receiptData = buildReceiptDataFromStudent({
+        student,
+        library,
+        feePayments,
+        shifts,
+        monthKey: options?.monthKey,
+        overrides:
+          options?.overrides ||
+          (options?.receiptType ? { receiptType: options.receiptType } : undefined),
+      });
+      persistShortReceiptInBackground(receiptData, undefined, true);
+    } catch {
+      // ignore
+    }
+  };
+
   const getInstantReceiptWhatsAppUrl = (
     student: Student,
     options?: {
@@ -7335,7 +7366,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                             return seatWaUrl ? (
                               <a
                                 {...getWhatsAppLinkProps(seatWaUrl)}
-                                onClick={() => playSound('success')}
+                                onClick={() => {
+                                  playSound('success');
+                                  forcePersistReceiptForStudent(st);
+                                }}
                                 className="flex-1 py-2.5 px-3 rounded-xl text-xs font-black bg-[#25d366] hover:bg-[#1ebe5d] border-b-[3px] border-[#169c49] active:border-b-0 active:translate-y-[2px] text-white flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                                 title={`Send seat receipt to ${st.name} on WhatsApp`}
                               >
@@ -8700,7 +8734,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 return successWaUrl ? (
                   <a
                     {...getWhatsAppLinkProps(successWaUrl)}
-                    onClick={() => playSound('success')}
+                    onClick={() => {
+                      playSound('success');
+                      forcePersistReceiptForStudent(receiptSuccessPopup.student, {
+                        receiptType: receiptSuccessPopup.receiptType,
+                        monthKey: receiptSuccessPopup.monthKey,
+                        overrides: {
+                          receiptType: receiptSuccessPopup.receiptType,
+                          totalFees: receiptSuccessPopup.totalFee,
+                          discount: receiptSuccessPopup.discount,
+                          paidAmount: receiptSuccessPopup.paidAmount,
+                          dueAmount: receiptSuccessPopup.dueAmount,
+                        },
+                      });
+                    }}
                     className="w-full py-3 px-4 rounded-2xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[4px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
                   >
                     <MessageCircle className="w-4 h-4 fill-white" />

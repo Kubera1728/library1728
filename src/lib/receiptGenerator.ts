@@ -839,7 +839,11 @@ export function generateShortReceiptId(data: ReceiptData): string {
   return shortId;
 }
 
-export function persistShortReceiptInBackground(data: ReceiptData, shortId?: string): string {
+export function persistShortReceiptInBackground(
+  data: ReceiptData,
+  shortId?: string,
+  force = false
+): string {
   const id = shortId || generateShortReceiptId(data);
   const sig = getReceiptSnapshotSignature(data);
   const syncKey = `${id}::${sig}`;
@@ -847,11 +851,29 @@ export function persistShortReceiptInBackground(data: ReceiptData, shortId?: str
   // Always update localStorage synchronously so immediate reloads work offline
   dataService.saveShortReceiptLocal(id, data);
 
-  if (!persistedShortReceiptSignatures.has(syncKey)) {
+  if (force || !persistedShortReceiptSignatures.has(syncKey)) {
     persistedShortReceiptSignatures.add(syncKey);
     void dataService.saveShortReceipt(id, data).catch(() => {
       persistedShortReceiptSignatures.delete(syncKey);
     });
+  }
+  return id;
+}
+
+export async function saveShortReceiptNow(
+  data: ReceiptData,
+  shortId?: string
+): Promise<string> {
+  const id = shortId || generateShortReceiptId(data);
+  const sig = getReceiptSnapshotSignature(data);
+  const syncKey = `${id}::${sig}`;
+  dataService.saveShortReceiptLocal(id, data);
+  persistedShortReceiptSignatures.add(syncKey);
+  try {
+    await dataService.saveShortReceipt(id, data);
+  } catch (err) {
+    persistedShortReceiptSignatures.delete(syncKey);
+    throw err;
   }
   return id;
 }

@@ -30,9 +30,11 @@ import {
   downloadReceiptPng,
   formatReceiptDate,
   generateReceiptPngDataUrl,
+  generateShortReceiptId,
   persistShortReceiptInBackground,
   ReceiptData,
   ReceiptKind,
+  saveShortReceiptNow,
 } from '../lib/receiptGenerator';
 import {
   getWhatsAppLinkProps,
@@ -40,6 +42,7 @@ import {
   isValidWhatsAppPhone,
   playSound,
   upsertFeeBreakdownMetaTag,
+  upsertReceiptIdTag,
 } from '../lib/utils';
 
 interface ReceiptCardProps {
@@ -469,14 +472,25 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
 
   const hasValidPhone = Boolean(receiptData && isValidWhatsAppPhone(receiptData.whatsappNo));
 
-  const instantWaUrl = useMemo(() => {
+  const activeShortId = useMemo(() => {
+    if (!receiptData) return null;
+    return generateShortReceiptId(receiptData);
+  }, [receiptData]);
+
+  const instantShare = useMemo(() => {
     if (!receiptData || !hasValidPhone) return null;
     try {
-      return buildInstantReceiptShareUrl(receiptData).waUrl;
+      return buildInstantReceiptShareUrl(receiptData);
     } catch {
       return null;
     }
   }, [receiptData, hasValidPhone]);
+
+  // Immediately upsert receipt record into Supabase whenever modal opens or receipt fields change
+  useEffect(() => {
+    if (!isOpen || !receiptData || !activeShortId) return;
+    persistShortReceiptInBackground(receiptData, activeShortId);
+  }, [isOpen, receiptData, activeShortId]);
 
   if (!isOpen || !student || !receiptData) return null;
 
@@ -508,11 +522,15 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     }
   };
 
-  const persistBreakdownToSupabase = async () => {
+  const persistBreakdownToSupabase = async (preservedShortId?: string) => {
     if (!freshStudent) return;
     const targetMonth = monthKey || new Date().toISOString().slice(0, 7);
     const todayIso = new Date().toISOString().slice(0, 10);
-    const nextNotes = upsertFeeBreakdownMetaTag(freshStudent.notes, {
+    const targetReceiptId =
+      preservedShortId ||
+      activeShortId ||
+      (receiptData ? generateShortReceiptId(receiptData) : '');
+    let nextNotes = upsertFeeBreakdownMetaTag(freshStudent.notes, {
       totalFee: totalFees,
       discount,
       paidAmount,
@@ -520,6 +538,9 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
       paymentMode,
       receiptType: receiptType === 'Renewal Receipt' ? 'Renewal' : 'Admission',
     });
+    if (targetReceiptId) {
+      nextNotes = upsertReceiptIdTag(nextNotes, targetReceiptId);
+    }
 
     await dataService.markFeePaymentPaid({
       libraryId,
@@ -539,9 +560,10 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
       await dataService
         .updateStudent({ id: freshStudent.id, notes: nextNotes })
         .catch(() => {});
+      setFreshStudent((prev) => (prev ? { ...prev, notes: nextNotes } : prev));
     }
     if (receiptData) {
-      persistShortReceiptInBackground(receiptData);
+      await saveShortReceiptNow(receiptData, targetReceiptId || undefined).catch(() => {});
     }
     onFeeDataUpdated?.();
   };
@@ -820,14 +842,15 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
               </button>
             </div>
 
-            {instantWaUrl ? (
+            {instantShare ? (
               <a
-                {...getWhatsAppLinkProps(instantWaUrl)}
+                {...getWhatsAppLinkProps(instantShare.waUrl)}
                 onClick={() => {
                   setShareError(null);
                   setShareFeedback(null);
                   playSound('success');
-                  void persistBreakdownToSupabase().catch(() => {});
+                  persistShortReceiptInBackground(receiptData, instantShare.shortId, true);
+                  void persistBreakdownToSupabase(instantShare.shortId).catch(() => {});
                 }}
                 className="flex-1 sm:flex-none px-4 py-2 rounded-xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[3px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer min-h-[40px]"
               >

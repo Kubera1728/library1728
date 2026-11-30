@@ -3928,6 +3928,26 @@ export const dataService = {
                 receiptsSaved = true;
               } else if (isMissingRelationError(error)) {
                 receiptsTableMissing = true;
+              } else if (
+                (error.message || '').toLowerCase().includes('column') ||
+                error.code === 'PGRST204' ||
+                error.code === '42703'
+              ) {
+                const retry = await client.from('receipts').upsert(
+                  {
+                    id: cleanId,
+                    student_name: receiptData.studentName || 'Student',
+                    phone: receiptData.whatsappNo || null,
+                    seat_number: receiptData.seatNo || '-',
+                    receipt_json: receiptData,
+                  },
+                  { onConflict: 'id' }
+                );
+                if (!retry.error) {
+                  receiptsSaved = true;
+                } else {
+                  console.warn('[Supabase] public.receipts minimal upsert error:', retry.error.message);
+                }
               } else {
                 console.warn('[Supabase] public.receipts upsert fallback triggered:', error.message);
               }

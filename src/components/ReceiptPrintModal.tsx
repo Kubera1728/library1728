@@ -277,7 +277,11 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
   );
 };
 
-function printReceiptsViaPortal(setPrintDocs: (docs: ReceiptData[]) => void, docs: ReceiptData[]) {
+function printReceiptsViaPortal(
+  setPrintDocs: (docs: ReceiptData[]) => void,
+  docs: ReceiptData[],
+  onBeforePrint?: () => void
+) {
   if (docs.length === 0) return;
   setPrintDocs(docs);
   document.body.classList.add('eka-printing-receipts');
@@ -289,6 +293,7 @@ function printReceiptsViaPortal(setPrintDocs: (docs: ReceiptData[]) => void, doc
   window.addEventListener('afterprint', cleanup);
 
   window.setTimeout(() => {
+    onBeforePrint?.();
     window.print();
     // Safety cleanup for browsers where afterprint doesn't fire reliably
     window.setTimeout(cleanup, 1500);
@@ -905,9 +910,25 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showGridPreview, setShowGridPreview] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [batchActionState, setBatchActionState] = useState<{
+    mode: 'pdf' | 'print';
+    totalPages: number;
+    currentPage: number;
+    totalReceipts: number;
+    currentReceipt: number;
+  } | null>(null);
+  const [batchSuccessToast, setBatchSuccessToast] = useState<string | null>(null);
+  const [batchError, setBatchError] = useState<string | null>(null);
   const [printDocs, setPrintDocs] = useState<ReceiptData[]>([]);
 
   const targetMonthKey = monthKey || new Date().toISOString().slice(0, 7);
+
+  // Auto-dismiss batch export success toast
+  useEffect(() => {
+    if (!batchSuccessToast) return;
+    const timer = window.setTimeout(() => setBatchSuccessToast(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [batchSuccessToast]);
 
   // Pull fresh Supabase student + fee records when batch dialog opens
   useEffect(() => {
@@ -916,6 +937,9 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
     setFreshStudents(students);
     setFreshPayments(feePayments);
     setShowGridPreview(false);
+    setBatchActionState(null);
+    setBatchSuccessToast(null);
+    setBatchError(null);
 
     const activeDefault = students
       .filter((s) => !isStudentExited(s))
@@ -1020,29 +1044,134 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
     });
   };
 
-  const handlePrintA4Batch = () => {
-    if (selectedReceipts.length === 0) return;
+  const handlePrintA4Batch = async () => {
+    if (selectedReceipts.length === 0 || exportingPdf || batchActionState) return;
+    const totalPages = previewPages.length;
+    const totalReceipts = selectedReceipts.length;
+    setBatchError(null);
+    setBatchSuccessToast(null);
+    setBatchActionState({
+      mode: 'print',
+      totalPages,
+      currentPage: 1,
+      totalReceipts,
+      currentReceipt: totalReceipts,
+    });
     playSound('pop');
-    printReceiptsViaPortal(setPrintDocs, selectedReceipts);
+
+    // Let browser paint the loading modal before mounting the print portal
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+
+    printReceiptsViaPortal(setPrintDocs, selectedReceipts, () => {
+      setBatchActionState(null);
+      setBatchSuccessToast(
+        `A4 Batch print sheet (${totalPages} page${totalPages === 1 ? '' : 's'}, ${totalReceipts} receipt${totalReceipts === 1 ? '' : 's'}) ready!`
+      );
+    });
   };
 
   const handleDownloadA4Pdf = async () => {
-    if (selectedReceipts.length === 0) return;
+    if (selectedReceipts.length === 0 || exportingPdf || batchActionState) return;
+    const totalPages = previewPages.length;
+    const totalReceipts = selectedReceipts.length;
+    setBatchError(null);
+    setBatchSuccessToast(null);
     setExportingPdf(true);
+    setBatchActionState({
+      mode: 'pdf',
+      totalPages,
+      currentPage: 1,
+      totalReceipts,
+      currentReceipt: 0,
+    });
+
     try {
-      await downloadBulkReceiptsA4Pdf(selectedReceipts, freshLibrary?.name);
+      // Yield 50ms so the loading modal renders cleanly before heavy jsPDF/canvas work
+      await new Promise((resolve) => window.setTimeout(resolve, 50));
+      await downloadBulkReceiptsA4Pdf(selectedReceipts, freshLibrary?.name, (progress) => {
+        setBatchActionState((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentReceipt: progress.currentReceipt,
+                totalReceipts: progress.totalReceipts,
+                currentPage: progress.currentPage,
+                totalPages: progress.totalPages,
+              }
+            : prev
+        );
+      });
       playSound('success');
+      setBatchSuccessToast(
+        `A4 Batch PDF (${totalPages} page${totalPages === 1 ? '' : 's'}, ${totalReceipts} receipt${totalReceipts === 1 ? '' : 's'}) downloaded!`
+      );
+    } catch (err: any) {
+      setBatchError(err?.message || 'Could not generate A4 Batch PDF. Please try again.');
     } finally {
       setExportingPdf(false);
+      setBatchActionState(null);
     }
   };
 
   return (
     <>
       <ReceiptPrintSheetPortal receipts={printDocs} />
+      {batchActionState && (
+        <div
+          className="fixed inset-0 z-[95] bg-black/55 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-live="polite"
+        >
+          <div className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-sm w-full p-6 duo-card shadow-2xl text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-sky-50 border-2 border-sky-200 text-[#1899d6] flex items-center justify-center mx-auto">
+              <Loader2 className="w-7 h-7 animate-spin" />
+            </div>
+            <div className="space-y-1">
+              <h4 className="font-display text-base font-black text-[#3c3c3c]">
+                {batchActionState.mode === 'pdf'
+                  ? `Generating A4 Batch PDF (${batchActionState.totalPages} ${
+                      batchActionState.totalPages === 1 ? 'page' : 'pages'
+                    })...`
+                  : `Preparing A4 Print Sheet (${batchActionState.totalPages} ${
+                      batchActionState.totalPages === 1 ? 'page' : 'pages'
+                    })...`}
+              </h4>
+              <p className="text-xs font-bold text-slate-500">
+                Please wait while we format {batchActionState.totalReceipts} receipt
+                {batchActionState.totalReceipts === 1 ? '' : 's'} (4 per A4 sheet).
+              </p>
+            </div>
+
+            {batchActionState.mode === 'pdf' && batchActionState.totalReceipts > 0 && (
+              <div className="space-y-1.5">
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                  <div
+                    className="h-full bg-[#1cb0f6] transition-all duration-150"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (batchActionState.currentReceipt / batchActionState.totalReceipts) * 100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-[11px] font-black text-slate-600 tabular-nums">
+                  {batchActionState.currentReceipt} / {batchActionState.totalReceipts} receipts · Page{' '}
+                  {batchActionState.currentPage} of {batchActionState.totalPages}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       <div
         className="fixed inset-0 z-[70] bg-black/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto"
-        onClick={onClose}
+        onClick={() => {
+          if (!batchActionState) onClose();
+        }}
       >
         <div
           className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-3xl w-full duo-card shadow-2xl overflow-hidden flex flex-col max-h-[94dvh]"
@@ -1262,12 +1391,51 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
             )}
           </div>
 
+          {/* Notification Banner */}
+          {(batchSuccessToast || batchError) && (
+            <div className="px-4 pt-2.5 bg-white border-t border-slate-100 shrink-0">
+              {batchSuccessToast && (
+                <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="truncate">{batchSuccessToast}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setBatchSuccessToast(null)}
+                    className="text-emerald-700 hover:text-emerald-900 cursor-pointer shrink-0"
+                    aria-label="Dismiss notification"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {batchError && (
+                <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-[#E53935] text-xs font-bold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{batchError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setBatchError(null)}
+                    className="text-red-700 hover:text-red-900 cursor-pointer shrink-0"
+                    aria-label="Dismiss error"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Footer Actions */}
           <div className="px-4 py-3 border-t border-slate-100 bg-white flex flex-wrap items-center justify-between gap-2 shrink-0">
             <button
               type="button"
+              disabled={Boolean(batchActionState)}
               onClick={onClose}
-              className="px-3.5 py-2 rounded-xl duo-btn-white text-xs font-black cursor-pointer min-h-[38px]"
+              className="px-3.5 py-2 rounded-xl duo-btn-white text-xs font-black cursor-pointer min-h-[38px] disabled:opacity-50"
             >
               Close
             </button>
@@ -1275,7 +1443,7 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
             <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end">
               <button
                 type="button"
-                disabled={selectedReceipts.length === 0 || exportingPdf}
+                disabled={selectedReceipts.length === 0 || exportingPdf || Boolean(batchActionState)}
                 onClick={() => void handleDownloadA4Pdf()}
                 className="px-3.5 py-2 rounded-xl duo-btn-blue text-xs font-black flex items-center gap-1.5 cursor-pointer min-h-[40px] disabled:opacity-50"
               >
@@ -1289,8 +1457,8 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
 
               <button
                 type="button"
-                disabled={selectedReceipts.length === 0}
-                onClick={handlePrintA4Batch}
+                disabled={selectedReceipts.length === 0 || Boolean(batchActionState)}
+                onClick={() => void handlePrintA4Batch()}
                 className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border-b-[3px] border-black active:border-b-0 active:translate-y-[3px] text-white text-xs font-black flex items-center gap-1.5 cursor-pointer min-h-[40px] disabled:opacity-50"
               >
                 <Printer className="w-4 h-4" />

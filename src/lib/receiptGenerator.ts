@@ -987,15 +987,42 @@ export async function shareReceiptViaWhatsApp(
   return prepared;
 }
 
+const yieldToUiThread = (ms = 16): Promise<void> =>
+  new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        window.setTimeout(resolve, ms);
+      });
+    } else {
+      setTimeout(resolve, ms);
+    }
+  });
+
+export interface BulkPdfProgress {
+  currentReceipt: number;
+  totalReceipts: number;
+  currentPage: number;
+  totalPages: number;
+}
+
 /**
  * Generates an A4 Portrait multi-page PDF with exactly 4 compact rectangular receipts per page (2x2 grid).
- * Uses high-DPI canvas PNG rendering so Devanagari/Hindi text & ₹ symbol render cleanly with zero overflow.
+ * Yields between receipts so the UI thread stays responsive and progress updates render smoothly.
  */
 export async function downloadBulkReceiptsA4Pdf(
   receipts: ReceiptData[],
-  libraryName?: string
+  libraryName?: string,
+  onProgress?: (progress: BulkPdfProgress) => void
 ): Promise<void> {
   if (!receipts || receipts.length === 0) return;
+
+  const chunkSize = 4;
+  const totalReceipts = receipts.length;
+  const totalPages = Math.ceil(totalReceipts / chunkSize);
+
+  // Allow React to paint the loading overlay before any heavy jsPDF/canvas work begins
+  onProgress?.({ currentReceipt: 0, totalReceipts, currentPage: 1, totalPages });
+  await yieldToUiThread(50);
 
   const pdf = new jsPDF({
     orientation: 'portrait',
@@ -1013,8 +1040,9 @@ export async function downloadBulkReceiptsA4Pdf(
   const cellW = (pageWidth - marginX * 2 - gapX) / 2; // 97mm
   const cellH = (pageHeight - marginY * 2 - gapY) / 2; // 140.5mm
 
-  const chunkSize = 4;
-  for (let pageIdx = 0; pageIdx * chunkSize < receipts.length; pageIdx++) {
+  let processedCount = 0;
+
+  for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
     if (pageIdx > 0) pdf.addPage();
     const slice = receipts.slice(pageIdx * chunkSize, (pageIdx + 1) * chunkSize);
 
@@ -1026,7 +1054,8 @@ export async function downloadBulkReceiptsA4Pdf(
     pdf.line(midX, marginY, midX, pageHeight - marginY);
     pdf.line(marginX, midY, pageWidth - marginX, midY);
 
-    slice.forEach((receipt, slotIdx) => {
+    for (let slotIdx = 0; slotIdx < slice.length; slotIdx++) {
+      const receipt = slice[slotIdx];
       const col = slotIdx % 2;
       const row = Math.floor(slotIdx / 2);
       const x = marginX + col * (cellW + gapX);
@@ -1035,7 +1064,18 @@ export async function downloadBulkReceiptsA4Pdf(
       const canvas = renderReceiptCanvas(receipt, { width: 950, height: 1375 });
       const pngDataUrl = canvas.toDataURL('image/png');
       pdf.addImage(pngDataUrl, 'PNG', x, y, cellW, cellH, undefined, 'FAST');
-    });
+
+      processedCount += 1;
+      onProgress?.({
+        currentReceipt: processedCount,
+        totalReceipts,
+        currentPage: pageIdx + 1,
+        totalPages,
+      });
+
+      // Yield to browser UI thread after every receipt so spinner & progress bar stay responsive
+      await yieldToUiThread(12);
+    }
   }
 
   const safeLib = (libraryName || 'Library').replace(/[^a-zA-Z0-9_-]+/g, '_');

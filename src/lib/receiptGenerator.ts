@@ -825,16 +825,29 @@ export function getReceiptWhatsAppUrl(data: ReceiptData): string {
   return generateDirectWhatsAppUrl(data.whatsappNo, buildReceiptWhatsAppText(data));
 }
 
+export function getPublicAppOrigin(): string {
+  const host = typeof window !== 'undefined' ? window.location?.hostname || '' : '';
+  const useProductionOrigin =
+    !host || host.includes('run.app') || host === 'localhost' || host === '127.0.0.1';
+  return useProductionOrigin
+    ? getQrScanBaseOrigin().replace(/\/+$/, '')
+    : window.location.origin.replace(/\/+$/, '');
+}
+
 export function buildReceiptLinkWhatsAppMessage(
   data: ReceiptData,
   receiptPublicUrl: string
 ): string {
   const libName = (data.libraryName || 'Vidya Library').trim();
   const pin = (data.studentPin || '').trim();
-  if (pin) {
-    return `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready! Open link: ${receiptPublicUrl} | Your Passcode (PIN): ${pin} - ${libName}`;
-  }
-  return `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready! Open link: ${receiptPublicUrl} - ${libName}`;
+  const scannerUrl = `${getPublicAppOrigin()}/scanner`;
+  return [
+    `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready!`,
+    `📄 View Receipt & Download PDF: ${receiptPublicUrl}`,
+    ...(pin ? [`🔑 Your Passcode (PIN): ${pin}`] : []),
+    `📱 Official QR Attendance Scanner Portal: ${scannerUrl}`,
+    `- ${libName}`,
+  ].join('\n');
 }
 
 export interface InstantReceiptWhatsAppShare {
@@ -964,13 +977,7 @@ export async function saveShortReceiptNow(
  * Constructs a short, instant receipt URL (`https://.../r?id=rcpt_...`) with zero blocking delays.
  */
 export function buildInstantReceiptViewerUrl(data: ReceiptData, shortId?: string): string {
-  const host = typeof window !== 'undefined' ? window.location?.hostname || '' : '';
-  const useProductionOrigin =
-    !host || host.includes('run.app') || host === 'localhost' || host === '127.0.0.1';
-  const origin = useProductionOrigin
-    ? getQrScanBaseOrigin().replace(/\/+$/, '')
-    : window.location.origin.replace(/\/+$/, '');
-
+  const origin = getPublicAppOrigin();
   const id = persistShortReceiptInBackground(data, shortId);
   return `${origin}/r?id=${encodeURIComponent(id)}`;
 }

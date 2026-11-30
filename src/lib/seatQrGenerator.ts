@@ -87,7 +87,7 @@ export function getQrScanBaseOrigin(): string {
 }
 
 /**
- * Public web-scannable QR URL format for every study seat (e.g., https://library1728.vercel.app/scan?seat=A-4&lib=...)
+ * Public web-scannable QR URL format for every study seat (e.g., https://library1728.vercel.app/scanner?seat=A-4&lib=...)
  */
 export function encodeSeatQrPayload(
   libraryId: string,
@@ -100,7 +100,7 @@ export function encodeSeatQrPayload(
     seat: cleanSeat,
     lib: libraryId.trim(),
   });
-  return `${origin}/scan?${params.toString()}`;
+  return `${origin}/scanner?${params.toString()}`;
 }
 
 /**

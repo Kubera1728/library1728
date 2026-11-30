@@ -971,10 +971,15 @@ async function startServer() {
 
       const seats = seatLabels.map((seatLabel) => {
         const stored = storedRefsMap.get(seatLabel);
+        const canonicalPayload = encodeSeatQrPayload(libraryId, seatLabel, baseOrigin);
+        const storedPayload =
+          stored?.qr_payload && !String(stored.qr_payload).includes('/scan?')
+            ? stored.qr_payload
+            : canonicalPayload;
         return {
           seatLabel,
           badgeNumber: stored?.badge_number || formatSeatBadgeNumber(seatLabel),
-          qrPayload: stored?.qr_payload || encodeSeatQrPayload(libraryId, seatLabel, baseOrigin),
+          qrPayload: storedPayload,
           errorCorrection: 'H' as const,
           qrImageUrl:
             stored?.qr_image_url ||

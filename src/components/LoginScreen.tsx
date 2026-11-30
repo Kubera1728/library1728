@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Building2, KeyRound, AlertCircle, ShieldCheck, Loader2 } from 'lucide-react';
+import { ArrowRight, Building2, KeyRound, AlertCircle, QrCode, ShieldCheck, Loader2 } from 'lucide-react';
 import { dataService } from '../lib/supabase';
 import { playSound, fireDuolingoConfetti } from '../lib/utils';
 import { AuthSession, Library } from '../types/database';
@@ -14,12 +14,14 @@ interface LoginScreenProps {
   onLoginSuccess: (session: AuthSession) => void;
   targetOwnerLibraryId?: string | null;
   onClearTargetLibrary?: () => void;
+  onOpenScanner?: () => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   onLoginSuccess,
   targetOwnerLibraryId,
   onClearTargetLibrary,
+  onOpenScanner,
 }) => {
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
@@ -273,8 +275,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </form>
         </div>
 
+        {/* Official Web QR Scanner Entry for Students */}
+        {onOpenScanner && !targetOwnerLibraryId && (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={() => {
+                playSound('pop');
+                onOpenScanner();
+              }}
+              className="w-full py-3 px-4 rounded-2xl duo-btn-white text-xs font-black text-slate-700 flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <QrCode className="w-4 h-4 text-[#1899d6]" />
+              <span>Student Desk Attendance · Open QR Scanner</span>
+            </button>
+          </div>
+        )}
+
         {/* Clean Security Footer */}
-        <div className="flex items-center justify-center gap-1.5 text-center mt-6 text-xs text-slate-400 font-semibold">
+        <div className="flex items-center justify-center gap-1.5 text-center mt-5 text-xs text-slate-400 font-semibold">
           <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
           <span>Ekā Secure Access Portal</span>
         </div>

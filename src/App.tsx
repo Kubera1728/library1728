@@ -9,7 +9,7 @@ import { Navbar } from './components/Navbar';
 import { LoginScreen } from './components/LoginScreen';
 import { AdminDashboard } from './components/AdminDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
-import { PublicQrScanPage } from './components/PublicQrScanPage';
+import { ScannerPortalPage } from './components/ScannerPortalPage';
 import { PublicReceiptViewPage, ReceiptRouteParams } from './components/PublicReceiptViewPage';
 import { SupabaseModal } from './components/SupabaseModal';
 import { hydrateSupabaseConfigFromServer, isSupabaseConfigured } from './lib/supabase';
@@ -18,17 +18,28 @@ import { playSound } from './lib/utils';
 interface ScanRouteParams {
   seat: string;
   lib: string;
+  migratedFromLegacyScan?: boolean;
 }
 
 function parseScanRouteFromLocation(): ScanRouteParams | null {
   if (typeof window === 'undefined') return null;
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
-  const isScanPath = pathname === '/scan' || params.get('scan') === '1';
-  if (!isScanPath) return null;
+  const isCanonicalScanner = pathname === '/scanner' || params.get('scanner') === '1';
+  const isLegacyScan = pathname === '/scan' || params.get('scan') === '1';
+  if (!isCanonicalScanner && !isLegacyScan) return null;
+
+  if (isLegacyScan && !isCanonicalScanner) {
+    const cleanParams = new URLSearchParams(window.location.search);
+    cleanParams.delete('scan');
+    const qs = cleanParams.toString();
+    window.history.replaceState({}, '', `/scanner${qs ? `?${qs}` : ''}`);
+  }
+
   return {
     seat: (params.get('seat') || params.get('s') || '').trim(),
     lib: (params.get('lib') || params.get('libraryId') || '').trim(),
+    migratedFromLegacyScan: isLegacyScan && !isCanonicalScanner,
   };
 }
 
@@ -168,6 +179,15 @@ export default function App() {
     setOwnerRouteLibId(null);
   };
 
+  const navigateToScanner = () => {
+    if (typeof window !== 'undefined' && window.location.pathname !== '/scanner') {
+      window.history.pushState({}, '', '/scanner');
+    }
+    setReceiptRoute(null);
+    setOwnerRouteLibId(null);
+    setScanRoute({ seat: '', lib: '' });
+  };
+
   // If scanning Owner Master QR while already signed in as Owner for that exact library, land cleanly on OwnerDashboard
   const isOwnerQrAlreadySignedIn = Boolean(
     ownerRouteLibId &&
@@ -240,9 +260,10 @@ export default function App() {
         ) : receiptRoute ? (
           <PublicReceiptViewPage route={receiptRoute} onNavigateHome={navigateToHome} />
         ) : scanRoute ? (
-          <PublicQrScanPage
-            seatParam={scanRoute.seat}
-            libraryIdParam={scanRoute.lib}
+          <ScannerPortalPage
+            initialSeatParam={scanRoute.seat}
+            initialLibraryIdParam={scanRoute.lib}
+            migratedFromLegacyScan={scanRoute.migratedFromLegacyScan}
             onNavigateHome={navigateToHome}
           />
         ) : needsOwnerQrLogin || !session ? (
@@ -250,6 +271,7 @@ export default function App() {
             onLoginSuccess={handleLoginSuccess}
             targetOwnerLibraryId={needsOwnerQrLogin ? ownerRouteLibId : null}
             onClearTargetLibrary={navigateToHome}
+            onOpenScanner={navigateToScanner}
           />
         ) : session.role === 'admin' ? (
           <AdminDashboard

@@ -76,9 +76,89 @@ export function compareSeatCodesAsc(rawSeatA: string, rawSeatB: string): number 
 }
 
 export const PRODUCTION_APP_ORIGIN = 'https://library1728.vercel.app';
+export const EKA_DESK_QR_PREFIX = 'EKA-DESK-AUTH::';
+export const INVALID_DESK_QR_MESSAGE = 'Invalid QR. Please scan an official Ekā Desk QR sticker.';
+
+const EKA_DESK_AUTH_SECRET = 'EKA_DESK_SIG_2026_V1_9F3A7C';
+
+function utf8ToBytes(str: string): Uint8Array {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str);
+  }
+  const encoded = unescape(encodeURIComponent(str));
+  const out = new Uint8Array(encoded.length);
+  for (let i = 0; i < encoded.length; i++) {
+    out[i] = encoded.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToUtf8(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder().decode(bytes);
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return decodeURIComponent(escape(bin));
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  const base64 =
+    typeof Buffer !== 'undefined' ? Buffer.from(bytes).toString('base64') : btoa(bin);
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToBytes(token: string): Uint8Array | null {
+  try {
+    if (!/^[A-Za-z0-9_-]+$/.test(token)) return null;
+    const padded = token.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((token.length + 3) % 4);
+    if (typeof Buffer !== 'undefined') {
+      return new Uint8Array(Buffer.from(padded, 'base64'));
+    }
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function computeDeskAuthSignature(libraryId: string, seatLabel: string): string {
+  const input = `${EKA_DESK_AUTH_SECRET}|${libraryId}|${seatLabel}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 = (Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0) ^ (h1 >>> 13);
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`.slice(0, 10);
+}
+
+function maskDeskAuthBytes(bytes: Uint8Array, saltA: number, saltB: number): Uint8Array {
+  const keyBytes = utf8ToBytes(EKA_DESK_AUTH_SECRET);
+  const out = new Uint8Array(bytes.length);
+  let acc = (saltA ^ (saltB << 1)) & 0xff;
+  for (let i = 0; i < bytes.length; i++) {
+    const k = keyBytes[(i + saltA) % keyBytes.length];
+    acc = (acc + k + ((saltB + i * 17) & 0xff)) & 0xff;
+    out[i] = bytes[i] ^ k ^ acc;
+  }
+  return out;
+}
 
 /**
- * Base origin for scannable public seat & owner QR URLs.
+ * Base origin for scannable public Owner Master QR URLs.
  * Always resolves to the live production Vercel deployment so printed QRs
  * never embed temporary AI Studio preview or localhost URLs.
  */
@@ -87,20 +167,92 @@ export function getQrScanBaseOrigin(): string {
 }
 
 /**
- * Public web-scannable QR URL format for every study seat (e.g., https://library1728.vercel.app/scanner?seat=A-4&lib=...)
+ * Exclusive proprietary Desk QR payload format (non-URL, non-plain-text):
+ * EKA-DESK-AUTH::<Base64URL(Salt + XOR-Masked(LibraryID + SeatLabel + IntegritySignature))>
+ * Cannot be opened by phone cameras, Google Lens, or third-party QR apps.
  */
 export function encodeSeatQrPayload(
   libraryId: string,
   seatLabel: string,
-  baseOrigin?: string
+  _baseOrigin?: string
 ): string {
+  const cleanLib = (libraryId || '').trim();
   const cleanSeat = normalizeSeatLabel(seatLabel);
-  const origin = (baseOrigin || getQrScanBaseOrigin()).replace(/\/+$/, '');
-  const params = new URLSearchParams({
-    seat: cleanSeat,
-    lib: libraryId.trim(),
-  });
-  return `${origin}/scanner?${params.toString()}`;
+  const sig = computeDeskAuthSignature(cleanLib, cleanSeat);
+  const saltA = parseInt(sig.slice(0, 2), 16) & 0xff;
+  const saltB = parseInt(sig.slice(2, 4), 16) & 0xff;
+
+  const plainBytes = utf8ToBytes(`${cleanLib}\x1f${cleanSeat}\x1f${sig}`);
+  const masked = maskDeskAuthBytes(plainBytes, saltA, saltB);
+
+  const envelope = new Uint8Array(2 + masked.length);
+  envelope[0] = saltA;
+  envelope[1] = saltB;
+  envelope.set(masked, 2);
+
+  return `${EKA_DESK_QR_PREFIX}${bytesToBase64Url(envelope)}`;
+}
+
+/**
+ * Strictly validates & decodes proprietary EKA-DESK-AUTH:: Desk QR payloads.
+ * Rejects standard URLs, plain text, or external QR codes.
+ */
+export function decodeSeatQrPayload(raw: string): {
+  valid: boolean;
+  libraryId?: string;
+  seatLabel?: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || !trimmed.startsWith(EKA_DESK_QR_PREFIX)) {
+    return {
+      valid: false,
+      error: INVALID_DESK_QR_MESSAGE,
+    };
+  }
+
+  const token = trimmed.slice(EKA_DESK_QR_PREFIX.length).trim();
+  const envelope = base64UrlToBytes(token);
+  if (!envelope || envelope.length < 15) {
+    return {
+      valid: false,
+      error: INVALID_DESK_QR_MESSAGE,
+    };
+  }
+
+  try {
+    const saltA = envelope[0];
+    const saltB = envelope[1];
+    const unmasked = maskDeskAuthBytes(envelope.subarray(2), saltA, saltB);
+    const decoded = bytesToUtf8(unmasked);
+    const parts = decoded.split('\x1f');
+    if (parts.length !== 3) {
+      return { valid: false, error: INVALID_DESK_QR_MESSAGE };
+    }
+
+    const [libId, seatRaw, providedSig] = parts;
+    const cleanLib = (libId || '').trim();
+    const cleanSeat = normalizeSeatLabel(seatRaw || '');
+    if (!cleanLib || !cleanSeat) {
+      return { valid: false, error: INVALID_DESK_QR_MESSAGE };
+    }
+
+    const expectedSig = computeDeskAuthSignature(cleanLib, cleanSeat);
+    if (providedSig !== expectedSig) {
+      return { valid: false, error: INVALID_DESK_QR_MESSAGE };
+    }
+
+    return {
+      valid: true,
+      libraryId: cleanLib,
+      seatLabel: cleanSeat,
+    };
+  } catch {
+    return {
+      valid: false,
+      error: INVALID_DESK_QR_MESSAGE,
+    };
+  }
 }
 
 /**

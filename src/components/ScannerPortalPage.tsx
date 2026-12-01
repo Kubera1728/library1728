@@ -16,6 +16,7 @@ import {
   Clock,
   Eye,
   EyeOff,
+  Flashlight,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -32,6 +33,7 @@ import {
 import { AttendanceRecord, Library, Student } from '../types/database';
 import { dataService, DUPLICATE_ATTENDANCE_MESSAGE, isValidStudentPin } from '../lib/supabase';
 import {
+  INVALID_DESK_QR_MESSAGE,
   encodeSeatQrPayload,
   formatDurationMinutes,
   formatNumericDate,
@@ -102,6 +104,8 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const rafRef = useRef<number | null>(null);
   const lastRejectedQrRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [torchSupported, setTorchSupported] = useState<boolean>(false);
+  const [torchEnabled, setTorchEnabled] = useState<boolean>(false);
   const [cameraRetryTick, setCameraRetryTick] = useState<number>(0);
   const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -176,6 +180,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         try {
+          if (track.kind === 'video' && typeof track.applyConstraints === 'function') {
+            void track.applyConstraints({
+              advanced: [{ torch: false } as MediaTrackConstraintSet],
+            }).catch(() => {});
+          }
           track.stop();
         } catch {
           // ignore
@@ -190,7 +199,25 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         // ignore
       }
     }
+    setTorchEnabled(false);
+    setTorchSupported(false);
   }, []);
+
+  const handleToggleTorch = useCallback(async () => {
+    const track = streamRef.current?.getVideoTracks?.()[0];
+    if (!track || !torchSupported || typeof track.applyConstraints !== 'function') return;
+    const nextTorch = !torchEnabled;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: nextTorch } as MediaTrackConstraintSet],
+      });
+      setTorchEnabled(nextTorch);
+      playSound('pop');
+    } catch {
+      setTorchEnabled(false);
+      setTorchSupported(false);
+    }
+  }, [torchEnabled, torchSupported]);
 
   const handleDecodedQrPayload = useCallback(
     (rawText: string): boolean => {
@@ -203,10 +230,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         ) {
           lastRejectedQrRef.current = { text: rawText, at: now };
           playSound('pop');
-          setScanAlert(
-            parsed.error ||
-              'Unrecognized QR code. Please scan an official Ekā study desk QR sticker.'
-          );
+          setScanAlert(parsed.error || INVALID_DESK_QR_MESSAGE);
         }
         return false;
       }
@@ -221,12 +245,6 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       setScannedSeat(parsed.seatLabel);
       setStep('pin');
 
-      if (typeof window !== 'undefined') {
-        const nextUrl = `/scanner?seat=${encodeURIComponent(
-          parsed.seatLabel
-        )}&lib=${encodeURIComponent(parsed.libraryId)}`;
-        window.history.replaceState({}, '', nextUrl);
-      }
       window.setTimeout(() => pinInputRefs.current[0]?.focus(), 80);
       return true;
     },
@@ -280,6 +298,20 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         video.setAttribute('playsinline', 'true');
         await video.play();
         if (cancelled) return;
+
+        // Detect hardware Flashlight / Torch support on active video track
+        const videoTrack = stream.getVideoTracks?.()[0];
+        let canTorch = false;
+        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+          try {
+            const caps = videoTrack.getCapabilities() as Record<string, unknown>;
+            canTorch = Boolean(caps?.torch);
+          } catch {
+            canTorch = false;
+          }
+        }
+        setTorchSupported(canTorch);
+        setTorchEnabled(false);
 
         setCameraStatus('active');
 
@@ -834,17 +866,35 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                     Point Camera at Desk Sticker
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))
-                  }
-                  className="p-2.5 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0"
-                  title="Switch camera"
-                  aria-label="Switch camera"
-                >
-                  <SwitchCamera className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {torchSupported && cameraStatus === 'active' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleTorch()}
+                      aria-pressed={torchEnabled}
+                      title={torchEnabled ? 'Turn flashlight off' : 'Turn flashlight on'}
+                      aria-label={torchEnabled ? 'Turn flashlight off' : 'Turn flashlight on'}
+                      className={`p-2.5 rounded-xl cursor-pointer shrink-0 transition-all ${
+                        torchEnabled
+                          ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-2 border-amber-500 border-b-4 shadow-xs'
+                          : 'duo-btn-white text-slate-700'
+                      }`}
+                    >
+                      <Flashlight className="w-4 h-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'))
+                    }
+                    className="p-2.5 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0"
+                    title="Switch camera"
+                    aria-label="Switch camera"
+                  >
+                    <SwitchCamera className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
 
               {/* Camera Viewfinder */}

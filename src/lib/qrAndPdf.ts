@@ -8,8 +8,11 @@ import autoTable from 'jspdf-autotable';
 import { AttendanceRecord, Library, Shift, Student } from '../types/database';
 import { isStudentExited } from './utils';
 import {
+  EKA_DESK_QR_PREFIX,
+  INVALID_DESK_QR_MESSAGE,
   PRODUCTION_APP_ORIGIN,
   compareSeatCodesAsc,
+  decodeSeatQrPayload,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
   formatSeatBadgeNumber,
@@ -24,8 +27,11 @@ import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './masterQrPd
 import { dataService, getStoredSupabaseConfig } from './supabase';
 
 export {
+  EKA_DESK_QR_PREFIX,
+  INVALID_DESK_QR_MESSAGE,
   PRODUCTION_APP_ORIGIN,
   compareSeatCodesAsc,
+  decodeSeatQrPayload,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
   formatSeatBadgeNumber,
@@ -45,70 +51,11 @@ export interface ParsedSeatQr {
 }
 
 /**
- * Parses scanned QR strings (supports public /scan URL format, legacy canonical pipe format, and JSON format)
+ * Strictly validates scanned QR payloads against Ekā's proprietary EKA-DESK-AUTH:: signature.
+ * Any external URLs, plain text, or non-Ekā QR codes are rejected.
  */
 export function parseSeatQrPayload(raw: string): ParsedSeatQr {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) {
-    return { valid: false, error: 'Empty QR code scanned.' };
-  }
-
-  // Public web URL format: https://domain/scan?seat=A-4&lib=lib_vidya (or relative /scan?...)
-  if (trimmed.includes('seat=') && (trimmed.includes('lib=') || trimmed.includes('libraryId='))) {
-    try {
-      const normalizedUrl = trimmed.startsWith('/')
-        ? `${PRODUCTION_APP_ORIGIN}${trimmed}`
-        : /^https?:\/\//i.test(trimmed)
-        ? trimmed
-        : `https://${trimmed}`;
-      const url = new URL(normalizedUrl);
-      const seatParam = url.searchParams.get('seat') || url.searchParams.get('s');
-      const libParam = url.searchParams.get('lib') || url.searchParams.get('libraryId');
-      if (libParam && seatParam) {
-        return {
-          valid: true,
-          libraryId: libParam.trim(),
-          seatLabel: normalizeSeatLabel(seatParam),
-        };
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  // Legacy & Ekā canonical format: STUDYLINGO|SEAT|<libraryId>|<seatLabel> or EKA|SEAT|<libraryId>|<seatLabel>
-  const upperRaw = trimmed.toUpperCase();
-  if (upperRaw.startsWith('STUDYLINGO|SEAT|') || upperRaw.startsWith('EKA|SEAT|')) {
-    const parts = trimmed.split('|');
-    if (parts.length >= 4 && parts[2] && parts[3]) {
-      return {
-        valid: true,
-        libraryId: parts[2].trim(),
-        seatLabel: normalizeSeatLabel(parts[3]),
-      };
-    }
-  }
-
-  // Legacy JSON format fallback
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed?.libraryId && (parsed?.seat || parsed?.seatLabel)) {
-        return {
-          valid: true,
-          libraryId: String(parsed.libraryId).trim(),
-          seatLabel: normalizeSeatLabel(String(parsed.seat || parsed.seatLabel)),
-        };
-      }
-    } catch {
-      // fall through
-    }
-  }
-
-  return {
-    valid: false,
-    error: 'Unrecognized QR code. Please scan an official Ekā Desk QR sticker.',
-  };
+  return decodeSeatQrPayload(raw);
 }
 
 /**

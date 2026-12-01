@@ -164,7 +164,7 @@ export async function buildMasterQrPdfDocument({
       doc.setTextColor(100, 116, 139);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(5.8);
-      doc.text('Scan with Camera or App to Check-In / Out', x + cardW / 2, y + cardH - 2.0, {
+      doc.text('Scan on Ekā QR Scanner to Check-In / Out', x + cardW / 2, y + cardH - 2.0, {
         align: 'center',
       });
     }

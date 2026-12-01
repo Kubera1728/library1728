@@ -49,7 +49,7 @@ import {
   playSound,
 } from '../lib/utils';
 import { EkaSigmaIcon } from './EkaLogoMark';
-import { AdSenseBanner } from './AdSenseBanner';
+import { DirectSponsorBanner } from './DirectSponsorBanner';
 
 interface ScannerPortalPageProps {
   initialSeatParam?: string;
@@ -118,9 +118,8 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const [verifiedContext, setVerifiedContext] = useState<VerifiedStudentContext | null>(null);
   const [submittingAttendance, setSubmittingAttendance] = useState(false);
 
-  // 5-Second Success Interstitial Ad Overlay state
-  const [successInterstitial, setSuccessInterstitial] = useState<AttendanceSuccessModal | null>(null);
-  const [interstitialCountdown, setInterstitialCountdown] = useState<number>(5);
+  // Fast Attendance Confirmation Modal state (ad-free)
+  const [confirmationModal, setConfirmationModal] = useState<AttendanceSuccessModal | null>(null);
 
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
   const pinCode = pinDigits.join('');
@@ -236,7 +235,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
 
   // Manage Live Camera QR Scanner loop when step === 'camera'
   useEffect(() => {
-    if (step !== 'camera' || successInterstitial) {
+    if (step !== 'camera' || confirmationModal) {
       stopCameraStream();
       return;
     }
@@ -372,7 +371,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       cancelled = true;
       stopCameraStream();
     };
-  }, [step, facingMode, cameraRetryTick, successInterstitial, handleDecodedQrPayload, stopCameraStream]);
+  }, [step, facingMode, cameraRetryTick, confirmationModal, handleDecodedQrPayload, stopCameraStream]);
 
   const handleUploadQrImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -665,7 +664,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     }
   };
 
-  // Step 3: Record Check-In or Check-Out & trigger 5s AdSense Success Interstitial
+  // Step 3: Record Check-In or Check-Out & show instant confirmation
   const handleRecordAttendance = async () => {
     if (!verifiedContext || submittingAttendance) return;
 
@@ -689,8 +688,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         await dataService.saveAttendanceRecord(updatedRecord);
         playSound('success');
         fireDuolingoConfetti();
-        setInterstitialCountdown(5);
-        setSuccessInterstitial({
+        setConfirmationModal({
           mode: 'check_out',
           student,
           library: parentLib,
@@ -717,8 +715,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         await dataService.saveAttendanceRecord(newRecord);
         playSound('success');
         fireDuolingoConfetti();
-        setInterstitialCountdown(5);
-        setSuccessInterstitial({
+        setConfirmationModal({
           mode: 'check_in',
           student,
           library: parentLib,
@@ -741,7 +738,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   };
 
   const resetScannerForNextStudent = useCallback(() => {
-    setSuccessInterstitial(null);
+    setConfirmationModal(null);
     setVerifiedContext(null);
     setPinDigits(['', '', '', '']);
     setErrorState(null);
@@ -760,18 +757,14 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     }
   }, [hasInitialDesk]);
 
-  // 5-second Success Interstitial Ad Countdown
+  // Brief auto-reset after showing confirmation (2.5s)
   useEffect(() => {
-    if (!successInterstitial) return;
-    if (interstitialCountdown <= 0) {
-      resetScannerForNextStudent();
-      return;
-    }
+    if (!confirmationModal) return;
     const timer = window.setTimeout(() => {
-      setInterstitialCountdown((prev) => prev - 1);
-    }, 1000);
+      resetScannerForNextStudent();
+    }, 2500);
     return () => window.clearTimeout(timer);
-  }, [successInterstitial, interstitialCountdown, resetScannerForNextStudent]);
+  }, [confirmationModal, resetScannerForNextStudent]);
 
   const handleOpenCameraScanner = () => {
     playSound('pop');
@@ -783,7 +776,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#f7f9fa] flex flex-col">
+    <div className="min-h-dvh bg-[#f7f9fa] flex flex-col">
       {/* Top Official Web Scanner Header */}
       <header className="bg-white border-b-2 border-[#e5e5e5] px-4 py-3 shrink-0">
         <div className="max-w-md mx-auto flex items-center justify-between gap-3">
@@ -816,7 +809,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         </div>
       </header>
 
-      {/* Main Content (padded bottom >= 80px so thin bottom AdSense banner never covers camera or PIN inputs) */}
+      {/* Main Content (padded bottom >= 80px so bottom Direct Sponsorship banner never covers camera or PIN inputs) */}
       <main className="flex-1 flex flex-col items-center justify-start px-3.5 pt-4 pb-24 sm:py-8 sm:pb-28">
         <div className="w-full max-w-md space-y-4">
           {migratedFromLegacyScan && (
@@ -1282,81 +1275,78 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         </div>
       </main>
 
-      {/* Persistent Responsive AdSense Banner Slot at Bottom of Scanner Portal */}
-      <AdSenseBanner variant="sticky-bottom" />
+      {/* Sleek Bottom Direct Sponsorship Banner (<= 60px height) */}
+      <DirectSponsorBanner variant="sticky-bottom" />
 
-      {/* 5-Second Success Interstitial Ad Overlay */}
-      {successInterstitial && (
+      {/* Clean Fast Attendance Confirmation Modal */}
+      {confirmationModal && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-labelledby="scanner-success-interstitial-title"
-          className="fixed inset-0 z-[90] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4"
+          aria-labelledby="scanner-confirmation-title"
+          className="fixed inset-0 z-[90] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
         >
-          <div className="bg-white border-3 border-slate-200 rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between gap-3">
+          <div className="bg-white border-3 border-slate-200 rounded-3xl max-w-sm w-full p-5 sm:p-6 shadow-2xl space-y-4 text-center">
+            <div className="w-14 h-14 rounded-2xl mx-auto flex items-center justify-center bg-emerald-50 border-2 border-emerald-200 text-[#46a302]">
+              <CheckCircle2 className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-1">
               <div
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase ${
-                  successInterstitial.mode === 'check_in'
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                  confirmationModal.mode === 'check_in'
                     ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
                     : 'bg-sky-50 border border-sky-200 text-sky-700'
                 }`}
               >
-                <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>
-                  {successInterstitial.mode === 'check_in'
+                  {confirmationModal.mode === 'check_in'
                     ? 'Check-In Confirmed'
                     : 'Check-Out Confirmed'}
                 </span>
               </div>
-              <span className="px-3 py-1 rounded-full bg-slate-900 text-white font-mono text-xs font-black tabular-nums">
-                {interstitialCountdown}s
-              </span>
-            </div>
-
-            <div className="text-center space-y-1">
               <h3
-                id="scanner-success-interstitial-title"
+                id="scanner-confirmation-title"
                 className="font-display text-lg font-black text-[#3c3c3c]"
               >
-                Attendance recorded successfully! Closing in {interstitialCountdown}s...
+                {confirmationModal.mode === 'check_in'
+                  ? 'Have a great study session!'
+                  : 'Session recorded successfully!'}
               </h3>
               <p className="text-xs font-semibold text-slate-500">
-                {successInterstitial.student.name} · Seat #
-                {normalizeSeatLabel(successInterstitial.student.seat_number)}
+                {confirmationModal.student.name} · Seat #
+                {normalizeSeatLabel(confirmationModal.student.seat_number)}
               </p>
-              <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden mt-2">
-                <div
-                  className="h-full bg-[#58cc02] transition-all duration-1000 ease-linear"
-                  style={{ width: `${((5 - interstitialCountdown) / 5) * 100}%` }}
-                />
-              </div>
             </div>
 
-            {/* Summary Strip */}
             <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs tabular-nums">
               <span className="font-bold text-slate-600 flex items-center gap-1">
                 <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                <span>{formatNumericDate(successInterstitial.record.date)}</span>
+                <span>{formatNumericDate(confirmationModal.record.date)}</span>
               </span>
-              {successInterstitial.mode === 'check_out' &&
-              successInterstitial.record.duration_minutes ? (
+              {confirmationModal.mode === 'check_out' &&
+              confirmationModal.record.duration_minutes ? (
                 <span className="font-black text-[#e08500] flex items-center gap-1">
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>
-                    {formatDurationMinutes(successInterstitial.record.duration_minutes)}
+                    {formatDurationMinutes(confirmationModal.record.duration_minutes)}
                   </span>
                 </span>
               ) : (
                 <span className="font-black text-[#46a302] flex items-center gap-1">
                   <Clock className="w-3.5 h-3.5" />
-                  <span>{formatTimeDisplay(successInterstitial.record.check_in_time)}</span>
+                  <span>{formatTimeDisplay(confirmationModal.record.check_in_time)}</span>
                 </span>
               )}
             </div>
 
-            {/* Live AdSense Interstitial Slot */}
-            <AdSenseBanner variant="interstitial" />
+            <button
+              type="button"
+              onClick={resetScannerForNextStudent}
+              className="w-full py-3 px-4 rounded-2xl bg-[#58cc02] hover:bg-[#4eb802] border-b-[4px] border-[#46a302] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black uppercase tracking-wide cursor-pointer transition-all"
+            >
+              Done
+            </button>
           </div>
         </div>
       )}

@@ -16,10 +16,9 @@ import {
   Printer,
   ReceiptIndianRupee,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
 import { EkaSigmaIcon } from './EkaLogoMark';
-import { AdSenseBanner } from './AdSenseBanner';
+import { DirectSponsorBanner } from './DirectSponsorBanner';
 import { ReceiptHtmlTemplate } from './ReceiptPrintModal';
 import {
   downloadImageReceiptPdf,
@@ -164,11 +163,9 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
   const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
   const [pendingUnlockCheck, setPendingUnlockCheck] = useState<boolean>(false);
 
-  // Download & Interstitial Ad State
+  // Download State
   const [downloadingType, setDownloadingType] = useState<'pdf' | 'png' | null>(null);
   const [downloadedMessage, setDownloadedMessage] = useState<string | null>(null);
-  const [interstitialOpen, setInterstitialOpen] = useState<boolean>(false);
-  const [interstitialCountdown, setInterstitialCountdown] = useState<number>(5);
 
   const enteredPin = pinDigits.join('');
   const expectedPin = useMemo(() => {
@@ -391,26 +388,10 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     }
   }, [activeReceiptData, resolvedImgUrl, safePdfName, safeFileName]);
 
-  // 5-second Interstitial Ad Countdown Timer
-  useEffect(() => {
-    if (!interstitialOpen) return;
-    if (interstitialCountdown <= 0) {
-      setInterstitialOpen(false);
-      void triggerActualPdfDownload();
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setInterstitialCountdown((prev) => prev - 1);
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [interstitialOpen, interstitialCountdown, triggerActualPdfDownload]);
-
-  const handleStartPdfDownloadWithAd = () => {
-    if (downloadingType || interstitialOpen) return;
+  const handleDownloadPdf = () => {
+    if (downloadingType) return;
     playSound('pop');
-    setDownloadedMessage(null);
-    setInterstitialCountdown(5);
-    setInterstitialOpen(true);
+    void triggerActualPdfDownload();
   };
 
   const handleDownloadPng = async () => {
@@ -657,8 +638,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                 </button>
               </form>
 
-              {/* AdSense Banner Ad Slot on 4-Digit PIN Lock Screen */}
-              <AdSenseBanner variant="inline" />
+              {/* Compact Direct Sponsorship Banner on 4-Digit PIN Lock Screen */}
+              <DirectSponsorBanner variant="inline" />
             </div>
           ) : (
             /* Unlocked Fee & Admission Receipt View */
@@ -690,8 +671,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                 <div className="grid grid-cols-2 sm:flex items-center gap-2 print:hidden">
                   <button
                     type="button"
-                    disabled={Boolean(downloadingType) || interstitialOpen}
-                    onClick={handleStartPdfDownloadWithAd}
+                    disabled={Boolean(downloadingType)}
+                    onClick={handleDownloadPdf}
                     className="col-span-2 sm:flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 border-b-[3px] border-emerald-800 active:border-b-0 active:translate-y-[2px] text-white text-xs sm:text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60"
                   >
                     {downloadingType === 'pdf' ? (
@@ -788,55 +769,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
         </div>
       </main>
 
-      {/* Fixed Bottom AdSense Banner on Unlocked Receipt View */}
-      {isUnlocked && !showUnavailableCard && <AdSenseBanner variant="sticky-bottom" />}
-
-      {/* 5-Second Full-Screen Interstitial Ad Overlay on PDF Download */}
-      {interstitialOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="interstitial-ad-title"
-          className="fixed inset-0 z-[90] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4 print:hidden"
-        >
-          <div className="bg-white border-3 border-slate-200 rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 text-sky-700 text-[10px] font-black uppercase">
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Preparing PDF Receipt</span>
-              </div>
-              <span className="px-3 py-1 rounded-full bg-slate-900 text-white font-mono text-xs font-black tabular-nums">
-                {interstitialCountdown}s
-              </span>
-            </div>
-
-            <div className="space-y-1.5 text-center">
-              <h3
-                id="interstitial-ad-title"
-                className="font-display text-base sm:text-lg font-black text-[#3c3c3c]"
-              >
-                Your download will start in {interstitialCountdown}s...
-              </h3>
-              <p className="text-xs font-semibold text-slate-500">
-                Please wait a moment while your verified PDF receipt is generated.
-              </p>
-              <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden mt-2">
-                <div
-                  className="h-full bg-emerald-500 transition-all duration-1000 ease-linear"
-                  style={{ width: `${((5 - interstitialCountdown) / 5) * 100}%` }}
-                />
-              </div>
-            </div>
-
-            <AdSenseBanner variant="interstitial" />
-
-            <div className="flex items-center justify-center gap-2 text-[11px] font-bold text-slate-500 pt-1">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-              <span>Auto-starting PDF download when timer completes...</span>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Sleek Bottom Direct Sponsorship Banner on Unlocked Receipt View */}
+      {isUnlocked && !showUnavailableCard && <DirectSponsorBanner variant="sticky-bottom" />}
     </div>
   );
 };

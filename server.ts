@@ -16,6 +16,7 @@ import {
   generateSeatQrSvg,
   normalizeSeatLabel,
 } from './src/lib/seatQrGenerator.ts';
+import { validateStudentShiftTiming } from './src/lib/shiftTiming.ts';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -203,7 +204,7 @@ function persistServerStore(): void {
 const sseClients = new Set<Response>();
 
 function broadcastAttendanceEvent(payload: {
-  type: 'record_saved' | 'purged' | 'cleared';
+  type: 'record_saved' | 'record_deleted' | 'purged' | 'cleared';
   libraryId?: string;
   studentId?: string;
   recordId?: string;
@@ -596,11 +597,115 @@ async function startServer() {
     res.json({ records });
   });
 
-  app.post('/api/attendance/record', (req: Request, res: Response) => {
-    const record = req.body as ServerAttendanceRecord | undefined;
-    if (!record || !record.id || !record.library_id || !record.student_id || !record.date) {
+  const verifyAdminOverrideCode = async (
+    req: Request,
+    libraryId: string,
+    codeRaw: unknown
+  ): Promise<boolean> => {
+    const code = String(codeRaw || '').trim().toUpperCase();
+    if (!code || isValidStudentPin(code)) return false;
+
+    const matchingLocal = serverStore.logins.find((l) => {
+      if (l?.is_active === false) return false;
+      const stored = String(l.code || '').trim().toUpperCase();
+      if (stored !== code) return false;
+      if (l.role === 'admin') return true;
+      if (l.role === 'owner' && (!libraryId || l.reference_id === libraryId)) return true;
+      return false;
+    });
+    if (matchingLocal) return true;
+
+    const sb = getServerSupabaseClient(req);
+    if (sb) {
+      try {
+        const { data } = await sb
+          .from('logins')
+          .select('code, role, reference_id, is_active')
+          .eq('code', code)
+          .eq('is_active', true)
+          .maybeSingle();
+        if (data) {
+          if (data.role === 'admin') return true;
+          if (data.role === 'owner' && (!libraryId || data.reference_id === libraryId)) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore transient Supabase query failures
+      }
+    }
+
+    return false;
+  };
+
+  app.post('/api/attendance/record', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, any>;
+    const adminOverride = Boolean(body.adminOverride);
+    const ownerCode = String(body.ownerCode || '').trim().toUpperCase();
+    const passedShifts = Array.isArray(body.libraryShifts) ? body.libraryShifts : [];
+
+    const record: ServerAttendanceRecord = {
+      id: String(body.id || '').trim(),
+      library_id: String(body.library_id || '').trim(),
+      student_id: String(body.student_id || '').trim(),
+      student_name: String(body.student_name || '').trim(),
+      seat_number: String(body.seat_number || '').trim(),
+      shift: String(body.shift || '').trim(),
+      date: String(body.date || '').trim(),
+      check_in_time: body.check_in_time ? String(body.check_in_time) : null,
+      check_out_time: body.check_out_time ? String(body.check_out_time) : null,
+      duration_minutes:
+        typeof body.duration_minutes === 'number' && Number.isFinite(body.duration_minutes)
+          ? body.duration_minutes
+          : null,
+      status: body.status,
+      qr_payload: String(body.qr_payload || ''),
+      created_at: body.created_at ? String(body.created_at) : undefined,
+    };
+
+    if (!record.id || !record.library_id || !record.student_id || !record.date) {
       res.status(400).json({ error: 'Invalid attendance record payload.' });
       return;
+    }
+
+    if (!['checked_in', 'checked_out', 'absent'].includes(record.status)) {
+      res.status(400).json({ error: 'Invalid attendance status.' });
+      return;
+    }
+
+    const isAuthorizedAdmin = adminOverride
+      ? await verifyAdminOverrideCode(req, record.library_id, ownerCode)
+      : false;
+    if (adminOverride && !isAuthorizedAdmin) {
+      res.status(403).json({
+        error: 'Admin authorization required to override shift attendance.',
+        code: 'ADMIN_OVERRIDE_FORBIDDEN',
+      });
+      return;
+    }
+
+    const existingSession =
+      record.status === 'checked_out'
+        ? serverStore.attendance.find((r) => r.id === record.id)
+        : undefined;
+
+    if (!isAuthorizedAdmin && record.status !== 'absent') {
+      const storeShifts = serverStore.shifts.filter((s) => s.library_id === record.library_id);
+      const mergedShifts = [...storeShifts, ...passedShifts];
+      const timingValidation = validateStudentShiftTiming(
+        record.shift,
+        new Date(),
+        record.status === 'checked_out',
+        mergedShifts,
+        existingSession?.date || record.date
+      );
+      if (!timingValidation.valid) {
+        res.status(403).json({
+          error: timingValidation.reason,
+          code: 'SHIFT_EXPIRED',
+        });
+        return;
+      }
     }
 
     const normalizeShiftKey = (s: string | null | undefined) => (s || '').trim().toLowerCase();
@@ -707,6 +812,43 @@ async function startServer() {
       record,
       activationDate: serverStore.attendanceActivationDates[record.library_id] || null,
     });
+  });
+
+  app.delete('/api/attendance/:id', async (req: Request, res: Response) => {
+    const recordId = decodeURIComponent(req.params.id || '').trim();
+    const libraryId = String(req.body?.libraryId || req.query?.libraryId || '').trim();
+    const ownerCode = String(req.body?.ownerCode || req.query?.ownerCode || '')
+      .trim()
+      .toUpperCase();
+
+    if (!recordId) {
+      res.status(400).json({ error: 'Attendance record ID required.' });
+      return;
+    }
+
+    const existing = serverStore.attendance.find((r) => r.id === recordId);
+    const effectiveLibraryId = libraryId || existing?.library_id || '';
+    const isAuthorized = await verifyAdminOverrideCode(req, effectiveLibraryId, ownerCode);
+    if (!isAuthorized) {
+      res.status(403).json({
+        error: 'Admin authorization required to clear attendance records.',
+        code: 'ADMIN_OVERRIDE_FORBIDDEN',
+      });
+      return;
+    }
+
+    if (existing) {
+      serverStore.attendance = serverStore.attendance.filter((r) => r.id !== recordId);
+      persistServerStore();
+      broadcastAttendanceEvent({
+        type: 'record_deleted',
+        libraryId: existing.library_id,
+        studentId: existing.student_id,
+        recordId,
+      });
+    }
+
+    res.json({ ok: true, deleted: Boolean(existing) });
   });
 
   app.post('/api/attendance/purge-pre-activation', (req: Request, res: Response) => {

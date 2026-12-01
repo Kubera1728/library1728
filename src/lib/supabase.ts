@@ -22,6 +22,7 @@ import {
   getQrScanBaseOrigin,
   normalizeSeatLabel,
 } from './seatQrGenerator';
+import { validateStudentShiftTiming } from './shiftTiming';
 import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag, upsertReceiptIdTag } from './utils';
 
 // Storage keys for dynamic Supabase settings
@@ -2690,10 +2691,43 @@ export const dataService = {
     }
   },
 
-  async saveAttendanceRecord(record: AttendanceRecord): Promise<AttendanceRecord> {
+  async saveAttendanceRecord(
+    record: AttendanceRecord,
+    options?: {
+      isAdminOverride?: boolean;
+      ownerCode?: string;
+      shifts?: Shift[];
+      activeSessionDate?: string;
+    }
+  ): Promise<AttendanceRecord> {
     const normalizeShiftKey = (s: string | null | undefined) => (s || '').trim().toLowerCase();
     const targetShiftKey = normalizeShiftKey(record.shift);
     const client = getSupabaseClient();
+    const isAdminOverride = Boolean(options?.isAdminOverride);
+
+    let resolvedShifts: Shift[] = Array.isArray(options?.shifts) ? options.shifts : [];
+    if (!isAdminOverride && record.status !== 'absent') {
+      if (resolvedShifts.length === 0) {
+        const localShifts = (getLocalDatabase().shifts || []).filter(
+          (s) => s.library_id === record.library_id
+        );
+        resolvedShifts =
+          localShifts.length > 0
+            ? localShifts
+            : await this.getShiftsByLibrary(record.library_id).catch(() => []);
+      }
+
+      const timingValidation = validateStudentShiftTiming(
+        record.shift,
+        new Date(),
+        record.status === 'checked_out',
+        resolvedShifts,
+        options?.activeSessionDate || record.date
+      );
+      if (!timingValidation.valid) {
+        throw new Error(timingValidation.reason);
+      }
+    }
 
     // 1. Strict pre-insert database query for new check-in attempts
     if (record.status === 'checked_in') {
@@ -2740,24 +2774,48 @@ export const dataService = {
       }
     }
 
-    // 2. Write to central Express backend persistence + SSE broadcast (enforces atomic 409 check)
+    // 2. Write to central Express backend persistence + SSE broadcast (enforces atomic 409 & 403 shift checks)
     let serverSaved = false;
+    let serverRejected = false;
     if (typeof window !== 'undefined' && typeof fetch === 'function') {
       try {
+        const sbConfig = getStoredSupabaseConfig();
+        const reqHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (isAdminOverride && sbConfig.url) reqHeaders['x-supabase-url'] = sbConfig.url;
+        if (isAdminOverride && sbConfig.anonKey) reqHeaders['x-supabase-key'] = sbConfig.anonKey;
+
         const res = await fetch('/api/attendance/record', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(record),
+          headers: reqHeaders,
+          body: JSON.stringify({
+            ...record,
+            adminOverride: isAdminOverride,
+            ownerCode: options?.ownerCode || '',
+            libraryShifts: resolvedShifts,
+          }),
         });
         if (res.status === 409) {
+          serverRejected = true;
           const errBody = await res.json().catch(() => null);
           throw new Error(errBody?.error || DUPLICATE_ATTENDANCE_MESSAGE);
+        }
+        if (res.status === 403) {
+          serverRejected = true;
+          const errBody = await res.json().catch(() => null);
+          throw new Error(
+            errBody?.error || 'Shift Expired. Please contact the library admin for assistance.'
+          );
         }
         if (res.ok) {
           serverSaved = true;
         }
       } catch (err: any) {
-        if (err?.message === DUPLICATE_ATTENDANCE_MESSAGE || err?.message?.includes('already been recorded')) {
+        if (
+          serverRejected ||
+          err?.message === DUPLICATE_ATTENDANCE_MESSAGE ||
+          err?.message?.includes('already been recorded') ||
+          err?.message?.startsWith('Shift Expired')
+        ) {
           throw err;
         }
       }
@@ -2832,6 +2890,60 @@ export const dataService = {
     saveLocalDatabase(db);
 
     return record;
+  },
+
+  async deleteAttendanceRecord(
+    recordId: string,
+    libraryId: string,
+    ownerCode?: string
+  ): Promise<void> {
+    if (!recordId) return;
+
+    if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      try {
+        const sbConfig = getStoredSupabaseConfig();
+        const reqHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (sbConfig.url) reqHeaders['x-supabase-url'] = sbConfig.url;
+        if (sbConfig.anonKey) reqHeaders['x-supabase-key'] = sbConfig.anonKey;
+
+        const delRes = await fetch(`/api/attendance/${encodeURIComponent(recordId)}`, {
+          method: 'DELETE',
+          headers: reqHeaders,
+          body: JSON.stringify({ libraryId, ownerCode: ownerCode || '' }),
+        });
+        if (delRes.status === 403) {
+          const errBody = await delRes.json().catch(() => null);
+          throw new Error(errBody?.error || 'Admin authorization required.');
+        }
+      } catch (err: any) {
+        if (err?.message?.includes('Admin authorization')) {
+          throw err;
+        }
+        // Continue with Supabase & local cleanup on network fallback
+      }
+    }
+
+    const client = getSupabaseClient();
+    if (client && !attendanceLogsTableMissing) {
+      try {
+        const { error } = await client
+          .from('attendance_logs')
+          .delete()
+          .eq('id', recordId)
+          .eq('library_id', libraryId);
+        if (error && isMissingRelationError(error)) {
+          attendanceLogsTableMissing = true;
+        }
+      } catch {
+        // Ignore if table missing
+      }
+    }
+
+    const db = getLocalDatabase();
+    const existing = Array.isArray(db.attendance) ? db.attendance : [];
+    db.attendance = existing.filter((r) => r.id !== recordId);
+    db.unsyncedAttendanceIds = (db.unsyncedAttendanceIds || []).filter((id) => id !== recordId);
+    saveLocalDatabase(db);
   },
 
   // Subscribe to live attendance check-in/check-out events (SSE + Supabase Realtime)

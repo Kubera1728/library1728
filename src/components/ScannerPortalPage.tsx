@@ -30,7 +30,7 @@ import {
   SwitchCamera,
   XCircle,
 } from 'lucide-react';
-import { AttendanceRecord, Library, Student } from '../types/database';
+import { AttendanceRecord, Library, Shift, Student } from '../types/database';
 import { dataService, DUPLICATE_ATTENDANCE_MESSAGE, isValidStudentPin } from '../lib/supabase';
 import {
   INVALID_DESK_QR_MESSAGE,
@@ -65,6 +65,7 @@ type ScannerStep = 'camera' | 'pin' | 'action';
 interface VerifiedStudentContext {
   student: Student;
   library: Library;
+  shifts: Shift[];
   assignedSeat: string;
   activeSession: AttendanceRecord | null;
   shiftWindow: string;
@@ -665,11 +666,23 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         }
       }
 
-      const timingResult = validateStudentShiftTiming(student.shift, now, isCheckingOut);
+      const libraryShifts = await dataService
+        .getShiftsByLibrary(student.library_id)
+        .catch(() => [] as Shift[]);
+
+      const timingResult = validateStudentShiftTiming(
+        student.shift,
+        now,
+        isCheckingOut,
+        libraryShifts,
+        activeSession?.date
+      );
       if (!timingResult.valid) {
         playSound('pop');
         setErrorState({
-          title: 'Outside Assigned Shift Timing',
+          title:
+            timingResult.errorTitle ||
+            (isCheckingOut ? 'Shift Expired' : 'Outside Assigned Shift Timing'),
           detail: timingResult.reason,
         });
         return;
@@ -679,6 +692,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       setVerifiedContext({
         student,
         library: parentLibrary,
+        shifts: libraryShifts,
         assignedSeat,
         activeSession,
         shiftWindow: timingResult.shiftWindow,
@@ -704,8 +718,27 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     setErrorState(null);
 
     try {
-      const { student, library: parentLib, assignedSeat, activeSession } = verifiedContext;
+      const { student, library: parentLib, shifts: libraryShifts, assignedSeat, activeSession } =
+        verifiedContext;
       const now = new Date();
+      const timingCheck = validateStudentShiftTiming(
+        student.shift,
+        now,
+        Boolean(activeSession),
+        libraryShifts,
+        activeSession?.date
+      );
+      if (!timingCheck.valid) {
+        playSound('pop');
+        setErrorState({
+          title:
+            timingCheck.errorTitle ||
+            (activeSession ? 'Shift Expired' : 'Outside Assigned Shift Timing'),
+          detail: timingCheck.reason,
+        });
+        return;
+      }
+
       const qrPayload = encodeSeatQrPayload(student.library_id, assignedSeat);
 
       if (activeSession) {
@@ -717,7 +750,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
           duration_minutes: durationMinutes,
           status: 'checked_out',
         };
-        await dataService.saveAttendanceRecord(updatedRecord);
+        await dataService.saveAttendanceRecord(updatedRecord, {
+          isAdminOverride: false,
+          shifts: libraryShifts,
+          activeSessionDate: activeSession.date,
+        });
         playSound('success');
         fireDuolingoConfetti();
         setConfirmationModal({
@@ -744,7 +781,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
           created_at: now.toISOString(),
         };
         dataService.ensureLibraryActivationDate(student.library_id, dateKey);
-        await dataService.saveAttendanceRecord(newRecord);
+        await dataService.saveAttendanceRecord(newRecord, {
+          isAdminOverride: false,
+          shifts: libraryShifts,
+          activeSessionDate: dateKey,
+        });
         playSound('success');
         fireDuolingoConfetti();
         setConfirmationModal({
@@ -760,8 +801,14 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       const isDuplicate =
         errMsg === DUPLICATE_ATTENDANCE_MESSAGE ||
         errMsg.toLowerCase().includes('already been recorded');
+      const isShiftExpired =
+        errMsg.startsWith('Shift Expired') || errMsg.toLowerCase().includes('shift ended');
       setErrorState({
-        title: isDuplicate ? 'Duplicate Scan Blocked' : 'Attendance Save Failed',
+        title: isShiftExpired
+          ? 'Shift Expired'
+          : isDuplicate
+          ? 'Duplicate Scan Blocked'
+          : 'Attendance Save Failed',
         detail: errMsg,
       });
     } finally {

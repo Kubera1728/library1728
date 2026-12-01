@@ -4,14 +4,15 @@
  */
 
 import React from 'react';
-import { ExternalLink, Megaphone } from 'lucide-react';
+import { ExternalLink } from 'lucide-react';
+import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
 
 export interface DirectSponsorConfig {
   /** Toggle visibility of the direct sponsorship banner globally */
   enabled: boolean;
-  /** Header micro-label shown on the banner (e.g. "SPONSORED" or "Ad Space Available") */
+  /** Header micro-label shown when featuring an external partner (e.g. "SPONSORED") */
   label: string;
-  /** Partner brand or slot headline */
+  /** Brand or partner headline */
   brandName: string;
   /** Short single-line promotional copy */
   tagline: string;
@@ -24,15 +25,15 @@ export interface DirectSponsorConfig {
 }
 
 /**
- * Central Direct Sponsorship Configuration
- * Update these fields anytime to feature a local coaching institute or brand partner,
- * or pass a custom `sponsor` prop directly to <DirectSponsorBanner />.
+ * Central Brand & Direct Sponsorship Configuration
+ * Defaults to clean in-house Ekā SaaS branding. Update these fields anytime
+ * (or pass a `sponsor` prop) to feature a local coaching institute or partner banner.
  */
 export const DEFAULT_DIRECT_SPONSOR: DirectSponsorConfig = {
   enabled: true,
-  label: 'Ad Space Available',
-  brandName: 'Direct Library Partner Slot',
-  tagline: 'Feature your coaching institute or student brand here.',
+  label: '',
+  brandName: 'Ekā',
+  tagline: 'Ekā Library SaaS • Powered for Smart Study Halls',
   imageUrl: '',
   targetUrl: '',
   ctaText: 'Visit',
@@ -58,13 +59,16 @@ export const DirectSponsorBanner: React.FC<DirectSponsorBannerProps> = ({
 
   const hasImage = Boolean(config.imageUrl && config.imageUrl.trim());
   const hasLink = Boolean(config.targetUrl && /^https?:\/\//i.test(config.targetUrl.trim()));
-  const badgeText = (config.label || (hasImage || hasLink ? 'SPONSORED' : 'Ad Space Available')).trim();
+  const badgeText = (config.label || (hasImage || hasLink ? 'SPONSORED' : '')).trim();
+  const isInHouseEka = config.brandName.trim() === 'Ekā' && !hasImage;
 
   const innerContent = hasImage ? (
     <div className="w-full h-full flex items-center justify-between gap-2.5 overflow-hidden">
-      <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[8px] font-black uppercase tracking-wider text-slate-500">
-        {badgeText}
-      </span>
+      {badgeText && (
+        <span className="shrink-0 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[8px] font-black uppercase tracking-wider text-slate-500">
+          {badgeText}
+        </span>
+      )}
       <div className="flex-1 h-[44px] max-h-[48px] flex items-center justify-center overflow-hidden">
         <img
           src={config.imageUrl}
@@ -82,32 +86,36 @@ export const DirectSponsorBanner: React.FC<DirectSponsorBannerProps> = ({
   ) : (
     <div className="w-full h-full flex items-center justify-between gap-2.5 overflow-hidden">
       <div className="flex items-center gap-2.5 min-w-0">
-        <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200/90 text-slate-600 flex items-center justify-center shrink-0">
-          <Megaphone className="w-4 h-4" />
+        <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-200/90 flex items-center justify-center shrink-0">
+          <EkaSigmaIcon className="w-5 h-5" />
         </div>
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
-            <span className="text-[8.5px] font-black uppercase tracking-widest text-slate-400 leading-none">
-              {badgeText}
-            </span>
+            {isInHouseEka ? (
+              <EkaWordmark className="text-[13px] leading-none" />
+            ) : (
+              <span className="font-display text-[13px] font-black text-[#0f0f0f] leading-none truncate">
+                {config.brandName}
+              </span>
+            )}
+            {badgeText && (
+              <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[8px] font-extrabold uppercase tracking-wider text-slate-500 leading-none">
+                {badgeText}
+              </span>
+            )}
           </div>
-          <p className="text-xs font-black text-slate-800 truncate leading-tight mt-0.5">
-            {config.brandName}
-            {config.tagline ? (
-              <span className="font-semibold text-slate-500"> · {config.tagline}</span>
-            ) : null}
-          </p>
+          {config.tagline && (
+            <p className="text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5">
+              {config.tagline}
+            </p>
+          )}
         </div>
       </div>
 
-      {hasLink ? (
+      {hasLink && (
         <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-black">
           <span>{config.ctaText || 'Learn More'}</span>
           <ExternalLink className="w-3 h-3" />
-        </span>
-      ) : (
-        <span className="shrink-0 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[9px] font-extrabold uppercase tracking-wide text-slate-500">
-          Partner Spot
         </span>
       )}
     </div>
@@ -119,7 +127,7 @@ export const DirectSponsorBanner: React.FC<DirectSponsorBannerProps> = ({
       target="_blank"
       rel="noopener noreferrer"
       className="block w-full h-full no-underline hover:opacity-95 transition-opacity"
-      aria-label={`${badgeText}: ${config.brandName}`}
+      aria-label={`${badgeText ? `${badgeText}: ` : ''}${config.brandName}`}
     >
       {innerContent}
     </a>

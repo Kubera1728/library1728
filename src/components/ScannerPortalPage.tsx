@@ -816,8 +816,8 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         </div>
       </header>
 
-      {/* Main Content (padded bottom so sticky AdSense banner never covers controls) */}
-      <main className="flex-1 flex flex-col items-center justify-start px-3.5 py-5 sm:py-8 pb-28 sm:pb-32">
+      {/* Main Content (padded bottom >= 80px so thin bottom AdSense banner never covers camera or PIN inputs) */}
+      <main className="flex-1 flex flex-col items-center justify-start px-3.5 pt-4 pb-24 sm:py-8 sm:pb-28">
         <div className="w-full max-w-md space-y-4">
           {migratedFromLegacyScan && (
             <div className="px-3.5 py-2.5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-[11px] font-bold flex items-center gap-2">
@@ -830,7 +830,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
 
           {/* STEP 1: BUILT-IN CAMERA QR SCANNER */}
           {step === 'camera' && (
-            <div className="bg-white p-4 sm:p-6 duo-card space-y-4">
+            <div className="bg-white p-4 sm:p-6 duo-card space-y-3.5 sm:space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-[#1899d6] text-[10px] font-black uppercase tracking-wide">
@@ -855,7 +855,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
               </div>
 
               {/* Camera Viewfinder */}
-              <div className="relative aspect-square w-full max-w-[320px] mx-auto rounded-3xl overflow-hidden bg-slate-900 border-3 border-slate-900 shadow-inner flex items-center justify-center">
+              <div className="relative aspect-square w-full max-w-[280px] sm:max-w-[320px] mx-auto rounded-3xl overflow-hidden bg-slate-900 border-3 border-slate-900 shadow-inner flex items-center justify-center">
                 <video
                   ref={videoRef}
                   playsInline

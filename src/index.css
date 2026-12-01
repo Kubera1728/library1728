@@ -221,3 +221,25 @@
   }
 }
 
+/* Strict compact AdSense mobile banner guard (prevents vertical auto-expansion over camera/PIN UI) */
+.eka-compact-ad,
+.eka-compact-ad ins.adsbygoogle,
+.eka-compact-ad ins.adsbygoogle > div,
+.eka-compact-ad iframe {
+  height: 50px !important;
+  max-height: 50px !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+.eka-compact-ad-inline,
+.eka-compact-ad-inline ins.adsbygoogle,
+.eka-compact-ad-inline ins.adsbygoogle > div,
+.eka-compact-ad-inline iframe {
+  height: 60px !important;
+  max-height: 60px !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+

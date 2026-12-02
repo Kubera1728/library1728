@@ -257,9 +257,45 @@ export function generateWhatsAppWelcomeUrl(
   accessCode: string,
   loginUrl: string
 ): string {
-  const message = `Welcome to *${libraryName}* on *Ekā*, ${studentName}! 📚\n\nYour study desk is confirmed:\n• *Seat:* #${seatNumber}\n• *Shift:* ${shift}\n• *Student PIN:* \`${accessCode}\`\n• *Ekā Login Portal:* ${loginUrl}\n\n*Daily Check-In / Check-Out Instructions:*\n1. Open the portal link and sign in using your 4-digit Student PIN.\n2. When you arrive at your desk, scan the desk QR code and enter your 4-digit Student PIN to Check In.\n3. Scan your desk QR code again when leaving to mark Check-Out.\n\nWishing you productive study sessions! 🚀`;
+  const cleanName = (studentName || 'Student').replace(/\*/g, '').trim();
+  const cleanLib = (libraryName || 'Vidya Library').replace(/\*/g, '').trim();
+  const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
+  const cleanLoginUrl = (loginUrl || '').trim();
+  const cleanOrigin = cleanLoginUrl.replace(/\/+$/, '');
+  const scannerUrl = cleanOrigin ? `${cleanOrigin}/scanner` : '';
 
-  return generateWhatsAppToPhoneUrl(phone, message);
+  const lines: string[] = [
+    `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 📚`,
+    '',
+    'Your study desk is confirmed:',
+    `• *Seat:* #${cleanSeat}`,
+    `• *Shift:* ${shift}`,
+    `• *Your Passcode (PIN):* *${accessCode}*`,
+    '',
+    '🌐 *Ekā Login Portal:*',
+    cleanLoginUrl,
+  ];
+
+  if (scannerUrl) {
+    lines.push(
+      '',
+      '📱 *Official QR Attendance Scanner Portal:*',
+      scannerUrl,
+      '*(Note: Desk QR stickers are encrypted and must be scanned exclusively using our official Ekā scanner portal above)*'
+    );
+  }
+
+  lines.push(
+    '',
+    '*Daily Check-In / Check-Out Instructions:*',
+    '1. Open the official QR scanner portal link above when you arrive at your desk.',
+    '2. Scan your desk QR sticker and enter your 4-digit PIN to Check In.',
+    '3. Scan your desk QR sticker again when leaving to record Check-Out.',
+    '',
+    `- *${cleanLib}*`
+  );
+
+  return generateWhatsAppToPhoneUrl(phone, lines.join('\n'));
 }
 
 /**
@@ -305,12 +341,31 @@ export function buildStudentJoiningMessage(
   endDate: string,
   accessCode?: string
 ): string {
+  const cleanName = (studentName || 'Student').replace(/\*/g, '').trim();
+  const cleanLib = (libraryName || 'Vidya Library').replace(/\*/g, '').trim();
+  const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
   const cleanPin = (accessCode || '').trim();
-  const codeLine =
-    cleanPin && cleanPin !== 'Not Issued'
-      ? `\n• *Student PIN:* \`${cleanPin}\``
-      : '';
-  return `Welcome to *${libraryName}* on *Ekā*, ${studentName}! 🎉📚\n\nWe are excited to have you join our study community. Here are your seat details:\n• *Seat:* #${seatNumber}\n• *Shift:* ${shift}\n• *Valid Until:* ${formatFriendlyDate(endDate)}${codeLine}\n\nUse your 4-digit Student PIN to log into your Ekā student portal & check in/out at your desk. Wishing you super focused and productive study sessions ahead! 🚀`;
+  const scannerUrl = 'https://library1728.vercel.app/scanner';
+
+  const lines: string[] = [
+    `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 🎉📚`,
+    '',
+    'We are excited to have you join our study community. Here are your seat details:',
+    `• *Seat:* #${cleanSeat}`,
+    `• *Shift:* ${shift}`,
+    `• *Valid Until:* ${formatFriendlyDate(endDate)}`,
+    ...(cleanPin && cleanPin !== 'Not Issued'
+      ? [`🔑 *Your Passcode (PIN):* *${cleanPin}*`]
+      : []),
+    '',
+    '📱 *Official QR Attendance Scanner Portal:*',
+    scannerUrl,
+    '*(Note: Desk QR stickers are encrypted and must be scanned exclusively using our official Ekā scanner portal above)*',
+    '',
+    `- *${cleanLib}*`,
+  ];
+
+  return lines.join('\n');
 }
 
 /**

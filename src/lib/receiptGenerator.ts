@@ -838,16 +838,35 @@ export function buildReceiptLinkWhatsAppMessage(
   data: ReceiptData,
   receiptPublicUrl: string
 ): string {
-  const libName = (data.libraryName || 'Vidya Library').trim();
-  const pin = (data.studentPin || '').trim();
+  const studentName = (data.studentName || 'Student').replace(/\*/g, '').trim();
+  const seatRaw = (data.seatNo || '').replace(/\*/g, '').trim().replace(/^#+/, '');
+  const seatDisplay = seatRaw ? `#${seatRaw}` : 'Assigned Seat';
+  const libName = (data.libraryName || 'Vidya Library').replace(/\*/g, '').trim();
+  const pin = (data.studentPin || '').replace(/\*/g, '').trim();
+  const cleanReceiptUrl = (receiptPublicUrl || '').trim();
   const scannerUrl = `${getPublicAppOrigin()}/scanner`;
-  return [
-    `Hello ${data.studentName}, your library seat (#${data.seatNo}) receipt is ready!`,
-    `📄 View Receipt & Download PDF: ${receiptPublicUrl}`,
-    ...(pin ? [`🔑 Your Passcode (PIN): ${pin}`] : []),
-    `📱 Official QR Attendance Scanner Portal: ${scannerUrl}`,
-    `- ${libName}`,
-  ].join('\n');
+
+  const lines: string[] = [
+    `Hello *${studentName}*, your library seat (*${seatDisplay}*) receipt is ready!`,
+    '',
+    '📄 *View Receipt & Download PDF:*',
+    cleanReceiptUrl,
+  ];
+
+  if (pin) {
+    lines.push('', `🔑 *Your Passcode (PIN):* *${pin}*`);
+  }
+
+  lines.push(
+    '',
+    '📱 *Official QR Attendance Scanner Portal:*',
+    scannerUrl,
+    '*(Note: Desk QR stickers are encrypted and must be scanned exclusively using our official Ekā scanner portal above)*',
+    '',
+    `- *${libName}*`
+  );
+
+  return lines.join('\n');
 }
 
 export interface InstantReceiptWhatsAppShare {

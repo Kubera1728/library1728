@@ -25,11 +25,13 @@ import {
 } from './seatQrGenerator';
 import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './masterQrPdfBuilder';
 import {
+  APP_TIME_ZONE,
   CHECK_IN_EARLY_GRACE_MINUTES,
   CHECK_OUT_LATE_GRACE_MINUTES,
   ParsedShiftWindow,
   ShiftTimingValidation,
   formatShiftCutoffTime,
+  getIstDateTimeParts,
   parseShiftTimeWindow,
   resolveEffectiveShiftString,
   validateStudentShiftTiming,
@@ -37,6 +39,7 @@ import {
 import { dataService, getStoredSupabaseConfig } from './supabase';
 
 export {
+  APP_TIME_ZONE,
   CHECK_IN_EARLY_GRACE_MINUTES,
   CHECK_OUT_LATE_GRACE_MINUTES,
   EKA_DESK_QR_PREFIX,
@@ -52,6 +55,7 @@ export {
   generateOwnerMasterQrSvg,
   generateSeatQrDataUrl,
   generateSeatQrSvg,
+  getIstDateTimeParts,
   getQrScanBaseOrigin,
   normalizeSeatLabel,
   parseShiftTimeWindow,
@@ -76,13 +80,10 @@ export function parseSeatQrPayload(raw: string): ParsedSeatQr {
 }
 
 /**
- * Returns local calendar date as YYYY-MM-DD
+ * Returns IST (Asia/Kolkata) calendar date as YYYY-MM-DD
  */
 export function getLocalDateKey(date: Date = new Date()): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getIstDateTimeParts(date).dateKey;
 }
 
 /**
@@ -111,6 +112,7 @@ export function formatTimeDisplay(iso: string | null | undefined): string {
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return '—';
   return dt.toLocaleTimeString('en-US', {
+    timeZone: APP_TIME_ZONE,
     hour: '2-digit',
     minute: '2-digit',
     hour12: true,
@@ -324,7 +326,7 @@ export function hasShiftEndedForDate(
   now: Date = new Date(),
   shifts?: Shift[]
 ): boolean {
-  const todayStr = getLocalDateKey(now);
+  const { dateKey: todayStr, minutesOfDay: nowMin } = getIstDateTimeParts(now);
   if (dateStr < todayStr) return true;
   if (dateStr > todayStr) return false;
 
@@ -333,7 +335,6 @@ export function hasShiftEndedForDate(
     return false;
   }
 
-  const nowMin = now.getHours() * 60 + now.getMinutes();
   return nowMin >= parsed.endMin;
 }
 

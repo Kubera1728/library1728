@@ -22,7 +22,7 @@ import {
   getQrScanBaseOrigin,
   normalizeSeatLabel,
 } from './seatQrGenerator';
-import { validateStudentShiftTiming } from './shiftTiming';
+import { getIstDateTimeParts, validateStudentShiftTiming } from './shiftTiming';
 import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag, upsertReceiptIdTag } from './utils';
 
 // Storage keys for dynamic Supabase settings
@@ -813,10 +813,7 @@ function upsertFeePaidNoteTag(
 }
 
 function getLocalDateIso(d: Date = new Date()): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return getIstDateTimeParts(d).dateKey;
 }
 
 function migrateLegacyStudentLoginsInLocalDb(db: LocalDatabase): {
@@ -1091,6 +1088,9 @@ export const dataService = {
       if (!record) return null;
       if (record.role === 'student' && (!isValidStudentPin(cleanCode) || !isValidStudentPin(record.code))) {
         return null;
+      }
+      if (record.role === 'admin' || record.role === 'owner') {
+        void apiPostJson('/api/store/sync', { logins: [record] });
       }
       return record;
     }
@@ -2781,8 +2781,8 @@ export const dataService = {
       try {
         const sbConfig = getStoredSupabaseConfig();
         const reqHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (isAdminOverride && sbConfig.url) reqHeaders['x-supabase-url'] = sbConfig.url;
-        if (isAdminOverride && sbConfig.anonKey) reqHeaders['x-supabase-key'] = sbConfig.anonKey;
+        if (sbConfig.url) reqHeaders['x-supabase-url'] = sbConfig.url;
+        if (sbConfig.anonKey) reqHeaders['x-supabase-key'] = sbConfig.anonKey;
 
         const res = await fetch('/api/attendance/record', {
           method: 'POST',
@@ -2803,7 +2803,10 @@ export const dataService = {
           serverRejected = true;
           const errBody = await res.json().catch(() => null);
           throw new Error(
-            errBody?.error || 'Shift Expired. Please contact the library admin for assistance.'
+            errBody?.error ||
+              (isAdminOverride
+                ? 'Admin authorization required to override attendance.'
+                : 'Shift Expired. Please contact the library admin for assistance.')
           );
         }
         if (res.ok) {
@@ -2814,7 +2817,7 @@ export const dataService = {
           serverRejected ||
           err?.message === DUPLICATE_ATTENDANCE_MESSAGE ||
           err?.message?.includes('already been recorded') ||
-          err?.message?.startsWith('Shift Expired')
+          (!isAdminOverride && err?.message?.startsWith('Shift Expired'))
         ) {
           throw err;
         }

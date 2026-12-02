@@ -619,14 +619,15 @@ async function startServer() {
     if (sb) {
       try {
         const { data } = await sb
-          .from('logins')
+          .from('all_logins')
           .select('code, role, reference_id, is_active')
-          .eq('code', code)
+          .ilike('code', code)
           .eq('is_active', true)
-          .maybeSingle();
-        if (data) {
-          if (data.role === 'admin') return true;
-          if (data.role === 'owner' && (!libraryId || data.reference_id === libraryId)) {
+          .limit(1);
+        const matchRow = Array.isArray(data) ? data[0] : data;
+        if (matchRow) {
+          if (matchRow.role === 'admin') return true;
+          if (matchRow.role === 'owner' && (!libraryId || matchRow.reference_id === libraryId)) {
             return true;
           }
         }

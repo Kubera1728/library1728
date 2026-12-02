@@ -20,11 +20,13 @@ import {
   RefreshCw,
   Phone,
   Trash2,
+  LogIn,
   LogOut,
   KeyRound,
   Grid3X3,
   ChevronDown,
   Pencil,
+  UserCheck,
   IndianRupee,
   Sparkles,
   Check,
@@ -60,14 +62,18 @@ import {
 import {
   AttendanceTableRow,
   buildAttendanceTableRows,
+  compareSeatCodesAsc,
   downloadAttendanceReportPdf,
   downloadMasterQrPdf,
   downloadMonthlyRevenuePdf,
   downloadOwnerMasterQrPdf,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
+  formatDurationMinutes,
   formatNumericDate,
   formatSeatBadgeNumber,
+  formatShiftShortName,
+  formatTimeDisplay,
   generateOwnerMasterQrDataUrl,
   generateSeatQrDataUrl,
   getLocalDateKey,
@@ -185,6 +191,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const [attendanceTick, setAttendanceTick] = useState(() => Date.now());
   const [overridingAttendanceId, setOverridingAttendanceId] = useState<string | null>(null);
   const [attendanceOverrideNotice, setAttendanceOverrideNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [showManualAttendanceModal, setShowManualAttendanceModal] = useState(false);
+  const [manualAttSearch, setManualAttSearch] = useState('');
+  const [manualAttFilter, setManualAttFilter] = useState<
+    'all' | 'pending' | 'checked_in' | 'checked_out'
+  >('all');
+  const [manualAttToast, setManualAttToast] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
@@ -1414,6 +1429,137 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       setAttendanceOverrideNotice({
         type: 'error',
         text: err?.message || 'Unable to clear attendance record.',
+      });
+    } finally {
+      setOverridingAttendanceId(null);
+    }
+  };
+
+  const handleOpenManualAttendanceModal = (
+    presetFilter: 'all' | 'pending' | 'checked_in' | 'checked_out' = 'all'
+  ) => {
+    playSound('pop');
+    setManualAttSearch('');
+    setManualAttFilter(presetFilter);
+    setManualAttToast(null);
+    setShowManualAttendanceModal(true);
+    void syncAttendanceAndAbsentLogs(false);
+  };
+
+  const handleDirectManualCheckIn = async (student: Student) => {
+    if (overridingAttendanceId) return;
+    setOverridingAttendanceId(student.id);
+    setManualAttToast(null);
+    playSound('pop');
+
+    try {
+      const now = new Date();
+      const todayStr = getLocalDateKey(now);
+      const seat = normalizeSeatLabel(student.seat_number);
+
+      const newRecord: AttendanceRecord = {
+        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        library_id: libraryId,
+        student_id: student.id,
+        student_name: student.name,
+        seat_number: seat,
+        shift: student.shift,
+        date: todayStr,
+        check_in_time: now.toISOString(),
+        check_out_time: null,
+        duration_minutes: null,
+        status: 'checked_in',
+        qr_payload: encodeSeatQrPayload(libraryId, seat),
+        created_at: now.toISOString(),
+      };
+
+      dataService.ensureLibraryActivationDate(libraryId, todayStr);
+      await dataService.saveAttendanceRecord(newRecord, {
+        isAdminOverride: true,
+        ownerCode,
+        shifts,
+      });
+      await syncAttendanceAndAbsentLogs(false);
+      playSound('success');
+      setManualAttToast({
+        type: 'success',
+        text: `Checked in ${student.name} (Seat ${seat}) for today.`,
+      });
+    } catch (err: any) {
+      setManualAttToast({
+        type: 'error',
+        text: err?.message || 'Unable to check in this student.',
+      });
+    } finally {
+      setOverridingAttendanceId(null);
+    }
+  };
+
+  const handleDirectManualCheckOut = async (
+    student: Student,
+    activeSession: AttendanceRecord
+  ) => {
+    if (overridingAttendanceId) return;
+    setOverridingAttendanceId(student.id);
+    setManualAttToast(null);
+    playSound('pop');
+
+    try {
+      const now = new Date();
+      const checkInMs = new Date(activeSession.check_in_time || now.toISOString()).getTime();
+      const durationMinutes = Number.isFinite(checkInMs)
+        ? Math.max(1, Math.round((now.getTime() - checkInMs) / 60000))
+        : 1;
+
+      const updatedRecord: AttendanceRecord = {
+        ...activeSession,
+        check_out_time: now.toISOString(),
+        duration_minutes: durationMinutes,
+        status: 'checked_out',
+      };
+
+      await dataService.saveAttendanceRecord(updatedRecord, {
+        isAdminOverride: true,
+        ownerCode,
+        shifts,
+      });
+      await syncAttendanceAndAbsentLogs(false);
+      playSound('success');
+      setManualAttToast({
+        type: 'success',
+        text: `Checked out ${student.name} (Seat ${normalizeSeatLabel(student.seat_number)}).`,
+      });
+    } catch (err: any) {
+      setManualAttToast({
+        type: 'error',
+        text: err?.message || 'Unable to check out this student.',
+      });
+    } finally {
+      setOverridingAttendanceId(null);
+    }
+  };
+
+  const handleDirectManualReset = async (
+    student: Student,
+    record: AttendanceRecord
+  ) => {
+    if (overridingAttendanceId) return;
+    setOverridingAttendanceId(student.id);
+    setManualAttToast(null);
+    playSound('pop');
+
+    try {
+      await dataService.deleteAttendanceRecord(record.id, libraryId, ownerCode);
+      await syncAttendanceAndAbsentLogs(false);
+      playSound('success');
+      setManualAttToast({
+        type: 'success',
+        text: `Reset today's attendance log for ${student.name}.`,
+      });
+    } catch (err: any) {
+      setManualAttToast({
+        type: 'error',
+        text: err?.message || 'Unable to reset attendance record.',
       });
     } finally {
       setOverridingAttendanceId(null);
@@ -3045,6 +3191,23 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     {occupiedSeats}/{totalSeats} desks
                   </span>
                 </div>
+
+                <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold text-slate-500 min-w-0 truncate">
+                    <UserCheck className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
+                    <span className="truncate">
+                      Student without phone? Log manual check-in or check-out
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenManualAttendanceModal('all')}
+                    className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#46a302] text-[10.5px] font-black cursor-pointer shrink-0 flex items-center gap-1 whitespace-nowrap transition-colors"
+                  >
+                    <UserCheck className="w-3 h-3" />
+                    <span>Mark Attendance</span>
+                  </button>
+                </div>
               </div>
 
               {/* 3. Zero-Scroll 2x2 Color-Coded Core Action Buttons */}
@@ -3232,7 +3395,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <div className="relative flex-1 min-w-0">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -3250,6 +3413,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     className="w-full pl-8 pr-3 py-1.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#1cb0f6] focus:outline-hidden text-xs font-bold bg-white"
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => handleOpenManualAttendanceModal('all')}
+                  className="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-black duo-btn-blue flex items-center gap-1 cursor-pointer shrink-0 min-h-[36px] whitespace-nowrap"
+                  title="Manually check in or check out active students for today"
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Mark Attendance</span>
+                  <span className="sm:hidden">Check-In</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleOpenAddModal()}
@@ -4228,6 +4401,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      onClick={() => handleOpenManualAttendanceModal('all')}
+                      className="px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] font-black duo-btn-blue flex items-center gap-1.5 cursor-pointer min-h-[36px] shrink-0 whitespace-nowrap"
+                      title="Manually check in or check out active students for today"
+                    >
+                      <UserCheck className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Mark Attendance</span>
+                      <span className="sm:hidden">Check-In</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         playSound('pop');
                         setAttendanceTick(Date.now());
@@ -4247,7 +4430,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       className="px-3 py-1.5 rounded-xl text-[11px] font-black duo-btn-green flex items-center gap-1.5 cursor-pointer min-h-[36px] shrink-0"
                     >
                       <FileDown className="w-3.5 h-3.5" />
-                      <span>Download PDF</span>
+                      <span className="hidden sm:inline">Download PDF</span>
+                      <span className="sm:hidden">PDF</span>
                     </button>
                   </div>
                 </div>
@@ -9117,6 +9301,316 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         shifts={shifts}
         monthKey={feeMonth}
       />
+
+      {/* Manual Attendance / Manage Check-In & Check-Out Modal */}
+      {showManualAttendanceModal && (() => {
+        const todayStr = getLocalDateKey();
+        const sortedActiveStudents = [...activeStudents].sort((a, b) => {
+          const seatCmp = compareSeatCodesAsc(a.seat_number, b.seat_number);
+          if (seatCmp !== 0) return seatCmp;
+          return a.name.localeCompare(b.name);
+        });
+
+        const studentRows = sortedActiveStudents.map((stu) => {
+          const studentRecords = attendanceLogs.filter((r) => r.student_id === stu.id);
+          const openSession = studentRecords.find((r) => r.status === 'checked_in') || null;
+          const todayRealLog =
+            studentRecords.find((r) => r.date === todayStr && r.status !== 'absent') || null;
+          const todayAbsentLog =
+            studentRecords.find((r) => r.date === todayStr && r.status === 'absent') || null;
+
+          let statusKind: 'checked_in' | 'checked_out' | 'pending' = 'pending';
+          if (openSession || todayRealLog?.status === 'checked_in') {
+            statusKind = 'checked_in';
+          } else if (todayRealLog?.status === 'checked_out') {
+            statusKind = 'checked_out';
+          }
+
+          return {
+            student: stu,
+            seatLabel: normalizeSeatLabel(stu.seat_number),
+            openSession: openSession || (todayRealLog?.status === 'checked_in' ? todayRealLog : null),
+            todayRealLog,
+            todayAbsentLog,
+            statusKind,
+          };
+        });
+
+        const pendingCount = studentRows.filter((r) => r.statusKind === 'pending').length;
+        const checkedInCount = studentRows.filter((r) => r.statusKind === 'checked_in').length;
+        const checkedOutCount = studentRows.filter((r) => r.statusKind === 'checked_out').length;
+
+        const qManual = manualAttSearch.trim().toLowerCase();
+        const filteredManualRows = studentRows.filter((item) => {
+          if (manualAttFilter !== 'all' && item.statusKind !== manualAttFilter) {
+            return false;
+          }
+          if (!qManual) return true;
+          return (
+            item.student.name.toLowerCase().includes(qManual) ||
+            item.seatLabel.toLowerCase().includes(qManual) ||
+            item.student.shift.toLowerCase().includes(qManual) ||
+            (item.student.phone || '').includes(qManual)
+          );
+        });
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Manual Attendance Management"
+            className="fixed inset-0 z-[75] bg-slate-900/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowManualAttendanceModal(false);
+            }}
+          >
+            <div className="w-full sm:max-w-xl bg-white rounded-t-3xl sm:rounded-3xl border-2 border-[#e5e5e5] shadow-2xl flex flex-col max-h-[88dvh] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+              {/* Header */}
+              <div className="px-4 py-3.5 sm:px-5 sm:py-4 border-b border-slate-100 flex items-start justify-between gap-3 shrink-0 bg-slate-50/70">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-[#1cb0f6] text-white flex items-center justify-center border-b-2 border-[#1899d6] shrink-0">
+                    <UserCheck className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate leading-tight">
+                      Mark Attendance · Today ({formatNumericDate(todayStr)})
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 truncate mt-0.5">
+                      Manual Check-In &amp; Check-Out for students without phones
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowManualAttendanceModal(false)}
+                  className="w-8 h-8 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                  aria-label="Close manual attendance"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Search & Status Filter Strip */}
+              <div className="px-4 py-3 sm:px-5 border-b border-slate-100 space-y-2.5 shrink-0 bg-white">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="Search student by name, seat (e.g. A-12), or shift..."
+                    value={manualAttSearch}
+                    onChange={(e) => setManualAttSearch(e.target.value)}
+                    className="w-full pl-9 pr-8 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#1cb0f6] focus:outline-hidden text-xs sm:text-sm font-bold bg-slate-50 focus:bg-white"
+                  />
+                  {manualAttSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setManualAttSearch('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      aria-label="Clear search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl text-[10px] sm:text-[11px] font-black">
+                  {(
+                    [
+                      { id: 'all', label: `All (${studentRows.length})` },
+                      { id: 'pending', label: `Not In (${pendingCount})` },
+                      { id: 'checked_in', label: `In Hall (${checkedInCount})` },
+                      { id: 'checked_out', label: `Done (${checkedOutCount})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setManualAttFilter(tab.id);
+                      }}
+                      className={`py-1.5 px-1 rounded-lg transition-all cursor-pointer truncate tabular-nums ${
+                        manualAttFilter === tab.id
+                          ? 'bg-white text-[#3c3c3c] shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {manualAttToast && (
+                  <div
+                    className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                      manualAttToast.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                  >
+                    <span className="truncate">{manualAttToast.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setManualAttToast(null)}
+                      className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                      aria-label="Dismiss message"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Active Student List */}
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 px-2 sm:px-3 py-1">
+                {filteredManualRows.length === 0 ? (
+                  <div className="py-12 px-4 text-center">
+                    <Users className="w-9 h-9 text-slate-300 mx-auto mb-2" />
+                    <p className="font-display text-sm font-black text-slate-600">
+                      {activeStudents.length === 0
+                        ? 'No active students enrolled'
+                        : 'No matching students found'}
+                    </p>
+                    <p className="text-xs font-semibold text-slate-400 mt-1">
+                      {activeStudents.length === 0
+                        ? 'Assign a seat to a student first to mark attendance.'
+                        : 'Try another student name, seat number, or filter tab.'}
+                    </p>
+                  </div>
+                ) : (
+                  filteredManualRows.map((item) => {
+                    const { student: stu, seatLabel, openSession, todayRealLog, todayAbsentLog, statusKind } =
+                      item;
+                    const isBusy = overridingAttendanceId === stu.id;
+                    const isExpiredPass = calculateDaysRemaining(stu.subscription_end) < 0;
+
+                    return (
+                      <div
+                        key={stu.id}
+                        className="px-2.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 rounded-xl transition-colors"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="px-1.5 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-[#1899d6] font-mono text-[10.5px] font-black tabular-nums shrink-0">
+                              {seatLabel}
+                            </span>
+                            <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate">
+                              {stu.name}
+                            </span>
+                            {isExpiredPass && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-red-50 border border-red-200 text-red-600 text-[9.5px] font-black shrink-0">
+                                Plan Expired
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-semibold text-slate-500 mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5">
+                            <span>{formatShiftShortName(stu.shift)}</span>
+                            <span aria-hidden="true">·</span>
+                            {statusKind === 'checked_in' && openSession ? (
+                              <span className="text-[#46a302] font-black">
+                                In Hall since {formatTimeDisplay(openSession.check_in_time)}
+                                {openSession.date !== todayStr
+                                  ? ` (${formatNumericDate(openSession.date)})`
+                                  : ''}
+                              </span>
+                            ) : statusKind === 'checked_out' && todayRealLog ? (
+                              <span className="text-[#1899d6] font-black">
+                                {formatTimeDisplay(todayRealLog.check_in_time)} →{' '}
+                                {formatTimeDisplay(todayRealLog.check_out_time)}
+                                {todayRealLog.duration_minutes
+                                  ? ` (${formatDurationMinutes(todayRealLog.duration_minutes)})`
+                                  : ''}
+                              </span>
+                            ) : todayAbsentLog ? (
+                              <span className="text-red-600 font-bold">Marked Absent Today</span>
+                            ) : (
+                              <span className="text-slate-400">Not Checked In</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {statusKind === 'checked_in' && openSession ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDirectManualCheckOut(stu, openSession)}
+                                className="px-3 py-1.5 rounded-xl duo-btn-blue text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[34px] whitespace-nowrap"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <LogOut className="w-3.5 h-3.5" />
+                                )}
+                                <span>Check-Out</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleDirectManualReset(stu, openSession)}
+                                className="p-1.5 rounded-xl bg-slate-100 hover:bg-red-50 text-slate-500 hover:text-red-600 border border-slate-200 hover:border-red-200 cursor-pointer disabled:opacity-50 min-h-[34px] min-w-[34px] flex items-center justify-center"
+                                title="Clear check-in log"
+                                aria-label={`Clear check-in for ${stu.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          ) : statusKind === 'checked_out' && todayRealLog ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDirectManualReset(stu, todayRealLog)}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-red-50 text-slate-600 hover:text-red-600 border border-slate-200 hover:border-red-200 text-[11px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-50 min-h-[34px]"
+                              title="Reset today's completed attendance so it can be re-marked"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3 h-3" />
+                              )}
+                              <span>Reset</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDirectManualCheckIn(stu)}
+                              className="px-3 py-1.5 rounded-xl duo-btn-green text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-[34px] whitespace-nowrap"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <LogIn className="w-3.5 h-3.5" />
+                              )}
+                              <span>Check-In</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Footer */}
+              <div className="px-4 py-3 sm:px-5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2 shrink-0">
+                <span className="text-[11px] font-bold text-slate-500">
+                  Manual actions save directly to attendance logs.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowManualAttendanceModal(false)}
+                  className="px-4 py-1.5 rounded-xl duo-btn-white text-xs font-black text-slate-700 cursor-pointer min-h-[34px]"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

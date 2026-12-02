@@ -23,7 +23,12 @@ import {
   getQrScanBaseOrigin,
   normalizeSeatLabel,
 } from './seatQrGenerator';
-import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './masterQrPdfBuilder';
+import {
+  buildCanonicalSeatLabels,
+  buildMasterQrPdfDocument,
+  buildMultiLibraryBulkQrPdfDocument,
+  type MultiLibraryQrBatch,
+} from './masterQrPdfBuilder';
 import {
   APP_TIME_ZONE,
   CHECK_IN_EARLY_GRACE_MINUTES,
@@ -204,6 +209,57 @@ export async function downloadMasterQrPdf(
     renderSeatPng: (seat) => generateSeatQrDataUrl(activeLibrary.id, seat, 320, origin),
   });
   doc.save(filename);
+}
+
+export interface BulkQrPdfDownloadSummary {
+  filename: string;
+  totalLibraries: number;
+  totalSeats: number;
+  totalPages: number;
+  separatePages: number;
+  pagesSaved: number;
+}
+
+/**
+ * Generates and downloads a single continuous A4 Bulk QR PDF combining multiple
+ * libraries sequentially (12 stickers/page) to minimize paper usage, with clear
+ * section dividers and Library Name + Seat labels on every encrypted QR sticker.
+ */
+export async function downloadMultiLibraryBulkQrPdf(
+  libraries: Library[],
+  options?: {
+    seatLabelsByLibraryId?: Record<string, string[]>;
+    baseOrigin?: string;
+    onProgress?: (completed: number, total: number) => void;
+  }
+): Promise<BulkQrPdfDownloadSummary> {
+  const origin = options?.baseOrigin || getQrScanBaseOrigin();
+  const batches: MultiLibraryQrBatch[] = libraries.map((lib) => {
+    const provided = options?.seatLabelsByLibraryId?.[lib.id];
+    const seatLabels =
+      provided && provided.length > 0
+        ? provided
+        : buildCanonicalSeatLabels(lib.total_seats || 50);
+    return { library: lib, seatLabels };
+  });
+
+  const result = await buildMultiLibraryBulkQrPdfDocument({
+    batches,
+    batchSize: 12,
+    onProgress: options?.onProgress,
+    renderSeatPng: (libraryId, seatLabel) =>
+      generateSeatQrDataUrl(libraryId, seatLabel, 320, origin),
+  });
+
+  result.doc.save(result.filename);
+  return {
+    filename: result.filename,
+    totalLibraries: result.totalLibraries,
+    totalSeats: result.totalSeats,
+    totalPages: result.totalPages,
+    separatePages: result.separatePages,
+    pagesSaved: result.pagesSaved,
+  };
 }
 
 /**

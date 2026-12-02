@@ -35,6 +35,7 @@ import {
   Download,
   Loader2,
   RotateCcw,
+  Layers,
 } from 'lucide-react';
 import { BroadcastRequest, Library, LoginRecord, Student } from '../types/database';
 import {
@@ -47,6 +48,7 @@ import {
 } from '../lib/supabase';
 import {
   downloadMasterQrPdf,
+  downloadMultiLibraryBulkQrPdf,
   formatSeatBadgeNumber,
   generateSeatQrDataUrl,
   getQrScanBaseOrigin,
@@ -179,6 +181,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [qrSheetPreviewUrls, setQrSheetPreviewUrls] = useState<Record<string, string>>({});
   const [downloadingMasterQrLibId, setDownloadingMasterQrLibId] = useState<string | null>(null);
 
+  // Multi-Library Bulk QR PDF Generator state (Admin-only)
+  const [showBulkQrModal, setShowBulkQrModal] = useState(false);
+  const [bulkQrSelectedLibIds, setBulkQrSelectedLibIds] = useState<string[]>([]);
+  const [bulkQrSearch, setBulkQrSearch] = useState('');
+  const [bulkQrFilter, setBulkQrFilter] = useState<'all' | 'active'>('all');
+  const [generatingBulkQr, setGeneratingBulkQr] = useState(false);
+  const [bulkQrProgress, setBulkQrProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [bulkQrError, setBulkQrError] = useState<string | null>(null);
+  const [bulkQrSuccess, setBulkQrSuccess] = useState<string | null>(null);
+
   useEffect(() => {
     if (!qrSheetLibrary) return;
     let cancelled = false;
@@ -228,6 +240,78 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActionError(`Failed to generate Master QR PDF: ${err?.message || 'Unknown error'}`);
     } finally {
       setDownloadingMasterQrLibId(null);
+    }
+  };
+
+  const openBulkQrModal = () => {
+    playSound('pop');
+    setBulkQrError(null);
+    setBulkQrSuccess(null);
+    setBulkQrProgress(null);
+    setBulkQrSearch('');
+    setShowBulkQrModal(true);
+  };
+
+  const toggleBulkQrLibrary = (libId: string) => {
+    if (generatingBulkQr) return;
+    playSound('pop');
+    setBulkQrError(null);
+    setBulkQrSuccess(null);
+    setBulkQrSelectedLibIds((prev) =>
+      prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId]
+    );
+  };
+
+  const getLibrarySeatLabelsForBulk = (lib: Library): string[] => {
+    const libStudents = allStudents.filter((s) => s.library_id === lib.id);
+    return buildCanonicalSeatLabels(
+      lib.total_seats || 50,
+      libStudents.map((s) => s.seat_number)
+    );
+  };
+
+  const handleGenerateMultiLibraryBulkQrPdf = async () => {
+    if (generatingBulkQr) return;
+    const selectedLibs = bulkQrSelectedLibIds
+      .map((id) => libraries.find((l) => l.id === id))
+      .filter((l): l is Library => Boolean(l));
+
+    if (selectedLibs.length === 0) {
+      setBulkQrError('Please select at least one library to generate the combined PDF.');
+      return;
+    }
+
+    setGeneratingBulkQr(true);
+    setBulkQrError(null);
+    setBulkQrSuccess(null);
+    setBulkQrProgress({ completed: 0, total: 0 });
+    playSound('pop');
+
+    try {
+      const seatLabelsByLibraryId: Record<string, string[]> = {};
+      for (const lib of selectedLibs) {
+        seatLabelsByLibraryId[lib.id] = getLibrarySeatLabelsForBulk(lib);
+      }
+
+      const summary = await downloadMultiLibraryBulkQrPdf(selectedLibs, {
+        seatLabelsByLibraryId,
+        onProgress: (completed, total) => setBulkQrProgress({ completed, total }),
+      });
+
+      playSound('success');
+      setBulkQrSuccess(
+        `Downloaded ${summary.filename} (${summary.totalSeats} QRs across ${summary.totalPages} A4 page${
+          summary.totalPages === 1 ? '' : 's'
+        }${
+          summary.pagesSaved > 0
+            ? ` · Saved ${summary.pagesSaved} A4 sheet${summary.pagesSaved === 1 ? '' : 's'}`
+            : ''
+        }).`
+      );
+    } catch (err: any) {
+      setBulkQrError(`Failed to build Bulk QR PDF: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setGeneratingBulkQr(false);
     }
   };
 
@@ -1414,7 +1498,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <button
                   type="button"
                   onClick={openAddLibraryModal}
@@ -1430,6 +1514,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   <KeyRound className="w-4 h-4" />
                   <span>Issue Code</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openBulkQrModal}
+                  className="col-span-2 sm:col-span-1 py-3 px-3 rounded-2xl text-xs font-black duo-btn-purple flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[44px]"
+                >
+                  <Layers className="w-4 h-4" />
+                  <span>Bulk QR PDF</span>
                 </button>
               </div>
             </div>
@@ -1751,6 +1843,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="w-full pl-8 pr-3 py-1.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold bg-white"
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={openBulkQrModal}
+                  className="px-3 py-1.5 rounded-xl text-xs font-black duo-btn-white text-[#1899d6] flex items-center gap-1.5 cursor-pointer uppercase shrink-0 min-h-[36px]"
+                  title="Combine multiple libraries into a single paper-saving A4 Bulk QR PDF"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>Bulk QR</span>
+                </button>
                 <button
                   type="button"
                   onClick={openAddLibraryModal}
@@ -4204,6 +4305,310 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   className="px-4 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[40px]"
                 >
                   Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: Multi-Library Bulk QR PDF Generator (Super Admin Exclusive) */}
+      {showBulkQrModal && (() => {
+        const activeLibs = libraries.filter(
+          (l) => (l.subscription_status || '').toLowerCase() === 'active'
+        );
+        const q = bulkQrSearch.trim().toLowerCase();
+        const visibleBulkLibs = libraries.filter((lib) => {
+          if (bulkQrFilter === 'active' && (lib.subscription_status || '').toLowerCase() !== 'active') {
+            return false;
+          }
+          if (!q) return true;
+          return (
+            lib.name.toLowerCase().includes(q) ||
+            (lib.location || '').toLowerCase().includes(q) ||
+            (lib.owner_name || '').toLowerCase().includes(q)
+          );
+        });
+
+        const selectedLibsOrdered = bulkQrSelectedLibIds
+          .map((id) => libraries.find((l) => l.id === id))
+          .filter((l): l is Library => Boolean(l));
+
+        let totalSelectedSeats = 0;
+        let separatePages = 0;
+        for (const lib of selectedLibsOrdered) {
+          const count = getLibrarySeatLabelsForBulk(lib).length;
+          totalSelectedSeats += count;
+          separatePages += Math.ceil(count / 12);
+        }
+        const mergedPages = totalSelectedSeats > 0 ? Math.ceil(totalSelectedSeats / 12) : 0;
+        const pagesSaved = Math.max(0, separatePages - mergedPages);
+
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+            <div className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-xl w-full max-h-[92dvh] flex flex-col p-4 sm:p-6 duo-card shadow-2xl animate-in fade-in zoom-in-95 duration-150 gap-3.5">
+              {/* Modal Header */}
+              <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-slate-100 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-[#a855f7] text-white flex items-center justify-center border-b-3 border-[#7e22ce] shrink-0">
+                    <Layers className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate">
+                      Multi-Library Bulk QR PDF
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 leading-tight">
+                      Pack multiple libraries sequentially on continuous A4 sheets (12/page) to save paper
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={generatingBulkQr}
+                  onClick={() => setShowBulkQrModal(false)}
+                  className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0 disabled:opacity-40"
+                  aria-label="Close bulk QR modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Search & Batch Selection Bar */}
+              <div className="space-y-2 shrink-0">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={bulkQrSearch}
+                      onChange={(e) => setBulkQrSearch(e.target.value)}
+                      placeholder="Filter libraries by name, city, or owner..."
+                      className="w-full pl-8 pr-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#a855f7] focus:outline-hidden text-xs font-bold bg-white"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl shrink-0">
+                    {(['all', 'active'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setBulkQrFilter(mode)}
+                        className={`px-3 py-1 rounded-lg text-[11px] font-black capitalize cursor-pointer transition-all ${
+                          bulkQrFilter === mode
+                            ? 'bg-white text-[#3c3c3c] shadow-xs'
+                            : 'text-slate-500 hover:text-slate-800'
+                        }`}
+                      >
+                        {mode === 'active' ? `Active (${activeLibs.length})` : `All (${libraries.length})`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={generatingBulkQr || activeLibs.length === 0}
+                      onClick={() => {
+                        playSound('pop');
+                        setBulkQrError(null);
+                        setBulkQrSuccess(null);
+                        setBulkQrSelectedLibIds(activeLibs.map((l) => l.id));
+                      }}
+                      className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#46a302] text-[11px] font-black cursor-pointer disabled:opacity-40"
+                    >
+                      Select All Active ({activeLibs.length})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={generatingBulkQr || visibleBulkLibs.length === 0}
+                      onClick={() => {
+                        playSound('pop');
+                        setBulkQrError(null);
+                        setBulkQrSuccess(null);
+                        const merged = new Set(bulkQrSelectedLibIds);
+                        visibleBulkLibs.forEach((l) => merged.add(l.id));
+                        setBulkQrSelectedLibIds(Array.from(merged));
+                      }}
+                      className="px-2.5 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-[#1899d6] text-[11px] font-black cursor-pointer disabled:opacity-40"
+                    >
+                      Select Visible ({visibleBulkLibs.length})
+                    </button>
+                    {bulkQrSelectedLibIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={generatingBulkQr}
+                        onClick={() => {
+                          playSound('pop');
+                          setBulkQrError(null);
+                          setBulkQrSuccess(null);
+                          setBulkQrSelectedLibIds([]);
+                        }}
+                        className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-black cursor-pointer disabled:opacity-40"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-black text-slate-500 tabular-nums">
+                    {selectedLibsOrdered.length} selected
+                  </span>
+                </div>
+              </div>
+
+              {/* Paper-Saving Summary Banner */}
+              <div className="p-3 rounded-2xl bg-slate-50 border-2 border-slate-200/80 flex items-center justify-between gap-2 flex-wrap shrink-0">
+                <div className="flex items-center gap-3 text-xs tabular-nums flex-wrap">
+                  <div>
+                    <span className="text-[10px] font-black uppercase text-slate-400 block">
+                      Total QRs
+                    </span>
+                    <span className="font-display text-sm font-black text-[#3c3c3c]">
+                      {totalSelectedSeats} Stickers
+                    </span>
+                  </div>
+                  <div className="h-6 w-px bg-slate-200" />
+                  <div>
+                    <span className="text-[10px] font-black uppercase text-slate-400 block">
+                      Separate vs Merged
+                    </span>
+                    <span className="font-display text-sm font-black text-[#1899d6]">
+                      {separatePages} pgs → {mergedPages} A4 {mergedPages === 1 ? 'page' : 'pages'}
+                    </span>
+                  </div>
+                </div>
+                {pagesSaved > 0 ? (
+                  <span className="px-2.5 py-1 rounded-xl bg-emerald-100 border border-emerald-300 text-[#46a302] text-[11px] font-black tabular-nums">
+                    Saves {pagesSaved} A4 Sheet{pagesSaved > 1 ? 's' : ''}!
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-slate-500 text-[10px] font-bold">
+                    12 QRs / A4 Page
+                  </span>
+                )}
+              </div>
+
+              {/* Scrollable Multi-Select Library List */}
+              <div className="flex-1 min-h-0 overflow-y-auto border-2 border-slate-100 rounded-2xl divide-y divide-slate-100 bg-white">
+                {visibleBulkLibs.length === 0 ? (
+                  <div className="p-6 text-center text-xs font-bold text-slate-400">
+                    No matching libraries found.
+                  </div>
+                ) : (
+                  visibleBulkLibs.map((lib) => {
+                    const orderIdx = bulkQrSelectedLibIds.indexOf(lib.id);
+                    const isSelected = orderIdx !== -1;
+                    const isActive = (lib.subscription_status || '').toLowerCase() === 'active';
+                    const seatCount = getLibrarySeatLabelsForBulk(lib).length;
+
+                    return (
+                      <button
+                        key={lib.id}
+                        type="button"
+                        disabled={generatingBulkQr}
+                        onClick={() => toggleBulkQrLibrary(lib.id)}
+                        className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                          isSelected ? 'bg-purple-50/70 hover:bg-purple-50' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div
+                            className={`w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0 transition-colors ${
+                              isSelected
+                                ? 'bg-[#a855f7] border-[#9333ea] text-white'
+                                : 'bg-white border-slate-300'
+                            }`}
+                          >
+                            {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate">
+                                {lib.name}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded-md text-[9px] font-black uppercase shrink-0 ${
+                                  isActive
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {isActive ? 'Active' : 'Paused'}
+                              </span>
+                            </div>
+                            <p className="text-[10px] font-semibold text-slate-500 truncate mt-0.5 tabular-nums">
+                              {lib.location || 'Study Hall'} · {seatCount} encrypted QR stickers
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {isSelected && (
+                            <span className="px-2 py-0.5 rounded-lg bg-[#a855f7] text-white text-[10px] font-black tabular-nums">
+                              #{orderIdx + 1}
+                            </span>
+                          )}
+                          <span className="text-[11px] font-black text-slate-500 tabular-nums">
+                            {seatCount} seats
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <p className="text-[10px] font-semibold text-slate-500 leading-snug shrink-0">
+                Each library begins with a clear <strong className="text-slate-700">--- Library Name (Seats) ---</strong> section divider, and every card prints <strong className="text-slate-700">Library • Seat</strong> with our encrypted <code className="font-mono text-[9.5px] bg-slate-100 px-1 rounded">EKA-DESK-AUTH::</code> payload.
+              </p>
+
+              {bulkQrError && (
+                <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-700 flex items-center gap-2 shrink-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{bulkQrError}</span>
+                </div>
+              )}
+
+              {bulkQrSuccess && (
+                <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center gap-2 shrink-0">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{bulkQrSuccess}</span>
+                </div>
+              )}
+
+              {/* Modal Footer */}
+              <div className="flex items-center justify-between gap-2 pt-2 border-t-2 border-slate-100 shrink-0">
+                <button
+                  type="button"
+                  disabled={generatingBulkQr}
+                  onClick={() => setShowBulkQrModal(false)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[42px] disabled:opacity-40"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingBulkQr || selectedLibsOrdered.length === 0}
+                  onClick={() => void handleGenerateMultiLibraryBulkQrPdf()}
+                  className="flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-black duo-btn-purple flex items-center justify-center gap-2 cursor-pointer min-h-[42px] disabled:opacity-50"
+                >
+                  {generatingBulkQr ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>
+                        {bulkQrProgress && bulkQrProgress.total > 0
+                          ? `Generating ${bulkQrProgress.completed}/${bulkQrProgress.total} QRs...`
+                          : 'Preparing QRs...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      <span>
+                        Download Combined PDF ({totalSelectedSeats} QRs · {mergedPages}p)
+                      </span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>

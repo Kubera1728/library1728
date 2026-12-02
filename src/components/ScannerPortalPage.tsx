@@ -20,8 +20,6 @@ import {
   ImagePlus,
   KeyRound,
   Loader2,
-  LogIn,
-  LogOut,
   QrCode,
   RefreshCw,
   ScanLine,
@@ -60,17 +58,7 @@ interface ScannerPortalPageProps {
   onNavigateHome: () => void;
 }
 
-type ScannerStep = 'camera' | 'pin' | 'action';
-
-interface VerifiedStudentContext {
-  student: Student;
-  library: Library;
-  shifts: Shift[];
-  assignedSeat: string;
-  activeSession: AttendanceRecord | null;
-  shiftWindow: string;
-  daysRemaining: number;
-}
+type ScannerStep = 'camera' | 'pin';
 
 interface AttendanceSuccessModal {
   mode: 'check_in' | 'check_out';
@@ -103,6 +91,8 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const torchEnabledRef = useRef<boolean>(false);
+  const scanHandledRef = useRef<boolean>(false);
   const lastRejectedQrRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [torchSupported, setTorchSupported] = useState<boolean>(false);
@@ -116,12 +106,10 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
   const [showPin, setShowPin] = useState(false);
   const pinInputRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const submittingRef = useRef<boolean>(false);
+  const lastAutoSubmittedPinRef = useRef<string>('');
   const [verifyingPin, setVerifyingPin] = useState(false);
   const [errorState, setErrorState] = useState<{ title: string; detail: string } | null>(null);
-
-  // Verified Check-In / Check-Out Action state
-  const [verifiedContext, setVerifiedContext] = useState<VerifiedStudentContext | null>(null);
-  const [submittingAttendance, setSubmittingAttendance] = useState(false);
 
   // Fast Attendance Confirmation Modal state (ad-free)
   const [confirmationModal, setConfirmationModal] = useState<AttendanceSuccessModal | null>(null);
@@ -173,26 +161,37 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     };
   }, [scannedLibId]);
 
+  const applyTorchConstraint = useCallback(
+    async (track: MediaStreamTrack, enable: boolean): Promise<boolean> => {
+      if (typeof track.applyConstraints !== 'function') return false;
+      try {
+        await track.applyConstraints({
+          advanced: [{ torch: enable } as MediaTrackConstraintSet],
+        });
+        return true;
+      } catch {
+        try {
+          await track.applyConstraints({
+            torch: enable,
+          } as unknown as MediaTrackConstraints);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    },
+    []
+  );
+
   const stopCameraStream = useCallback(() => {
     if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => {
-        try {
-          if (track.kind === 'video' && typeof track.applyConstraints === 'function') {
-            void track.applyConstraints({
-              advanced: [{ torch: false } as MediaTrackConstraintSet],
-            }).catch(() => {});
-          }
-          track.stop();
-        } catch {
-          // ignore
-        }
-      });
-      streamRef.current = null;
-    }
+
+    const activeStream = streamRef.current;
+    streamRef.current = null;
+
     if (videoRef.current) {
       try {
         videoRef.current.srcObject = null;
@@ -200,28 +199,75 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         // ignore
       }
     }
+
+    const hadTorchOn = torchEnabledRef.current;
+    torchEnabledRef.current = false;
     setTorchEnabled(false);
     setTorchSupported(false);
-  }, []);
+
+    if (activeStream) {
+      const tracks = activeStream.getTracks();
+      const videoTracks = tracks.filter(
+        (t) => t.kind === 'video' && typeof t.applyConstraints === 'function'
+      );
+
+      if (hadTorchOn && videoTracks.length > 0) {
+        const turnOffPromise = Promise.all(
+          videoTracks.map((track) => applyTorchConstraint(track, false))
+        );
+        const timeoutPromise = new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 140);
+        });
+        void Promise.race([turnOffPromise, timeoutPromise]).finally(() => {
+          tracks.forEach((track) => {
+            try {
+              track.stop();
+            } catch {
+              // ignore
+            }
+          });
+        });
+      } else {
+        tracks.forEach((track) => {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        });
+      }
+    }
+  }, [applyTorchConstraint]);
 
   const handleToggleTorch = useCallback(async () => {
     const track = streamRef.current?.getVideoTracks?.()[0];
     if (!track || !torchSupported || typeof track.applyConstraints !== 'function') return;
-    const nextTorch = !torchEnabled;
-    try {
-      await track.applyConstraints({
-        advanced: [{ torch: nextTorch } as MediaTrackConstraintSet],
-      });
+
+    const nextTorch = !torchEnabledRef.current;
+    const applied = await applyTorchConstraint(track, nextTorch);
+
+    if (applied) {
+      torchEnabledRef.current = nextTorch;
       setTorchEnabled(nextTorch);
       playSound('pop');
-    } catch {
-      setTorchEnabled(false);
-      setTorchSupported(false);
+      return;
     }
-  }, [torchEnabled, torchSupported]);
+
+    // If turning OFF failed via advanced constraint, check track settings or force-reset state safely without hiding the button
+    if (!nextTorch) {
+      torchEnabledRef.current = false;
+      setTorchEnabled(false);
+      playSound('pop');
+    } else {
+      torchEnabledRef.current = false;
+      setTorchEnabled(false);
+    }
+  }, [applyTorchConstraint, torchSupported]);
 
   const handleDecodedQrPayload = useCallback(
     (rawText: string): boolean => {
+      if (scanHandledRef.current) return true;
+
       const parsed = parseSeatQrPayload(rawText);
       if (!parsed.valid || !parsed.libraryId || !parsed.seatLabel) {
         const now = Date.now();
@@ -236,12 +282,13 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
         return false;
       }
 
+      scanHandledRef.current = true;
       playSound('pop');
       stopCameraStream();
       setScanAlert(null);
       setErrorState(null);
+      lastAutoSubmittedPinRef.current = '';
       setPinDigits(['', '', '', '']);
-      setVerifiedContext(null);
       setScannedLibId(parsed.libraryId);
       setScannedSeat(parsed.seatLabel);
       setStep('pin');
@@ -259,6 +306,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       return;
     }
 
+    scanHandledRef.current = false;
     let cancelled = false;
     setCameraStatus('starting');
     setCameraError(null);
@@ -311,6 +359,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
             canTorch = false;
           }
         }
+        torchEnabledRef.current = false;
         setTorchSupported(canTorch);
         setTorchEnabled(false);
 
@@ -450,6 +499,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const handlePinDigitChange = (index: number, rawValue: string) => {
     const digitsOnly = rawValue.replace(/[^0-9]/g, '');
     setErrorState(null);
+    lastAutoSubmittedPinRef.current = '';
 
     if (!digitsOnly) {
       setPinDigits((prev) => {
@@ -488,6 +538,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
 
   const handlePinKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Backspace') {
+      lastAutoSubmittedPinRef.current = '';
       if (pinDigits[index]) {
         e.preventDefault();
         setPinDigits((prev) => {
@@ -519,6 +570,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     const pasted = e.clipboardData.getData('text').replace(/[^0-9]/g, '').slice(0, 4);
     if (!pasted) return;
     e.preventDefault();
+    lastAutoSubmittedPinRef.current = '';
     const chars = pasted.split('');
     const next = ['', '', '', ''];
     for (let i = 0; i < chars.length; i++) {
@@ -529,296 +581,265 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     pinInputRefs.current[Math.min(3, chars.length - 1)]?.focus();
   };
 
-  // Step 2: Verify 4-digit PIN against Supabase & prepare Check-In / Check-Out action screen
-  const handleVerifyPin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (verifyingPin) return;
+  // Step 2: Verify 4-digit PIN, automatically detect Check-In vs Check-Out, and record in Supabase immediately
+  const verifyAndRecordAttendance = useCallback(
+    async (pinOverride?: string) => {
+      if (submittingRef.current) return;
 
-    const cleanCode = pinDigits.join('').trim();
-    if (!isValidStudentPin(cleanCode)) {
-      playSound('pop');
-      setErrorState({
-        title: '4-Digit Student PIN Required',
-        detail: 'Please enter a valid 4-digit numeric Student PIN (1000–9999).',
-      });
-      return;
-    }
-
-    if (!scannedSeat || !scannedLibId) {
-      setErrorState({
-        title: 'Desk QR Required',
-        detail: 'Please scan an official Ekā study desk QR sticker first.',
-      });
-      setStep('camera');
-      return;
-    }
-
-    setVerifyingPin(true);
-    setErrorState(null);
-
-    try {
-      const loginRecord = await dataService.verifyStudentPin(cleanCode);
-      if (!loginRecord || !loginRecord.reference_id) {
+      const cleanCode = (pinOverride ?? pinDigits.join('')).trim();
+      if (!isValidStudentPin(cleanCode)) {
         playSound('pop');
         setErrorState({
-          title: 'Invalid or Inactive Student PIN',
-          detail:
-            'No active student matched that 4-digit PIN. Please double-check your PIN or ask the library desk.',
+          title: 'Incorrect PIN',
+          detail: 'Please enter a valid 4-digit numeric Student PIN (1000–9999).',
         });
         return;
       }
 
-      const student = await dataService.getStudentById(loginRecord.reference_id);
-      if (!student) {
-        playSound('pop');
+      if (!scannedSeat || !scannedLibId) {
         setErrorState({
-          title: 'Student Profile Not Found',
-          detail: 'Your student profile could not be located. Please contact your library owner.',
+          title: 'Invalid Desk QR Code',
+          detail: 'Please scan an official Ekā study desk QR sticker first.',
         });
+        setStep('camera');
         return;
       }
 
-      const parentLibrary =
-        library && library.id === student.library_id
-          ? library
-          : await dataService.getLibraryById(student.library_id);
+      submittingRef.current = true;
+      setVerifyingPin(true);
+      setErrorState(null);
 
-      if (!parentLibrary) {
-        playSound('pop');
-        setErrorState({
-          title: 'Library Not Found',
-          detail: 'The library linked to this desk QR could not be verified.',
-        });
-        return;
-      }
-
-      if ((parentLibrary.subscription_status || '').trim().toLowerCase() !== 'active') {
-        playSound('pop');
-        setErrorState({
-          title: 'Library Subscription Paused',
-          detail: `${parentLibrary.name} is currently paused. Please contact the library administrator.`,
-        });
-        return;
-      }
-
-      if (student.library_id !== scannedLibId) {
-        playSound('pop');
-        setErrorState({
-          title: 'Wrong Library Branch QR',
-          detail: `Your pass is registered at ${parentLibrary.name}, not this library branch.`,
-        });
-        return;
-      }
-
-      const assignedSeat = normalizeSeatLabel(student.seat_number);
-      if (assignedSeat !== scannedSeat) {
-        playSound('pop');
-        setErrorState({
-          title: `Seat Mismatch (Scanned ${scannedSeat})`,
-          detail: `Your Student PIN is assigned to Seat #${assignedSeat}. Please scan the QR sticker on Seat #${assignedSeat}.`,
-        });
-        return;
-      }
-
-      const studentLogs = await dataService.getAttendanceByStudent(student.id);
-      const activeSession = studentLogs.find((r) => r.status === 'checked_in') || null;
-      const isCheckingOut = Boolean(activeSession);
-      const now = new Date();
-      const todayDateKey = getLocalDateKey(now);
-      const normalizeShiftKey = (s: string) => s.trim().toLowerCase();
-
-      if (!isCheckingOut) {
-        const alreadyRecordedToday = studentLogs.some(
-          (r) =>
-            r.date === todayDateKey &&
-            r.status !== 'absent' &&
-            normalizeShiftKey(r.shift) === normalizeShiftKey(student.shift)
-        );
-        if (alreadyRecordedToday) {
+      try {
+        const loginRecord = await dataService.verifyStudentPin(cleanCode);
+        if (!loginRecord || !loginRecord.reference_id) {
           playSound('pop');
           setErrorState({
-            title: 'Attendance Already Completed',
-            detail: DUPLICATE_ATTENDANCE_MESSAGE,
-          });
-          return;
-        }
-
-        if (student.is_active === false || isStudentExited(student)) {
-          playSound('pop');
-          setErrorState({
-            title: 'Membership Marked Exited',
+            title: 'Incorrect PIN',
             detail:
-              'Your seat pass has been marked exited. Please contact your library owner to re-enroll.',
+              'No active student matched that 4-digit PIN. Please double-check your PIN or ask the library desk.',
           });
           return;
         }
 
-        const daysLeft = calculateDaysRemaining(student.subscription_end);
-        if (daysLeft < 0) {
+        const student = await dataService.getStudentById(loginRecord.reference_id);
+        if (!student) {
           playSound('pop');
           setErrorState({
-            title: 'Subscription Expired',
-            detail: `Your seat validity ended on ${formatFriendlyDate(
-              student.subscription_end
-            )}. Please renew at the library desk before checking in.`,
+            title: 'Student Profile Not Found',
+            detail: 'Your student profile could not be located. Please contact your library owner.',
           });
           return;
         }
-      }
 
-      const libraryShifts = await dataService
-        .getShiftsByLibrary(student.library_id)
-        .catch(() => [] as Shift[]);
+        const parentLibrary =
+          library && library.id === student.library_id
+            ? library
+            : await dataService.getLibraryById(student.library_id);
 
-      const timingResult = validateStudentShiftTiming(
-        student.shift,
-        now,
-        isCheckingOut,
-        libraryShifts,
-        activeSession?.date
-      );
-      if (!timingResult.valid) {
+        if (!parentLibrary) {
+          playSound('pop');
+          setErrorState({
+            title: 'Invalid Desk QR Code',
+            detail: 'The library linked to this desk QR could not be verified.',
+          });
+          return;
+        }
+
+        if ((parentLibrary.subscription_status || '').trim().toLowerCase() !== 'active') {
+          playSound('pop');
+          setErrorState({
+            title: 'Library Subscription Paused',
+            detail: `${parentLibrary.name} is currently paused. Please contact the library administrator.`,
+          });
+          return;
+        }
+
+        if (student.library_id !== scannedLibId) {
+          playSound('pop');
+          setErrorState({
+            title: 'Invalid Desk QR Code',
+            detail: `Your pass is registered at ${parentLibrary.name}, not this library branch.`,
+          });
+          return;
+        }
+
+        const assignedSeat = normalizeSeatLabel(student.seat_number);
+        if (assignedSeat !== scannedSeat) {
+          playSound('pop');
+          setErrorState({
+            title: `Seat Mismatch (Scanned ${scannedSeat})`,
+            detail: `Your Student PIN is assigned to Seat #${assignedSeat}. Please scan the QR sticker on Seat #${assignedSeat}.`,
+          });
+          return;
+        }
+
+        const studentLogs = await dataService.getAttendanceByStudent(student.id);
+        const activeSession = studentLogs.find((r) => r.status === 'checked_in') || null;
+        const isCheckingOut = Boolean(activeSession);
+        const now = new Date();
+        const todayDateKey = getLocalDateKey(now);
+        const normalizeShiftKey = (s: string) => s.trim().toLowerCase();
+
+        if (!isCheckingOut) {
+          const alreadyRecordedToday = studentLogs.some(
+            (r) =>
+              r.date === todayDateKey &&
+              r.status !== 'absent' &&
+              normalizeShiftKey(r.shift) === normalizeShiftKey(student.shift)
+          );
+          if (alreadyRecordedToday) {
+            playSound('pop');
+            setErrorState({
+              title: 'Attendance Already Completed',
+              detail: DUPLICATE_ATTENDANCE_MESSAGE,
+            });
+            return;
+          }
+
+          if (student.is_active === false || isStudentExited(student)) {
+            playSound('pop');
+            setErrorState({
+              title: 'Membership Marked Exited',
+              detail:
+                'Your seat pass has been marked exited. Please contact your library owner to re-enroll.',
+            });
+            return;
+          }
+
+          const daysLeft = calculateDaysRemaining(student.subscription_end);
+          if (daysLeft < 0) {
+            playSound('pop');
+            setErrorState({
+              title: 'Subscription Expired',
+              detail: `Your seat validity ended on ${formatFriendlyDate(
+                student.subscription_end
+              )}. Please renew at the library desk before checking in.`,
+            });
+            return;
+          }
+        }
+
+        const libraryShifts = await dataService
+          .getShiftsByLibrary(student.library_id)
+          .catch(() => [] as Shift[]);
+
+        const timingResult = validateStudentShiftTiming(
+          student.shift,
+          now,
+          isCheckingOut,
+          libraryShifts,
+          activeSession?.date
+        );
+        if (!timingResult.valid) {
+          playSound('pop');
+          const resolvedTitle =
+            timingResult.errorTitle === 'Outside Assigned Shift Timing'
+              ? 'Shift Not Started'
+              : timingResult.errorTitle || (isCheckingOut ? 'Shift Expired' : 'Shift Not Started');
+          setErrorState({
+            title: resolvedTitle,
+            detail: timingResult.reason,
+          });
+          return;
+        }
+
+        const qrPayload = encodeSeatQrPayload(student.library_id, assignedSeat);
+
+        if (activeSession) {
+          const checkInMs = new Date(activeSession.check_in_time || now.toISOString()).getTime();
+          const durationMinutes = Math.max(1, Math.round((now.getTime() - checkInMs) / 60000));
+          const updatedRecord: AttendanceRecord = {
+            ...activeSession,
+            check_out_time: now.toISOString(),
+            duration_minutes: durationMinutes,
+            status: 'checked_out',
+          };
+          await dataService.saveAttendanceRecord(updatedRecord, {
+            isAdminOverride: false,
+            shifts: libraryShifts,
+            activeSessionDate: activeSession.date,
+          });
+          playSound('success');
+          fireDuolingoConfetti();
+          setConfirmationModal({
+            mode: 'check_out',
+            student,
+            library: parentLibrary,
+            record: updatedRecord,
+          });
+        } else {
+          const newRecord: AttendanceRecord = {
+            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            library_id: student.library_id,
+            student_id: student.id,
+            student_name: student.name,
+            seat_number: assignedSeat,
+            shift: student.shift,
+            date: todayDateKey,
+            check_in_time: now.toISOString(),
+            check_out_time: null,
+            duration_minutes: null,
+            status: 'checked_in',
+            qr_payload: qrPayload,
+            created_at: now.toISOString(),
+          };
+          dataService.ensureLibraryActivationDate(student.library_id, todayDateKey);
+          await dataService.saveAttendanceRecord(newRecord, {
+            isAdminOverride: false,
+            shifts: libraryShifts,
+            activeSessionDate: todayDateKey,
+          });
+          playSound('success');
+          fireDuolingoConfetti();
+          setConfirmationModal({
+            mode: 'check_in',
+            student,
+            library: parentLibrary,
+            record: newRecord,
+          });
+        }
+      } catch (err: any) {
         playSound('pop');
+        const errMsg = err?.message || 'Unable to record attendance right now. Please try again.';
+        const isDuplicate =
+          errMsg === DUPLICATE_ATTENDANCE_MESSAGE ||
+          errMsg.toLowerCase().includes('already been recorded');
+        const isShiftExpired =
+          errMsg.startsWith('Shift Expired') || errMsg.toLowerCase().includes('shift ended');
         setErrorState({
-          title:
-            timingResult.errorTitle ||
-            (isCheckingOut ? 'Shift Expired' : 'Outside Assigned Shift Timing'),
-          detail: timingResult.reason,
+          title: isShiftExpired
+            ? 'Shift Expired'
+            : isDuplicate
+            ? 'Attendance Already Completed'
+            : 'Verification Failed',
+          detail: errMsg,
         });
-        return;
+      } finally {
+        submittingRef.current = false;
+        setVerifyingPin(false);
       }
+    },
+    [library, pinDigits, scannedLibId, scannedSeat]
+  );
 
-      playSound('success');
-      setVerifiedContext({
-        student,
-        library: parentLibrary,
-        shifts: libraryShifts,
-        assignedSeat,
-        activeSession,
-        shiftWindow: timingResult.shiftWindow,
-        daysRemaining: calculateDaysRemaining(student.subscription_end),
-      });
-      setStep('action');
-    } catch (err: any) {
-      playSound('pop');
-      setErrorState({
-        title: 'Verification Failed',
-        detail: err?.message || 'Unable to verify your PIN right now. Please try again.',
-      });
-    } finally {
-      setVerifyingPin(false);
-    }
+  const handlePinFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void verifyAndRecordAttendance();
   };
 
-  // Step 3: Record Check-In or Check-Out & show instant confirmation
-  const handleRecordAttendance = async () => {
-    if (!verifiedContext || submittingAttendance) return;
+  // Automatically verify & record Check-In/Check-Out as soon as all 4 PIN digits are entered
+  useEffect(() => {
+    if (step !== 'pin' || confirmationModal || verifyingPin || submittingRef.current) return;
+    if (pinCode.length !== 4 || !/^\d{4}$/.test(pinCode)) return;
+    if (lastAutoSubmittedPinRef.current === pinCode) return;
 
-    setSubmittingAttendance(true);
-    setErrorState(null);
-
-    try {
-      const { student, library: parentLib, shifts: libraryShifts, assignedSeat, activeSession } =
-        verifiedContext;
-      const now = new Date();
-      const timingCheck = validateStudentShiftTiming(
-        student.shift,
-        now,
-        Boolean(activeSession),
-        libraryShifts,
-        activeSession?.date
-      );
-      if (!timingCheck.valid) {
-        playSound('pop');
-        setErrorState({
-          title:
-            timingCheck.errorTitle ||
-            (activeSession ? 'Shift Expired' : 'Outside Assigned Shift Timing'),
-          detail: timingCheck.reason,
-        });
-        return;
-      }
-
-      const qrPayload = encodeSeatQrPayload(student.library_id, assignedSeat);
-
-      if (activeSession) {
-        const checkInMs = new Date(activeSession.check_in_time || now.toISOString()).getTime();
-        const durationMinutes = Math.max(1, Math.round((now.getTime() - checkInMs) / 60000));
-        const updatedRecord: AttendanceRecord = {
-          ...activeSession,
-          check_out_time: now.toISOString(),
-          duration_minutes: durationMinutes,
-          status: 'checked_out',
-        };
-        await dataService.saveAttendanceRecord(updatedRecord, {
-          isAdminOverride: false,
-          shifts: libraryShifts,
-          activeSessionDate: activeSession.date,
-        });
-        playSound('success');
-        fireDuolingoConfetti();
-        setConfirmationModal({
-          mode: 'check_out',
-          student,
-          library: parentLib,
-          record: updatedRecord,
-        });
-      } else {
-        const dateKey = getLocalDateKey(now);
-        const newRecord: AttendanceRecord = {
-          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          library_id: student.library_id,
-          student_id: student.id,
-          student_name: student.name,
-          seat_number: assignedSeat,
-          shift: student.shift,
-          date: dateKey,
-          check_in_time: now.toISOString(),
-          check_out_time: null,
-          duration_minutes: null,
-          status: 'checked_in',
-          qr_payload: qrPayload,
-          created_at: now.toISOString(),
-        };
-        dataService.ensureLibraryActivationDate(student.library_id, dateKey);
-        await dataService.saveAttendanceRecord(newRecord, {
-          isAdminOverride: false,
-          shifts: libraryShifts,
-          activeSessionDate: dateKey,
-        });
-        playSound('success');
-        fireDuolingoConfetti();
-        setConfirmationModal({
-          mode: 'check_in',
-          student,
-          library: parentLib,
-          record: newRecord,
-        });
-      }
-    } catch (err: any) {
-      playSound('pop');
-      const errMsg = err?.message || 'Could not record attendance. Please try again.';
-      const isDuplicate =
-        errMsg === DUPLICATE_ATTENDANCE_MESSAGE ||
-        errMsg.toLowerCase().includes('already been recorded');
-      const isShiftExpired =
-        errMsg.startsWith('Shift Expired') || errMsg.toLowerCase().includes('shift ended');
-      setErrorState({
-        title: isShiftExpired
-          ? 'Shift Expired'
-          : isDuplicate
-          ? 'Duplicate Scan Blocked'
-          : 'Attendance Save Failed',
-        detail: errMsg,
-      });
-    } finally {
-      setSubmittingAttendance(false);
-    }
-  };
+    lastAutoSubmittedPinRef.current = pinCode;
+    void verifyAndRecordAttendance(pinCode);
+  }, [step, pinCode, confirmationModal, verifyingPin, verifyAndRecordAttendance]);
 
   const resetScannerForNextStudent = useCallback(() => {
     setConfirmationModal(null);
-    setVerifiedContext(null);
+    lastAutoSubmittedPinRef.current = '';
     setPinDigits(['', '', '', '']);
     setErrorState(null);
     setScanAlert(null);
@@ -836,12 +857,12 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     }
   }, [hasInitialDesk]);
 
-  // Brief auto-reset after showing confirmation (2.5s)
+  // Brief auto-reset after showing confirmation (2.8s)
   useEffect(() => {
     if (!confirmationModal) return;
     const timer = window.setTimeout(() => {
       resetScannerForNextStudent();
-    }, 2500);
+    }, 2800);
     return () => window.clearTimeout(timer);
   }, [confirmationModal, resetScannerForNextStudent]);
 
@@ -849,7 +870,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     playSound('pop');
     setErrorState(null);
     setScanAlert(null);
-    setVerifiedContext(null);
+    lastAutoSubmittedPinRef.current = '';
     setPinDigits(['', '', '', '']);
     setStep('camera');
   };
@@ -1027,7 +1048,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
             </div>
           )}
 
-          {/* STEP 2 & 3 SHARED SCANNED DESK CONTEXT CARD */}
+          {/* STEP 2 SHARED SCANNED DESK CONTEXT CARD */}
           {step !== 'camera' && (
             <div className="bg-white p-4 duo-card flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
@@ -1104,11 +1125,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                   Seat #{scannedSeat} Passcode
                 </h2>
                 <p className="text-xs font-semibold text-slate-500 max-w-xs mx-auto leading-relaxed">
-                  Enter your 4-digit Student PIN to verify your identity and unlock Check-In / Check-Out.
+                  Enter your 4-digit Student PIN to automatically record your Check-In or Check-Out.
                 </p>
               </div>
 
-              <form onSubmit={(e) => void handleVerifyPin(e)} className="space-y-5">
+              <form onSubmit={handlePinFormSubmit} className="space-y-5">
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-3">
                     <label
@@ -1159,11 +1180,12 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                           onKeyDown={(e) => handlePinKeyDown(idx, e)}
                           onPaste={handlePinPaste}
                           onFocus={(e) => e.currentTarget.select()}
+                          disabled={verifyingPin}
                           className={`w-14 h-16 sm:w-16 sm:h-[68px] rounded-2xl border-2 text-center font-display text-2xl sm:text-3xl font-black transition-all focus:outline-hidden ${
                             hasVal
                               ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c] shadow-xs'
                               : 'border-[#e5e5e5] bg-slate-50/50 text-[#3c3c3c]'
-                          } focus:border-[#1cb0f6] focus:bg-white focus:ring-4 focus:ring-[#1cb0f6]/15`}
+                          } focus:border-[#1cb0f6] focus:bg-white focus:ring-4 focus:ring-[#1cb0f6]/15 disabled:opacity-60`}
                         />
                       );
                     })}
@@ -1171,12 +1193,15 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
 
                   <div className="flex items-center justify-between mt-2.5 px-1">
                     <span className="text-[11px] font-semibold text-slate-400">
-                      {pinCode.length}/4 digits entered
+                      {verifyingPin
+                        ? 'Detecting status & recording attendance...'
+                        : `${pinCode.length}/4 digits entered`}
                     </span>
-                    {pinCode.length > 0 && (
+                    {pinCode.length > 0 && !verifyingPin && (
                       <button
                         type="button"
                         onClick={() => {
+                          lastAutoSubmittedPinRef.current = '';
                           setPinDigits(['', '', '', '']);
                           setErrorState(null);
                           pinInputRefs.current[0]?.focus();
@@ -1211,11 +1236,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                   {verifyingPin ? (
                     <>
                       <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>Verifying PIN...</span>
+                      <span>Recording Attendance...</span>
                     </>
                   ) : (
                     <>
-                      <span>Verify PIN</span>
+                      <span>Confirm Attendance</span>
                       <ArrowRight className="w-5 h-5 stroke-[3]" />
                     </>
                   )}
@@ -1236,138 +1261,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                   <span>Supabase Verified</span>
                 </span>
               </div>
-            </div>
-          )}
-
-          {/* STEP 3: VERIFIED CHECK-IN OR CHECK-OUT ACTION SCREEN */}
-          {step === 'action' && verifiedContext && (
-            <div className="bg-white p-5 sm:p-6 duo-card space-y-5 animate-in fade-in zoom-in-95 duration-150">
-              <div className="text-center space-y-1.5">
-                <div
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-wide ${
-                    verifiedContext.activeSession
-                      ? 'bg-sky-100 text-[#1899d6] border border-sky-200'
-                      : 'bg-emerald-100 text-[#46a302] border border-emerald-200'
-                  }`}
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>
-                    {verifiedContext.activeSession
-                      ? 'Currently Checked In'
-                      : 'PIN Verified · Ready to Check In'}
-                  </span>
-                </div>
-                <h2 className="font-display text-2xl font-black text-[#3c3c3c]">
-                  Hi, {verifiedContext.student.name.split(' ')[0]}!
-                </h2>
-                <p className="text-xs font-semibold text-slate-500">
-                  {verifiedContext.activeSession
-                    ? `Checked in since ${formatTimeDisplay(
-                        verifiedContext.activeSession.check_in_time
-                      )}. Tap Check-Out when leaving.`
-                    : `Tap Check-In below to start your study session at Seat #${verifiedContext.assignedSeat}.`}
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 border-2 border-slate-200/80 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-slate-500">Student Name</span>
-                  <span className="font-black text-[#3c3c3c] truncate">
-                    {verifiedContext.student.name}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-slate-500">Seat &amp; Shift</span>
-                  <span className="font-black text-[#1899d6] truncate">
-                    Seat #{verifiedContext.assignedSeat} · {verifiedContext.student.shift}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-slate-500">Valid Till</span>
-                  <span className="font-bold text-slate-700">
-                    {formatFriendlyDate(verifiedContext.student.subscription_end)}
-                  </span>
-                </div>
-              </div>
-
-              {errorState && (
-                <div className="p-3.5 rounded-2xl bg-[#ff4b4b]/10 border-2 border-[#ff4b4b]/40 text-xs text-[#b91c1c] flex items-start gap-2.5">
-                  <XCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#d33131]" />
-                  <div className="min-w-0">
-                    <div className="font-black text-[#b91c1c] leading-tight">
-                      {errorState.title}
-                    </div>
-                    <p className="font-semibold text-[#991b1b] mt-0.5 leading-snug">
-                      {errorState.detail}
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {verifiedContext.activeSession ? (
-                <button
-                  type="button"
-                  disabled={submittingAttendance}
-                  onClick={() => void handleRecordAttendance()}
-                  className="w-full py-4 px-6 rounded-2xl text-base sm:text-lg font-black duo-btn-blue flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60 uppercase tracking-wide"
-                >
-                  {submittingAttendance ? (
-                    <>
-                      <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>Recording Check-Out...</span>
-                    </>
-                  ) : (
-                    <>
-                      <LogOut className="w-5 h-5 stroke-[2.75]" />
-                      <span>Check-Out</span>
-                    </>
-                  )}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={submittingAttendance}
-                  onClick={() => void handleRecordAttendance()}
-                  className="w-full py-4 px-6 rounded-2xl text-base sm:text-lg font-black bg-[#58cc02] hover:bg-[#4eb802] border-b-[4px] border-[#46a302] active:border-b-0 active:translate-y-[3px] text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-60 uppercase tracking-wide transition-all"
-                >
-                  {submittingAttendance ? (
-                    <>
-                      <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>Recording Check-In...</span>
-                    </>
-                  ) : (
-                    <>
-                      <LogIn className="w-5 h-5 stroke-[2.75]" />
-                      <span>Check-In</span>
-                    </>
-                  )}
-                </button>
-              )}
-
-              <div className="pt-1 flex items-center justify-between gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setVerifiedContext(null);
-                    setPinDigits(['', '', '', '']);
-                    setErrorState(null);
-                    setStep('pin');
-                    window.setTimeout(() => pinInputRefs.current[0]?.focus(), 60);
-                  }}
-                  className="font-black text-slate-500 hover:text-slate-800 cursor-pointer"
-                >
-                  Re-enter PIN
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenCameraScanner}
-                  className="font-black text-[#1899d6] hover:underline cursor-pointer flex items-center gap-1"
-                >
-                  <Camera className="w-3.5 h-3.5" />
-                  <span>Scan Another Desk</span>
-                </button>
-              </div>
-            </div>
+          </div>
           )}
         </div>
       </main>
@@ -1384,7 +1278,13 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
           className="fixed inset-0 z-[90] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
         >
           <div className="bg-white border-3 border-slate-200 rounded-3xl max-w-sm w-full p-5 sm:p-6 shadow-2xl space-y-4 text-center">
-            <div className="w-14 h-14 rounded-2xl mx-auto flex items-center justify-center bg-emerald-50 border-2 border-emerald-200 text-[#46a302]">
+            <div
+              className={`w-14 h-14 rounded-2xl mx-auto flex items-center justify-center border-2 ${
+                confirmationModal.mode === 'check_in'
+                  ? 'bg-emerald-50 border-emerald-200 text-[#46a302]'
+                  : 'bg-sky-50 border-sky-200 text-[#1899d6]'
+              }`}
+            >
               <CheckCircle2 className="w-8 h-8" />
             </div>
 
@@ -1398,17 +1298,17 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
               >
                 <span>
                   {confirmationModal.mode === 'check_in'
-                    ? 'Check-In Confirmed'
-                    : 'Check-Out Confirmed'}
+                    ? 'Check-In Recorded'
+                    : 'Check-Out Recorded'}
                 </span>
               </div>
               <h3
                 id="scanner-confirmation-title"
-                className="font-display text-lg font-black text-[#3c3c3c]"
+                className="font-display text-xl font-black text-[#3c3c3c]"
               >
                 {confirmationModal.mode === 'check_in'
-                  ? 'Have a great study session!'
-                  : 'Session recorded successfully!'}
+                  ? 'Successfully Checked-In'
+                  : 'Successfully Checked-Out'}
               </h3>
               <p className="text-xs font-semibold text-slate-500">
                 {confirmationModal.student.name} · Seat #
@@ -1421,20 +1321,33 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
                 <Calendar className="w-3.5 h-3.5 text-slate-400" />
                 <span>{formatNumericDate(confirmationModal.record.date)}</span>
               </span>
-              {confirmationModal.mode === 'check_out' &&
-              confirmationModal.record.duration_minutes ? (
-                <span className="font-black text-[#e08500] flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5" />
+              <div className="flex items-center gap-2.5">
+                {confirmationModal.mode === 'check_out' &&
+                  confirmationModal.record.duration_minutes && (
+                    <span className="font-black text-[#e08500] flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>
+                        {formatDurationMinutes(confirmationModal.record.duration_minutes)}
+                      </span>
+                    </span>
+                  )}
+                <span
+                  className={`font-black flex items-center gap-1 ${
+                    confirmationModal.mode === 'check_in'
+                      ? 'text-[#46a302]'
+                      : 'text-[#1899d6]'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
                   <span>
-                    {formatDurationMinutes(confirmationModal.record.duration_minutes)}
+                    {formatTimeDisplay(
+                      confirmationModal.mode === 'check_out'
+                        ? confirmationModal.record.check_out_time
+                        : confirmationModal.record.check_in_time
+                    )}
                   </span>
                 </span>
-              ) : (
-                <span className="font-black text-[#46a302] flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5" />
-                  <span>{formatTimeDisplay(confirmationModal.record.check_in_time)}</span>
-                </span>
-              )}
+              </div>
             </div>
 
             <button

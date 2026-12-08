@@ -281,7 +281,7 @@ export function generateWhatsAppWelcomeUrl(
       '',
       '📱 *Official QR Attendance Scanner Portal:*',
       scannerUrl,
-      '*(Note: Desk QR stickers are encrypted and must be scanned exclusively using our official Ekā scanner portal above)*'
+      '*(Tip: Scan your desk QR sticker using any phone camera, Google Lens, or the Ekā scanner portal above)*'
     );
   }
 
@@ -360,7 +360,7 @@ export function buildStudentJoiningMessage(
     '',
     '📱 *Official QR Attendance Scanner Portal:*',
     scannerUrl,
-    '*(Note: Desk QR stickers are encrypted and must be scanned exclusively using our official Ekā scanner portal above)*',
+    '*(Tip: Scan your desk QR sticker using any phone camera, Google Lens, or the Ekā scanner portal above)*',
     '',
     `- *${cleanLib}*`,
   ];

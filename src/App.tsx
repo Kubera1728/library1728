@@ -23,7 +23,7 @@ interface ScanRouteParams {
 
 function parseScanRouteFromLocation(): ScanRouteParams | null {
   if (typeof window === 'undefined') return null;
-  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  const pathname = (window.location.pathname.replace(/\/+$/, '') || '/').toLowerCase();
   const params = new URLSearchParams(window.location.search);
   const isCanonicalScanner = pathname === '/scanner' || params.get('scanner') === '1';
   const isLegacyScan = pathname === '/scan' || params.get('scan') === '1';
@@ -37,8 +37,19 @@ function parseScanRouteFromLocation(): ScanRouteParams | null {
   }
 
   return {
-    seat: (params.get('seat') || params.get('s') || '').trim(),
-    lib: (params.get('lib') || params.get('libraryId') || '').trim(),
+    seat: (
+      params.get('seat') ||
+      params.get('s') ||
+      params.get('seatId') ||
+      params.get('seat_id') ||
+      ''
+    ).trim(),
+    lib: (
+      params.get('lib') ||
+      params.get('libraryId') ||
+      params.get('library_id') ||
+      ''
+    ).trim(),
     migratedFromLegacyScan: isLegacyScan && !isCanonicalScanner,
   };
 }

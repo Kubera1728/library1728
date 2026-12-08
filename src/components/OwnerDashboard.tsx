@@ -6041,13 +6041,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[10px] font-mono text-slate-600 break-all space-y-1 text-left">
               <span className="font-sans text-[9px] font-black uppercase tracking-wider text-slate-500 block">
-                Exclusive Ekā Desk Auth Code
+                Universal Desk QR Check-In URL
               </span>
               <code className="text-slate-800 font-bold block select-all">
                 {previewSeatQr.payload}
               </code>
               <span className="font-sans text-[10px] font-semibold text-slate-400 block pt-0.5">
-                Scans exclusively on the Ekā Web QR Scanner (blocked on external camera apps).
+                Scannable with any phone camera, Google Lens, or the Ekā Web QR Scanner.
               </span>
             </div>
 

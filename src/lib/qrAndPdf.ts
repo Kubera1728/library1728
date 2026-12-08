@@ -13,6 +13,7 @@ import {
   PRODUCTION_APP_ORIGIN,
   compareSeatCodesAsc,
   decodeSeatQrPayload,
+  encodeLegacySeatQrPayload,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
   formatSeatBadgeNumber,
@@ -52,6 +53,7 @@ export {
   PRODUCTION_APP_ORIGIN,
   compareSeatCodesAsc,
   decodeSeatQrPayload,
+  encodeLegacySeatQrPayload,
   encodeOwnerMasterQrPayload,
   encodeSeatQrPayload,
   formatSeatBadgeNumber,
@@ -73,12 +75,13 @@ export interface ParsedSeatQr {
   valid: boolean;
   libraryId?: string;
   seatLabel?: string;
+  format?: 'url' | 'legacy';
   error?: string;
 }
 
 /**
- * Strictly validates scanned QR payloads against Ekā's proprietary EKA-DESK-AUTH:: signature.
- * Any external URLs, plain text, or non-Ekā QR codes are rejected.
+ * Validates scanned QR payloads in both universal URL format (/scanner?lib=...&seat=...)
+ * and legacy proprietary EKA-DESK-AUTH:: format. Unrelated external URLs or plain text are rejected.
  */
 export function parseSeatQrPayload(raw: string): ParsedSeatQr {
   return decodeSeatQrPayload(raw);
@@ -223,7 +226,7 @@ export interface BulkQrPdfDownloadSummary {
 /**
  * Generates and downloads a single continuous A4 Bulk QR PDF combining multiple
  * libraries sequentially (12 stickers/page) to minimize paper usage, with clear
- * section dividers and Library Name + Seat labels on every encrypted QR sticker.
+ * section dividers and Library Name + Seat labels on every universal URL QR sticker.
  */
 export async function downloadMultiLibraryBulkQrPdf(
   libraries: Library[],

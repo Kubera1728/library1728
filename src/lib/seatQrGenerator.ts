@@ -157,25 +157,38 @@ function maskDeskAuthBytes(bytes: Uint8Array, saltA: number, saltB: number): Uin
   return out;
 }
 
+function isLocalOrPreviewHostname(hostname: string): boolean {
+  const lower = (hostname || '').trim().toLowerCase();
+  if (!lower) return true;
+  return (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower.endsWith('.run.app')
+  );
+}
+
 /**
- * Base origin for scannable public Owner Master QR URLs.
- * Always resolves to the live production Vercel deployment so printed QRs
- * never embed temporary AI Studio preview or localhost URLs.
+ * Base origin for scannable public Desk QR & Owner Master QR URLs.
+ * Uses the active production domain when deployed on a public host, and falls back
+ * to PRODUCTION_APP_ORIGIN on localhost/SSR/AI Studio preview URLs so printed stickers
+ * never embed temporary preview links.
  */
 export function getQrScanBaseOrigin(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const { protocol, hostname, origin } = window.location;
+    if ((protocol === 'https:' || protocol === 'http:') && !isLocalOrPreviewHostname(hostname)) {
+      return origin.replace(/\/+$/, '');
+    }
+  }
   return PRODUCTION_APP_ORIGIN;
 }
 
 /**
- * Exclusive proprietary Desk QR payload format (non-URL, non-plain-text):
- * EKA-DESK-AUTH::<Base64URL(Salt + XOR-Masked(LibraryID + SeatLabel + IntegritySignature))>
- * Cannot be opened by phone cameras, Google Lens, or third-party QR apps.
+ * Legacy proprietary Desk QR payload format retained for backward-compatible verification
+ * of previously printed EKA-DESK-AUTH:: desk stickers.
  */
-export function encodeSeatQrPayload(
-  libraryId: string,
-  seatLabel: string,
-  _baseOrigin?: string
-): string {
+export function encodeLegacySeatQrPayload(libraryId: string, seatLabel: string): string {
   const cleanLib = (libraryId || '').trim();
   const cleanSeat = normalizeSeatLabel(seatLabel);
   const sig = computeDeskAuthSignature(cleanLib, cleanSeat);
@@ -194,23 +207,38 @@ export function encodeSeatQrPayload(
 }
 
 /**
- * Strictly validates & decodes proprietary EKA-DESK-AUTH:: Desk QR payloads.
- * Rejects standard URLs, plain text, or external QR codes.
+ * Universal HTTPS URL-based Desk QR payload format:
+ * https://[domain]/scanner?lib=[LibraryID]&seat=[SeatID]
+ * Compatible with any standard mobile camera, Google Lens, third-party QR scanner,
+ * and the built-in Ekā /scanner page.
  */
-export function decodeSeatQrPayload(raw: string): {
+export function encodeSeatQrPayload(
+  libraryId: string,
+  seatLabel: string,
+  baseOrigin?: string
+): string {
+  const origin = (baseOrigin || getQrScanBaseOrigin()).replace(/\/+$/, '');
+  const cleanLib = (libraryId || '').trim();
+  const cleanSeat = normalizeSeatLabel(seatLabel);
+  const params = new URLSearchParams({
+    lib: cleanLib,
+    seat: cleanSeat,
+  });
+  return `${origin}/scanner?${params.toString()}`;
+}
+
+function isSafeDeskQueryId(value: string, maxLen: number): boolean {
+  if (!value || value.length > maxLen) return false;
+  return !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function decodeLegacyDeskAuthPayload(trimmed: string): {
   valid: boolean;
   libraryId?: string;
   seatLabel?: string;
+  format?: 'legacy';
   error?: string;
 } {
-  const trimmed = (raw || '').trim();
-  if (!trimmed || !trimmed.startsWith(EKA_DESK_QR_PREFIX)) {
-    return {
-      valid: false,
-      error: INVALID_DESK_QR_MESSAGE,
-    };
-  }
-
   const token = trimmed.slice(EKA_DESK_QR_PREFIX.length).trim();
   const envelope = base64UrlToBytes(token);
   if (!envelope || envelope.length < 15) {
@@ -246,6 +274,7 @@ export function decodeSeatQrPayload(raw: string): {
       valid: true,
       libraryId: cleanLib,
       seatLabel: cleanSeat,
+      format: 'legacy',
     };
   } catch {
     return {
@@ -253,6 +282,119 @@ export function decodeSeatQrPayload(raw: string): {
       error: INVALID_DESK_QR_MESSAGE,
     };
   }
+}
+
+function decodeUrlDeskQrPayload(trimmed: string): {
+  valid: boolean;
+  libraryId?: string;
+  seatLabel?: string;
+  format?: 'url';
+  error?: string;
+} | null {
+  let candidate = trimmed;
+  if (candidate.startsWith('/')) {
+    candidate = `${PRODUCTION_APP_ORIGIN}${candidate}`;
+  } else if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(candidate)) {
+    // Support protocol-less scanner URLs like "library1728.vercel.app/scanner?lib=...&seat=..."
+    if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?\/(?:scanner|scan)(?:\/|\?)/i.test(candidate)) {
+      candidate = `https://${candidate}`;
+    } else {
+      return null;
+    }
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    return null;
+  }
+
+  const pathname = parsedUrl.pathname.replace(/\/+$/, '').toLowerCase() || '/';
+  const params = parsedUrl.searchParams;
+  const isScannerRoute =
+    pathname === '/scanner' ||
+    pathname === '/scan' ||
+    params.get('scanner') === '1' ||
+    params.get('scan') === '1';
+
+  if (!isScannerRoute) {
+    return null;
+  }
+
+  const rawLib = (
+    params.get('lib') ||
+    params.get('libraryId') ||
+    params.get('library_id') ||
+    ''
+  ).trim();
+  const rawSeat = (
+    params.get('seat') ||
+    params.get('s') ||
+    params.get('seatId') ||
+    params.get('seat_id') ||
+    ''
+  ).trim();
+
+  const cleanSeat = rawSeat ? normalizeSeatLabel(rawSeat) : '';
+
+  if (
+    !isSafeDeskQueryId(rawLib, 128) ||
+    /\s/.test(rawLib) ||
+    !isSafeDeskQueryId(cleanSeat, 32)
+  ) {
+    return {
+      valid: false,
+      error: INVALID_DESK_QR_MESSAGE,
+    };
+  }
+
+  return {
+    valid: true,
+    libraryId: rawLib,
+    seatLabel: cleanSeat,
+    format: 'url',
+  };
+}
+
+/**
+ * Validates & decodes Ekā Desk QR payloads in both:
+ * 1. Universal URL format: https://[domain]/scanner?lib=[LibraryID]&seat=[SeatID] (and legacy /scan)
+ * 2. Legacy proprietary format: EKA-DESK-AUTH::[Base64URL_Signed_Token]
+ * Rejects unrelated URLs, plain text, payment QRs, or tampered legacy signatures.
+ */
+export function decodeSeatQrPayload(raw: string): {
+  valid: boolean;
+  libraryId?: string;
+  seatLabel?: string;
+  format?: 'url' | 'legacy';
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      error: INVALID_DESK_QR_MESSAGE,
+    };
+  }
+
+  if (trimmed.startsWith(EKA_DESK_QR_PREFIX)) {
+    return decodeLegacyDeskAuthPayload(trimmed);
+  }
+
+  const urlResult = decodeUrlDeskQrPayload(trimmed);
+  if (urlResult) {
+    return urlResult;
+  }
+
+  return {
+    valid: false,
+    error: INVALID_DESK_QR_MESSAGE,
+  };
 }
 
 /**

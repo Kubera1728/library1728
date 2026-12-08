@@ -76,7 +76,9 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const initialSeat = initialSeatParam ? normalizeSeatLabel(initialSeatParam) : '';
   const initialLib = (initialLibraryIdParam || '').trim();
   const hasInitialDesk = Boolean(initialSeat && initialLib);
+  const hasPartialInitialDesk = Boolean((initialSeat || initialLib) && !hasInitialDesk);
 
+  const [openedViaDirectUrl, setOpenedViaDirectUrl] = useState<boolean>(hasInitialDesk);
   const [step, setStep] = useState<ScannerStep>(hasInitialDesk ? 'pin' : 'camera');
   const [scannedSeat, setScannedSeat] = useState<string>(initialSeat);
   const [scannedLibId, setScannedLibId] = useState<string>(initialLib);
@@ -100,7 +102,11 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const [cameraRetryTick, setCameraRetryTick] = useState<number>(0);
   const [cameraStatus, setCameraStatus] = useState<'starting' | 'active' | 'error'>('starting');
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [scanAlert, setScanAlert] = useState<string | null>(null);
+  const [scanAlert, setScanAlert] = useState<string | null>(
+    hasPartialInitialDesk
+      ? 'Incomplete desk QR link. Please scan your official Ekā desk QR sticker.'
+      : null
+  );
 
   // 4-Digit Student PIN state
   const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
@@ -117,14 +123,31 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
   const [nowClock, setNowClock] = useState<Date>(() => new Date());
   const pinCode = pinDigits.join('');
 
-  // Sync URL params if props change externally
+  // Sync URL params if props change externally (e.g., direct external QR scan or browser back/forward)
   useEffect(() => {
     const nextSeat = initialSeatParam ? normalizeSeatLabel(initialSeatParam) : '';
     const nextLib = (initialLibraryIdParam || '').trim();
     if (nextSeat && nextLib) {
+      setOpenedViaDirectUrl(true);
       setScannedSeat(nextSeat);
       setScannedLibId(nextLib);
+      setScanAlert(null);
+      setErrorState(null);
+      lastAutoSubmittedPinRef.current = '';
+      setPinDigits(['', '', '', '']);
       setStep('pin');
+      window.setTimeout(() => pinInputRefs.current[0]?.focus(), 80);
+    } else if (nextSeat || nextLib) {
+      setOpenedViaDirectUrl(false);
+      setScannedSeat('');
+      setScannedLibId('');
+      setScanAlert('Incomplete desk QR link. Please scan your official Ekā desk QR sticker.');
+      setStep('camera');
+    } else {
+      setOpenedViaDirectUrl(false);
+      setScannedSeat('');
+      setScannedLibId('');
+      setStep('camera');
     }
   }, [initialSeatParam, initialLibraryIdParam]);
 
@@ -843,8 +866,8 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
     setPinDigits(['', '', '', '']);
     setErrorState(null);
     setScanAlert(null);
-    // Reset to camera if user started on camera, or keep on PIN if opened directly via seat URL
-    if (!hasInitialDesk) {
+    // Reset to camera if user started on/switched to camera, or keep on PIN if opened directly via seat URL
+    if (!openedViaDirectUrl) {
       setScannedSeat('');
       setScannedLibId('');
       setStep('camera');
@@ -855,7 +878,7 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
       setStep('pin');
       window.setTimeout(() => pinInputRefs.current[0]?.focus(), 80);
     }
-  }, [hasInitialDesk]);
+  }, [openedViaDirectUrl]);
 
   // Brief auto-reset after showing confirmation (2.8s)
   useEffect(() => {
@@ -868,11 +891,17 @@ export const ScannerPortalPage: React.FC<ScannerPortalPageProps> = ({
 
   const handleOpenCameraScanner = () => {
     playSound('pop');
+    setOpenedViaDirectUrl(false);
+    setScannedSeat('');
+    setScannedLibId('');
     setErrorState(null);
     setScanAlert(null);
     lastAutoSubmittedPinRef.current = '';
     setPinDigits(['', '', '', '']);
     setStep('camera');
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', '/scanner');
+    }
   };
 
   return (

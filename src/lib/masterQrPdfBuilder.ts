@@ -164,7 +164,7 @@ export async function buildMasterQrPdfDocument({
       doc.setTextColor(100, 116, 139);
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(5.8);
-      doc.text('Scan on Ekā QR Scanner to Check-In / Out', x + cardW / 2, y + cardH - 2.0, {
+      doc.text('Scan with Phone Camera or Eka Scanner', x + cardW / 2, y + cardH - 2.0, {
         align: 'center',
       });
     }
@@ -174,7 +174,7 @@ export async function buildMasterQrPdfDocument({
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.text(
-      `Ekā QR Attendance System · Level-H Center Badge · Page ${pageIdx + 1} of ${totalPages}`,
+      `Eka QR Attendance System · Level-H Center Badge · Page ${pageIdx + 1} of ${totalPages}`,
       pageWidth / 2,
       pageHeight - 2.8,
       { align: 'center' }
@@ -273,7 +273,7 @@ function formatBatchSeatRangeText(seatLabels: string[]): string {
 
 /**
  * Generates a single continuous multi-library A4 QR PDF by sequentially packing
- * encrypted QR stickers (12 per page, 3x4) across pages to minimize wasted paper,
+ * universal URL QR stickers (12 per page, 3x4) across pages to minimize wasted paper,
  * with clear library section dividers and per-sticker library + seat labels.
  */
 export async function buildMultiLibraryBulkQrPdfDocument({
@@ -327,7 +327,7 @@ export async function buildMultiLibraryBulkQrPdfDocument({
   const totalPages = Math.max(1, Math.ceil(totalSeats / perPage));
   const pagesSaved = Math.max(0, separatePages - totalPages);
 
-  // Batch-generate encrypted Level-H Center-Badge QR PNGs with UI thread yields
+  // Batch-generate universal URL Level-H Center-Badge QR PNGs with UI thread yields
   const qrImages: (string | Uint8Array)[] = new Array(totalSeats);
   const safeBatch = Math.max(1, batchSize);
   let completed = 0;
@@ -612,7 +612,7 @@ export async function buildMultiLibraryBulkQrPdfDocument({
         doc.setTextColor(100, 116, 139);
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(5.4);
-        doc.text('Scan exclusively on Eka QR Scanner', x + cardW / 2, y + cardH - 1.9, {
+        doc.text('Scan with Phone Camera or Eka Scanner', x + cardW / 2, y + cardH - 1.9, {
           align: 'center',
         });
       }
@@ -625,7 +625,7 @@ export async function buildMultiLibraryBulkQrPdfDocument({
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.2);
     doc.text(
-      `Eka Multi-Library Bulk QR System · Encrypted Level-H · Page ${pageIdx + 1} of ${totalPages}` +
+      `Eka Multi-Library Bulk QR System · Universal Level-H · Page ${pageIdx + 1} of ${totalPages}` +
         (pagesSaved > 0 ? ` · Saved ${pagesSaved} A4 Sheet${pagesSaved > 1 ? 's' : ''}` : ''),
       pageWidth / 2,
       pageHeight - 2.6,

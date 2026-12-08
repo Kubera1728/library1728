@@ -9,7 +9,6 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './src/lib/masterQrPdfBuilder.ts';
 import {
-  EKA_DESK_QR_PREFIX,
   encodeSeatQrPayload,
   formatSeatBadgeNumber,
   generateSeatQrPngBytes,
@@ -1116,14 +1115,10 @@ async function startServer() {
       const seats = seatLabels.map((seatLabel) => {
         const stored = storedRefsMap.get(seatLabel);
         const canonicalPayload = encodeSeatQrPayload(libraryId, seatLabel, baseOrigin);
-        const storedPayload =
-          stored?.qr_payload && String(stored.qr_payload).startsWith(EKA_DESK_QR_PREFIX)
-            ? stored.qr_payload
-            : canonicalPayload;
         return {
           seatLabel,
           badgeNumber: stored?.badge_number || formatSeatBadgeNumber(seatLabel),
-          qrPayload: storedPayload,
+          qrPayload: canonicalPayload,
           errorCorrection: 'H' as const,
           qrImageUrl:
             stored?.qr_image_url ||

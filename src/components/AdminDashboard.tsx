@@ -4546,7 +4546,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </span>
                             </div>
                             <p className="text-[10px] font-semibold text-slate-500 truncate mt-0.5 tabular-nums">
-                              {lib.location || 'Study Hall'} · {seatCount} encrypted QR stickers
+                              {lib.location || 'Study Hall'} · {seatCount} desk QR stickers
                             </p>
                           </div>
                         </div>
@@ -4568,7 +4568,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <p className="text-[10px] font-semibold text-slate-500 leading-snug shrink-0">
-                Each library begins with a clear <strong className="text-slate-700">--- Library Name (Seats) ---</strong> section divider, and every card prints <strong className="text-slate-700">Library • Seat</strong> with our encrypted <code className="font-mono text-[9.5px] bg-slate-100 px-1 rounded">EKA-DESK-AUTH::</code> payload.
+                Each library begins with a clear <strong className="text-slate-700">--- Library Name (Seats) ---</strong> section divider, and every card prints <strong className="text-slate-700">Library • Seat</strong> with a universal <code className="font-mono text-[9.5px] bg-slate-100 px-1 rounded">/scanner?lib=...&amp;seat=...</code> URL scannable by any phone camera, Google Lens, or the Ekā scanner.
               </p>
 
               {bulkQrError && (

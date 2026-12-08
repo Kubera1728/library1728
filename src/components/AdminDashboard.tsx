@@ -54,6 +54,7 @@ import {
   getQrScanBaseOrigin,
 } from '../lib/qrAndPdf';
 import { buildCanonicalSeatLabels } from '../lib/masterQrPdfBuilder';
+import { normalizeSeatLabel } from '../lib/seatQrGenerator';
 import {
   buildStudentJoiningMessage,
   buildStudentReminderMessage,
@@ -1552,7 +1553,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {selectedLibrary.name}
                     </h2>
                     <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
-                      {selectedLibrary.location} · {selectedLibStudents.length}/{selectedLibrary.total_seats} seats
+                      {(() => {
+                        const occupiedDeskCount = new Set(
+                          selectedLibStudents
+                            .filter((s) => !isStudentExited(s))
+                            .map((s) => normalizeSeatLabel(s.seat_number))
+                            .filter(Boolean)
+                        ).size;
+                        return `${selectedLibrary.location} · ${occupiedDeskCount}/${selectedLibrary.total_seats} desks · ${selectedLibStudents.length} students`;
+                      })()}
                     </p>
                   </div>
                 </div>

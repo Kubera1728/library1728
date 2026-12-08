@@ -81,6 +81,12 @@ import {
 } from '../lib/qrAndPdf';
 import { buildCanonicalSeatLabels } from '../lib/masterQrPdfBuilder';
 import {
+  calculateLibrarySeatOccupancy,
+  doShiftsOverlapForSeat,
+  isFullDayShiftString as isFullDayShiftHelper,
+  normalizeShiftCoreLabel,
+} from '../lib/seatOccupancy';
+import {
   calculateDaysRemaining,
   formatFriendlyDate,
   generatePhoneCallUrl,
@@ -497,66 +503,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     return cleaned;
   };
 
-  // Parse shift operating window (e.g. "07:00 AM - 01:00 PM") into [startMin, endMin]
-  const parseShiftMinutesRange = (shiftStr: string): [number, number] | null => {
-    const timeRegex = /(\d{1,2}):(\d{2})\s*(AM|PM)?/gi;
-    const matches = Array.from(shiftStr.matchAll(timeRegex));
-    if (matches.length < 2) return null;
-
-    const toMinutes = (m: RegExpMatchArray): number => {
-      let hour = parseInt(m[1], 10);
-      const min = parseInt(m[2], 10);
-      const meridiem = (m[3] || '').toUpperCase();
-      if (meridiem === 'PM' && hour < 12) hour += 12;
-      if (meridiem === 'AM' && hour === 12) hour = 0;
-      return hour * 60 + min;
-    };
-
-    const start = toMinutes(matches[0]);
-    let end = toMinutes(matches[1]);
-    if (end <= start) end += 1440; // overnight window
-    return [start, end];
-  };
-
-  const normalizeShiftCoreName = (shiftStr: string): string =>
-    shiftStr
-      .split('(')[0]
-      .toLowerCase()
-      .replace(/\b(shift|batch|slot|hours|access)\b/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const doShiftsOverlap = (targetShift: string, studentShift: string): boolean => {
-    const targetLower = (targetShift || '').toLowerCase();
-    const studentLower = (studentShift || '').toLowerCase();
-
-    const isTargetFullDay =
-      targetLower.includes('full') || targetLower.includes('24') || targetLower.includes('all day');
-    const isStudentFullDay =
-      studentLower.includes('full') || studentLower.includes('24') || studentLower.includes('all day');
-
-    if (isTargetFullDay || isStudentFullDay) return true;
-
-    const targetCore = normalizeShiftCoreName(targetShift);
-    const studentCore = normalizeShiftCoreName(studentShift);
-
-    if (targetShift.trim().toLowerCase() === studentShift.trim().toLowerCase()) return true;
-    if (targetCore && studentCore && (targetCore === studentCore || targetCore.includes(studentCore) || studentCore.includes(targetCore))) {
-      return true;
-    }
-
-    const rangeA = parseShiftMinutesRange(targetShift);
-    const rangeB = parseShiftMinutesRange(studentShift);
-    if (rangeA && rangeB) {
-      // Check both standard day and +24h shifted window for overnight overlap accuracy
-      return (
-        (rangeA[0] < rangeB[1] && rangeB[0] < rangeA[1]) ||
-        (rangeA[0] + 1440 < rangeB[1] && rangeB[0] < rangeA[1] + 1440)
-      );
-    }
-
-    return false;
-  };
+  const doShiftsOverlap = (targetShift: string, studentShift: string): boolean =>
+    doShiftsOverlapForSeat(targetShift, studentShift, shifts);
 
   // Check if a seat is occupied in a specific shift
   const getSeatOccupancyInShift = (
@@ -868,10 +816,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [showShiftSliderModal, shifts.length]);
 
-  const isFullDayShiftString = (shiftStr: string): boolean => {
-    const lower = (shiftStr || '').toLowerCase();
-    return lower.includes('full') || lower.includes('24') || lower.includes('all day');
-  };
+  const isFullDayShiftString = (shiftStr: string): boolean =>
+    isFullDayShiftHelper(shiftStr, shifts);
 
   type SeatSlideItem = {
     id: string;
@@ -897,14 +843,14 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     if (shifts.length > 0) {
       shifts.forEach((sh) => {
         const shiftStr = `${sh.name} (${sh.timing})`;
-        const coreA = normalizeShiftCoreName(shiftStr);
+        const coreA = normalizeShiftCoreLabel(shiftStr);
 
         const directStudent =
           seatStudents.find((st) => {
             const stLower = (st.shift || '').trim().toLowerCase();
             const shLower = shiftStr.trim().toLowerCase();
             if (stLower === shLower) return true;
-            const coreB = normalizeShiftCoreName(st.shift);
+            const coreB = normalizeShiftCoreLabel(st.shift);
             return Boolean(
               coreA && coreB && (coreA === coreB || coreA.includes(coreB) || coreB.includes(coreA))
             );
@@ -2980,10 +2926,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   };
 
-  // Stats calculation (only active students occupy seats)
-  const occupiedSeats = activeStudents.length;
-  const availableSeats = Math.max(0, totalSeats - occupiedSeats);
-  const occupancyPercent = totalSeats > 0 ? Math.min(100, Math.round((occupiedSeats / totalSeats) * 100)) : 0;
+  // Shift-aware stats calculation (supports Morning/Evening desk sharing without false 100% cap)
+  const seatOccupancy = calculateLibrarySeatOccupancy({
+    totalSeats,
+    shifts,
+    students,
+  });
+  const occupiedSeats = seatOccupancy.occupiedPhysicalDesks;
+  const availableSeats = seatOccupancy.availableSeatSlots;
+  const occupancyPercent = seatOccupancy.occupancyPercent;
 
   const handleSwitchSection = (sec: OwnerNavSection) => {
     if (sec !== ownerSection) {
@@ -3039,8 +2990,19 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             <div className="font-display text-sm font-black text-[#3c3c3c] truncate mt-0.5">
               {library?.name || 'Owner Dashboard'}
             </div>
-            <div className="text-[11px] font-bold text-slate-500 mt-0.5 flex items-center justify-between gap-2 tabular-nums">
-              <span>{occupiedSeats}/{totalSeats} desks</span>
+            <div
+              className="text-[11px] font-bold text-slate-500 mt-0.5 flex items-center justify-between gap-2 tabular-nums"
+              title={
+                seatOccupancy.isMultiShiftEnabled
+                  ? `${seatOccupancy.fullyOccupiedDesks} full · ${seatOccupancy.partiallyOccupiedDesks} partial · ${seatOccupancy.emptyDesks} empty desks`
+                  : `${occupiedSeats} occupied of ${totalSeats} desks`
+              }
+            >
+              <span>
+                {seatOccupancy.isMultiShiftEnabled
+                  ? `${seatOccupancy.usedShiftSlots}/${seatOccupancy.totalShiftCapacity} slots`
+                  : `${occupiedSeats}/${totalSeats} desks`}
+              </span>
               <span className="text-[#1899d6] font-black">{occupancyPercent}%</span>
             </div>
           </div>
@@ -3262,7 +3224,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     />
                   </div>
                   <span className="text-[10px] font-bold text-slate-500 tabular-nums shrink-0">
-                    {occupiedSeats}/{totalSeats} desks
+                    {seatOccupancy.isMultiShiftEnabled ? (
+                      <>
+                        {seatOccupancy.usedShiftSlots}/{seatOccupancy.totalShiftCapacity} slots
+                        <span className="hidden sm:inline">
+                          {' '}· {seatOccupancy.fullyOccupiedDesks} full · {seatOccupancy.partiallyOccupiedDesks} partial · {seatOccupancy.emptyDesks} free
+                        </span>
+                      </>
+                    ) : (
+                      `${occupiedSeats}/${totalSeats} desks`
+                    )}
                   </span>
                 </div>
 
@@ -3828,16 +3799,29 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               <div className="flex items-center gap-2.5 text-[10px] font-black text-slate-600 flex-wrap">
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-2.5 rounded-xs bg-[#58cc02] inline-block" />
-                  Free ({availableSeats})
+                  Free ({seatOccupancy.emptyDesks})
                 </span>
+                {seatOccupancy.isMultiShiftEnabled && (
+                  <span className="flex items-center gap-1">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-teal-500 inline-block" />
+                    Partial ({seatOccupancy.partiallyOccupiedDesks})
+                  </span>
+                )}
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-2.5 rounded-xs bg-[#1cb0f6] inline-block" />
-                  Used ({occupiedSeats})
+                  {seatOccupancy.isMultiShiftEnabled
+                    ? `Full (${seatOccupancy.fullyOccupiedDesks})`
+                    : `Used (${occupiedSeats})`}
                 </span>
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-2.5 rounded-xs bg-[#ff9600] inline-block" />
                   ≤2d
                 </span>
+                {seatOccupancy.isMultiShiftEnabled && (
+                  <span className="text-emerald-700 font-black tabular-nums">
+                    · {availableSeats} open slots
+                  </span>
+                )}
               </div>
 
               <button
@@ -3859,9 +3843,14 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 {Array.from({ length: seatSliceCount }, (_, offset) => {
                   const seatNum = seatStartIndex + offset + 1;
                   const seatLabel = `A-${seatNum}`;
-                  const seatStudents = students.filter(
-                    (s) => !isStudentExited(s) && normalizeSeatLabel(s.seat_number) === seatLabel
-                  );
+                  const deskInfo = seatOccupancy.deskInfoMap[seatLabel];
+                  const seatStudents = deskInfo
+                    ? deskInfo.students
+                    : students.filter(
+                        (s) => !isStudentExited(s) && normalizeSeatLabel(s.seat_number) === seatLabel
+                      );
+                  const isPartial = deskInfo ? deskInfo.isPartial : false;
+                  const openSlots = deskInfo ? deskInfo.openSlots : seatStudents.length === 0 ? 1 : 0;
                   const primaryStudent = seatStudents[0];
                   const hasExpired = seatStudents.some(
                     (st) => calculateDaysRemaining(st.subscription_end) < 0
@@ -3876,6 +3865,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       key={seatLabel}
                       type="button"
                       onClick={() => handleOpenSeatDetailsModal(seatLabel)}
+                      title={
+                        isPartial && deskInfo?.openShiftNames.length
+                          ? `${seatLabel} · Open shift slots: ${deskInfo.openShiftNames.join(', ')}`
+                          : undefined
+                      }
                       className={`p-1.5 rounded-xl border-2 transition-all cursor-pointer flex flex-col items-center justify-center text-center min-h-[44px] relative ${
                         seatStudents.length === 0
                           ? 'bg-emerald-50/70 border-[#58cc02]/50 hover:bg-[#58cc02]/20'
@@ -3883,6 +3877,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           ? 'bg-red-50 border-red-300 hover:bg-red-100'
                           : hasExpiring
                           ? 'bg-amber-50 border-amber-300 hover:bg-amber-100'
+                          : isPartial
+                          ? 'bg-teal-50/80 border-teal-400 hover:bg-teal-100/80'
                           : 'bg-blue-50 border-blue-300 hover:bg-blue-100'
                       }`}
                     >
@@ -3895,11 +3891,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         {seatLabel}
                       </span>
                       {primaryStudent ? (
-                        <span className="text-[9px] font-bold text-slate-600 truncate max-w-full mt-0.5 leading-none">
-                          {seatStudents.length > 1
-                            ? `${primaryStudent.name.split(' ')[0]} +${seatStudents.length - 1}`
-                            : primaryStudent.name.split(' ')[0]}
-                        </span>
+                        <>
+                          <span className="text-[9px] font-bold text-slate-600 truncate max-w-full mt-0.5 leading-none">
+                            {seatStudents.length > 1
+                              ? `${primaryStudent.name.split(' ')[0]} +${seatStudents.length - 1}`
+                              : primaryStudent.name.split(' ')[0]}
+                          </span>
+                          {isPartial && (
+                            <span className="text-[8px] font-black text-teal-700 leading-none mt-0.5">
+                              +{openSlots} open
+                            </span>
+                          )}
+                        </>
                       ) : (
                         <span className="text-[9px] font-extrabold text-[#46a302] mt-0.5 leading-none">
                           FREE
@@ -6297,23 +6300,53 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1.5">
-                <div className="flex justify-between font-medium">
-                  <span>Currently Occupied Seats:</span>
-                  <span className="font-bold text-slate-900 tabular-nums">{occupiedSeats} seats</span>
-                </div>
-                <div className="flex justify-between font-medium">
-                  <span>Available Seats After Save:</span>
-                  <span className="font-bold text-[#1899d6] tabular-nums">
-                    {Math.max(0, seatCapacityInput - occupiedSeats)} free seats
-                  </span>
-                </div>
-                {seatCapacityInput < occupiedSeats && (
-                  <p className="text-red-600 font-bold text-[11px] pt-1">
-                    ⚠️ Notice: Capacity is set lower than current occupied students ({occupiedSeats}).
-                  </p>
-                )}
-              </div>
+              {(() => {
+                const projectedOccupancy = calculateLibrarySeatOccupancy({
+                  totalSeats: Math.max(0, seatCapacityInput || 0),
+                  shifts,
+                  students,
+                });
+                const isBelowOccupiedDesks =
+                  seatCapacityInput < seatOccupancy.highestOccupiedSeatNumber ||
+                  seatCapacityInput < seatOccupancy.occupiedPhysicalDesks;
+
+                return (
+                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1.5">
+                    <div className="flex justify-between font-medium">
+                      <span>Desks in Use:</span>
+                      <span className="font-bold text-slate-900 tabular-nums">
+                        {seatOccupancy.occupiedPhysicalDesks} / {totalSeats} desks
+                      </span>
+                    </div>
+                    {seatOccupancy.isMultiShiftEnabled && (
+                      <div className="flex justify-between font-medium">
+                        <span>Shift Slots Assigned:</span>
+                        <span className="font-bold text-slate-900 tabular-nums">
+                          {seatOccupancy.usedShiftSlots} / {seatOccupancy.totalShiftCapacity} slots (
+                          {seatOccupancy.fullyOccupiedDesks} full · {seatOccupancy.partiallyOccupiedDesks} shared)
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between font-medium">
+                      <span>Open Capacity After Save:</span>
+                      <span className="font-bold text-[#1899d6] tabular-nums">
+                        {seatOccupancy.isMultiShiftEnabled
+                          ? `${projectedOccupancy.availableSeatSlots} open shift slots`
+                          : `${projectedOccupancy.availableSeatSlots} free desks`}
+                      </span>
+                    </div>
+                    {isBelowOccupiedDesks && (
+                      <p className="text-red-600 font-bold text-[11px] pt-1">
+                        ⚠️ Notice: Capacity ({seatCapacityInput}) is lower than occupied desk{' '}
+                        {seatOccupancy.highestOccupiedSeatNumber > 0
+                          ? `A-${seatOccupancy.highestOccupiedSeatNumber}`
+                          : `count (${seatOccupancy.occupiedPhysicalDesks})`}
+                        .
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="flex justify-end gap-3 pt-3">
                 <button

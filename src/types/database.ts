@@ -112,3 +112,28 @@ export interface FeePayment {
   created_at?: string;
   updated_at?: string;
 }
+
+export type UtilityTemplateName =
+  | 'eka_admission_welcome'
+  | 'eka_fee_renewal'
+  | 'eka_expiry_reminder'
+  | 'eka_schedule_notice'
+  | 'eka_timing_update';
+
+export type WhatsappEventType = 'admission' | 'renewal' | 'expiry' | 'broadcast';
+
+export type WhatsappLogStatus = 'sent' | 'failed';
+
+export interface WhatsappLog {
+  id: string;
+  library_id: string;
+  member_id: string | null;
+  phone: string;
+  template_name: UtilityTemplateName;
+  event_type: WhatsappEventType;
+  status: WhatsappLogStatus;
+  meta_message_id: string | null;
+  error_message: string | null;
+  created_at: string;
+}
+

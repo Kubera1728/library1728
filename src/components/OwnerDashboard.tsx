@@ -38,10 +38,8 @@ import {
   CheckCircle2,
   Megaphone,
   Send,
-  CheckCheck,
   MessageSquare,
   X,
-  Wand2,
   Loader2,
   CheckSquare,
   QrCode,
@@ -51,14 +49,19 @@ import {
   Copy,
   ShieldCheck,
   Printer,
+  XCircle,
 } from 'lucide-react';
-import { AttendanceRecord, BroadcastRequest, FeePayment, Library, Shift, Student } from '../types/database';
+import { AttendanceRecord, FeePayment, Library, Shift, Student } from '../types/database';
 import {
   dataService,
   isValidStudentPin,
-  isWithinBroadcastRetention,
   pickAvailableFourDigitPin,
 } from '../lib/supabase';
+import { BroadcastManager } from './BroadcastManager';
+import {
+  triggerAdmissionWelcomeWhatsApp,
+  triggerFeeRenewalWhatsApp,
+} from '../lib/whatsappAutomation';
 import {
   AttendanceTableRow,
   buildAttendanceTableRows,
@@ -265,6 +268,100 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     studentId: string;
     message: string;
   } | null>(null);
+  const [autoWaStatus, setAutoWaStatus] = useState<{
+    studentId: string;
+    templateName: 'eka_admission_welcome' | 'eka_fee_renewal';
+    state: 'sending' | 'sent' | 'failed';
+    phone?: string;
+    messageId?: string | null;
+    error?: string;
+    retryPayload?: {
+      mode: 'admission' | 'renewal';
+      student: Student;
+      paidAmount?: number;
+      validTill?: string;
+    };
+  } | null>(null);
+
+  const runAutoAdmissionWhatsApp = async (student: Student) => {
+    setAutoWaStatus({
+      studentId: student.id,
+      templateName: 'eka_admission_welcome',
+      state: 'sending',
+      phone: student.phone,
+      retryPayload: { mode: 'admission', student },
+    });
+    const res = await triggerAdmissionWelcomeWhatsApp({
+      libraryId,
+      libraryName: library?.name || 'Ekā Study Library',
+      student,
+    });
+    const firstResult = res.results[0];
+    if (res.sentCount > 0) {
+      setAutoWaStatus({
+        studentId: student.id,
+        templateName: 'eka_admission_welcome',
+        state: 'sent',
+        phone: firstResult?.phone || student.phone,
+        messageId: firstResult?.metaMessageId || null,
+      });
+    } else {
+      setAutoWaStatus({
+        studentId: student.id,
+        templateName: 'eka_admission_welcome',
+        state: 'failed',
+        phone: student.phone,
+        error:
+          firstResult?.errorMessage ||
+          res.error ||
+          'Failed to dispatch automated admission confirmation.',
+        retryPayload: { mode: 'admission', student },
+      });
+    }
+  };
+
+  const runAutoRenewalWhatsApp = async (
+    student: Student,
+    paidAmount: number,
+    validTill: string
+  ) => {
+    setAutoWaStatus({
+      studentId: student.id,
+      templateName: 'eka_fee_renewal',
+      state: 'sending',
+      phone: student.phone,
+      retryPayload: { mode: 'renewal', student, paidAmount, validTill },
+    });
+    const res = await triggerFeeRenewalWhatsApp({
+      libraryId,
+      student,
+      paidAmount,
+      validTill,
+    });
+    const firstResult = res.results[0];
+    if (res.sentCount > 0) {
+      setAutoWaStatus({
+        studentId: student.id,
+        templateName: 'eka_fee_renewal',
+        state: 'sent',
+        phone: firstResult?.phone || student.phone,
+        messageId: firstResult?.metaMessageId || null,
+      });
+    } else {
+      setAutoWaStatus({
+        studentId: student.id,
+        templateName: 'eka_fee_renewal',
+        state: 'failed',
+        phone: student.phone,
+        error:
+          firstResult?.errorMessage ||
+          res.error ||
+          'Failed to dispatch automated renewal receipt.',
+        retryPayload: { mode: 'renewal', student, paidAmount, validTill },
+      });
+    }
+  };
+
   const [payDueTarget, setPayDueTarget] = useState<{
     student: Student;
     monthKey: string;
@@ -278,183 +375,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const [payDueMode, setPayDueMode] = useState<string>('Cash');
   const [savingPayDue, setSavingPayDue] = useState<boolean>(false);
   const [payDueError, setPayDueError] = useState<string | null>(null);
-
-  // Broadcast Notice Request & WhatsApp Chat History states
-  const [broadcastHistory, setBroadcastHistory] = useState<BroadcastRequest[]>([]);
-  const [refreshingBroadcasts, setRefreshingBroadcasts] = useState(false);
-  const [broadcastMessage, setBroadcastMessage] = useState('');
-  const [showBroadcastSuccessModal, setShowBroadcastSuccessModal] = useState(false);
-  const [lastSubmittedBroadcast, setLastSubmittedBroadcast] = useState('');
-  const chatBottomRef = useRef<HTMLDivElement | null>(null);
-  const chatScrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const broadcastTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const [isMultiSelectMode, setIsMultiSelectMode] = useState(false);
-  const [selectedBroadcastIds, setSelectedBroadcastIds] = useState<string[]>([]);
-  const [bulkDeletingBroadcasts, setBulkDeletingBroadcasts] = useState(false);
-  const bubbleLongPressTimerRef = useRef<number | null>(null);
-  const bubbleLongPressTriggeredRef = useRef(false);
-
-  // Magic Wand AI Broadcast Generator states
-  const getTodayDateStr = () => new Date().toISOString().split('T')[0];
-  const getTomorrowDateStr = () => new Date(Date.now() + 86400000).toISOString().split('T')[0];
-  const [showMagicWandModal, setShowMagicWandModal] = useState(false);
-  const [magicCategory, setMagicCategory] = useState<
-    'Festival' | 'Maintenance' | 'Cleaning' | 'Emergency' | 'General Notice'
-  >('Festival');
-  const [magicReason, setMagicReason] = useState('');
-  const [magicScheduleMode, setMagicScheduleMode] = useState<'single' | 'range' | 'hours'>('single');
-  const [magicSingleDate, setMagicSingleDate] = useState(getTomorrowDateStr);
-  const [magicFromDate, setMagicFromDate] = useState(getTodayDateStr);
-  const [magicToDate, setMagicToDate] = useState(getTomorrowDateStr);
-  const [magicHoursDate, setMagicHoursDate] = useState(getTodayDateStr);
-  const [magicStartTime, setMagicStartTime] = useState('16:00');
-  const [magicEndTime, setMagicEndTime] = useState('22:00');
-  const [generatingMagicNotice, setGeneratingMagicNotice] = useState(false);
-  const [magicWandError, setMagicWandError] = useState<string | null>(null);
-
-  const handleOpenMagicWand = () => {
-    playSound('pop');
-    setMagicWandError(null);
-    setShowMagicWandModal(true);
-  };
-
-  const handleGenerateMagicNotice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!magicReason.trim()) {
-      setMagicWandError('Please enter an event or reason (e.g. Chhath Puja, Water Tank Cleaning).');
-      return;
-    }
-
-    setGeneratingMagicNotice(true);
-    setMagicWandError(null);
-    try {
-      const response = await fetch('/api/broadcast/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          libraryName: library?.name || 'Study Library',
-          category: magicCategory,
-          reason: magicReason.trim(),
-          scheduleMode: magicScheduleMode,
-          singleDate: magicSingleDate,
-          fromDate: magicFromDate,
-          toDate: magicToDate,
-          hoursDate: magicHoursDate,
-          startTime: magicStartTime,
-          endTime: magicEndTime,
-        }),
-      });
-
-      const data = await response.json();
-      if (!response.ok || !data?.message) {
-        throw new Error(data?.error || 'Could not generate notice. Please try again.');
-      }
-
-      setBroadcastMessage(data.message);
-      setShowMagicWandModal(false);
-      playSound('success');
-      requestAnimationFrame(() => broadcastTextareaRef.current?.focus());
-    } catch (err: any) {
-      setMagicWandError(err?.message || 'Failed to generate broadcast message.');
-    } finally {
-      setGeneratingMagicNotice(false);
-    }
-  };
-
-  const refreshBroadcastHistory = async (showSpinner = false) => {
-    if (showSpinner) setRefreshingBroadcasts(true);
-    try {
-      const items = await dataService.getBroadcastRequestsByLibrary(libraryId);
-      const retained = items.filter((item) => isWithinBroadcastRetention(item.created_at));
-      setBroadcastHistory(retained);
-      const retainedIds = new Set(retained.map((item) => item.id));
-      setSelectedBroadcastIds((prev) => prev.filter((id) => retainedIds.has(id)));
-    } catch (err) {
-      console.warn('Failed to refresh broadcast history:', err);
-    } finally {
-      if (showSpinner) setRefreshingBroadcasts(false);
-    }
-  };
-
-  const exitMultiSelectMode = () => {
-    setIsMultiSelectMode(false);
-    setSelectedBroadcastIds([]);
-  };
-
-  const enterMultiSelectWith = (id?: string) => {
-    setIsMultiSelectMode(true);
-    if (id) {
-      setSelectedBroadcastIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
-    }
-    playSound('pop');
-  };
-
-  const toggleBroadcastSelection = (id: string) => {
-    setSelectedBroadcastIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-    playSound('pop');
-  };
-
-  const handleDeleteBroadcastMessage = async (id: string) => {
-    setBroadcastHistory((prev) => prev.filter((item) => item.id !== id));
-    setSelectedBroadcastIds((prev) => prev.filter((item) => item !== id));
-    playSound('pop');
-    try {
-      await dataService.deleteBroadcastRequest(id);
-    } catch (err) {
-      console.warn('Failed to delete broadcast message:', err);
-    }
-  };
-
-  const handleBulkDeleteBroadcasts = async () => {
-    if (selectedBroadcastIds.length === 0 || bulkDeletingBroadcasts) return;
-    const idsToDelete = [...selectedBroadcastIds];
-    const idSet = new Set(idsToDelete);
-
-    setBulkDeletingBroadcasts(true);
-    // Instant optimistic purge from chat view & exit selection mode cleanly
-    setBroadcastHistory((prev) => prev.filter((item) => !idSet.has(item.id)));
-    setIsMultiSelectMode(false);
-    setSelectedBroadcastIds([]);
-    playSound('pop');
-
-    try {
-      await dataService.deleteBroadcastRequests(idsToDelete);
-    } catch (err) {
-      console.warn('Failed to bulk delete broadcast messages:', err);
-    } finally {
-      setBulkDeletingBroadcasts(false);
-    }
-  };
-
-  const handleSubmitBroadcast = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = broadcastMessage.trim();
-    if (!trimmed) return;
-
-    const newReq: BroadcastRequest = {
-      id: `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      library_id: libraryId,
-      library_name: library?.name || 'Study Library',
-      message: trimmed,
-      status: 'pending',
-      created_at: new Date().toISOString(),
-    };
-
-    // Instant confirmation UI & optimistic chat bubble append
-    exitMultiSelectMode();
-    setBroadcastHistory((prev) =>
-      [...prev, newReq].filter((item) => isWithinBroadcastRetention(item.created_at))
-    );
-    setLastSubmittedBroadcast(trimmed);
-    setBroadcastMessage('');
-    setShowBroadcastSuccessModal(true);
-    playSound('success');
-    fireDuolingoConfetti();
-
-    void dataService.createBroadcastRequest(newReq);
-  };
 
   // Custom Shifts Modal
   const [showShiftModal, setShowShiftModal] = useState(false);
@@ -1005,11 +925,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setLoading(true);
     setSyncError(null);
     try {
-      const [libRes, studsRes, shiftsRes, bcastsRes, attRes, loginsRes, feesRes] = await Promise.allSettled([
+      const [libRes, studsRes, shiftsRes, attRes, loginsRes, feesRes] = await Promise.allSettled([
         dataService.getLibraryById(libraryId),
         dataService.getStudentsByLibrary(libraryId),
         dataService.getShiftsByLibrary(libraryId),
-        dataService.getBroadcastRequestsByLibrary(libraryId),
         dataService.getAttendanceByLibrary(libraryId),
         dataService.getAllLogins(),
         dataService.getFeePaymentsByLibrary(libraryId),
@@ -1018,7 +937,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       const lib = libRes.status === 'fulfilled' ? libRes.value : null;
       const studs = studsRes.status === 'fulfilled' ? studsRes.value : null;
       const customShifts = shiftsRes.status === 'fulfilled' ? shiftsRes.value : null;
-      const bcasts = bcastsRes.status === 'fulfilled' ? bcastsRes.value : null;
       const attLogs = attRes.status === 'fulfilled' ? attRes.value : null;
       const allLogins = loginsRes.status === 'fulfilled' ? loginsRes.value : [];
       const fetchedFees = feesRes.status === 'fulfilled' ? feesRes.value : null;
@@ -1053,9 +971,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       }
       if (customShifts) {
         setShifts(customShifts);
-      }
-      if (bcasts) {
-        setBroadcastHistory(bcasts);
       }
       if (attLogs) {
         setAttendanceLogs(attLogs.filter((r) => r.date >= activationDate));
@@ -1595,70 +1510,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       cancelled = true;
     };
   }, [ownerSection, library, library?.total_seats, qrPage, qrSearch, libraryId, isDesktop, students]);
-
-  // Real-time delivery status sync while viewing Broadcasts chat tab
-  useEffect(() => {
-    if (ownerSection !== 'broadcasts') {
-      setIsMultiSelectMode(false);
-      setSelectedBroadcastIds([]);
-      if (bubbleLongPressTimerRef.current !== null) {
-        window.clearTimeout(bubbleLongPressTimerRef.current);
-        bubbleLongPressTimerRef.current = null;
-      }
-      return;
-    }
-    void refreshBroadcastHistory(false);
-
-    const intervalId = window.setInterval(() => {
-      void refreshBroadcastHistory(false);
-    }, 6000);
-
-    const onStorageOrFocus = () => {
-      void refreshBroadcastHistory(false);
-    };
-
-    window.addEventListener('storage', onStorageOrFocus);
-    window.addEventListener('focus', onStorageOrFocus);
-    return () => {
-      window.clearInterval(intervalId);
-      window.removeEventListener('storage', onStorageOrFocus);
-      window.removeEventListener('focus', onStorageOrFocus);
-      if (bubbleLongPressTimerRef.current !== null) {
-        window.clearTimeout(bubbleLongPressTimerRef.current);
-        bubbleLongPressTimerRef.current = null;
-      }
-    };
-  }, [ownerSection, libraryId]);
-
-  useEffect(() => {
-    if (ownerSection === 'broadcasts') {
-      chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [ownerSection, broadcastHistory.length]);
-
-  // WhatsApp-style auto-expanding multiline composer height & scroll preservation
-  useEffect(() => {
-    if (ownerSection !== 'broadcasts') return;
-    const el = broadcastTextareaRef.current;
-    if (!el) return;
-
-    const scroller = chatScrollContainerRef.current;
-    const wasNearBottom = scroller
-      ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96
-      : false;
-
-    el.style.height = 'auto';
-    const maxHeight = 160;
-    const nextHeight = Math.min(el.scrollHeight, maxHeight);
-    el.style.height = `${Math.max(24, nextHeight)}px`;
-    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
-
-    if (wasNearBottom && scroller) {
-      requestAnimationFrame(() => {
-        chatBottomRef.current?.scrollIntoView({ behavior: 'auto' });
-      });
-    }
-  }, [broadcastMessage, ownerSection]);
 
   // Active students list (exited students are immediately removed from active view)
   const activeStudents = students.filter((s) => !isStudentExited(s));
@@ -2281,6 +2132,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             dueAmount: dueVal,
             validTill: updatedStudentPayload.subscription_end,
           });
+          void runAutoRenewalWhatsApp(
+            updatedStudentPayload,
+            paidVal,
+            updatedStudentPayload.subscription_end
+          );
         }
         loadData();
       } catch (err: any) {
@@ -2408,6 +2264,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           dueAmount: dueVal,
           validTill: newStudent.subscription_end,
         });
+        void runAutoAdmissionWhatsApp(newStudent);
         loadData();
       } catch (err: any) {
         setStudentFormError(`Error adding student: ${err.message}`);
@@ -2771,6 +2628,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         dueAmount: dueVal,
         validTill: renewedTill,
       });
+      void runAutoRenewalWhatsApp(updatedStudentObj, paidVal, renewedTill);
       loadData();
     } catch (err: any) {
       setRenewFormError(`Error renewing subscription: ${err.message}`);
@@ -2957,13 +2815,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const safeSeatPage = Math.min(seatPage, totalSeatPages - 1);
   const seatStartIndex = safeSeatPage * SEATS_PER_PAGE;
   const seatSliceCount = Math.min(SEATS_PER_PAGE, Math.max(0, totalSeats - seatStartIndex));
-
-  const visibleBroadcastHistory = broadcastHistory.filter((b) =>
-    isWithinBroadcastRetention(b.created_at)
-  );
-  const pendingBroadcastsCount = visibleBroadcastHistory.filter(
-    (b) => b.status === 'pending'
-  ).length;
 
   const navTabs: { id: OwnerNavSection; label: string; icon: React.ComponentType<any>; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: Building2 },
@@ -3310,7 +3161,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 </button>
 
-                {/* BUTTON 3: MESSAGE (ORANGE THEME) */}
+                {/* BUTTON 3: AUTOMATED UTILITY BROADCASTS */}
                 <button
                   type="button"
                   onClick={() => handleSwitchSection('broadcasts')}
@@ -3320,26 +3171,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
                       <Megaphone className="w-5 h-5 sm:w-6 sm:h-6" />
                     </div>
-                    {pendingBroadcastsCount > 0 ? (
-                      <span
-                        aria-label={`${pendingBroadcastsCount} pending notices`}
-                        className="min-w-[28px] h-7 px-2 rounded-full bg-white text-[#e08500] text-xs sm:text-sm font-black flex items-center justify-center tabular-nums shadow-xs shrink-0"
-                      >
-                        {pendingBroadcastsCount}
-                      </span>
-                    ) : (
-                      <span className="w-7 h-7 rounded-full bg-white/20 flex items-center justify-center shrink-0">
-                        <Send className="w-3.5 h-3.5" />
-                      </span>
-                    )}
+                    <span className="w-7 h-7 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+                      <Send className="w-3.5 h-3.5" />
+                    </span>
                   </div>
 
                   <div className="min-w-0 w-full mt-1">
                     <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
-                      Message
+                      Broadcasts
                     </div>
                     <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5">
-                      Broadcast quick notice
+                      Automated Utility alerts
                     </p>
                   </div>
                 </button>
@@ -4839,429 +4681,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           );
         })()}
 
-        {/* TAB 7: WHATSAPP-STYLE BROADCAST CHAT INTERFACE */}
-        {ownerSection === 'broadcasts' && (() => {
-          const formatDateLabel = (iso: string) => {
-            try {
-              const d = new Date(iso);
-              const today = new Date();
-              const yesterday = new Date();
-              yesterday.setDate(today.getDate() - 1);
-
-              const sameDay = (a: Date, b: Date) =>
-                a.getFullYear() === b.getFullYear() &&
-                a.getMonth() === b.getMonth() &&
-                a.getDate() === b.getDate();
-
-              if (sameDay(d, today)) return 'Today';
-              if (sameDay(d, yesterday)) return 'Yesterday';
-              return d.toLocaleDateString('en-US', {
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric',
-              });
-            } catch {
-              return 'Notice';
-            }
-          };
-
-          const formatTimeLabel = (iso: string) => {
-            try {
-              return new Date(iso).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              });
-            } catch {
-              return '';
-            }
-          };
-
-          const allVisibleSelected =
-            visibleBroadcastHistory.length > 0 &&
-            visibleBroadcastHistory.every((item) => selectedBroadcastIds.includes(item.id));
-
-          return (
-            <div className="flex-1 min-h-0 flex flex-col rounded-2xl overflow-hidden border-2 border-[#d1d7db] shadow-xs bg-[#efeae2]">
-              {/* WhatsApp-Style Chat Header / Multi-Select Contextual Header */}
-              {isMultiSelectMode ? (
-                <div className="bg-[#064e46] text-white px-3.5 py-2.5 flex items-center justify-between gap-2.5 shrink-0 shadow-xs">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        exitMultiSelectMode();
-                      }}
-                      className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                      title="Cancel selection"
-                      aria-label="Cancel multi-select mode"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                    <div className="min-w-0">
-                      <p className="font-display text-sm sm:text-base font-black text-white leading-tight truncate">
-                        {selectedBroadcastIds.length > 0
-                          ? `${selectedBroadcastIds.length} Selected`
-                          : 'Select Messages'}
-                      </p>
-                      <p className="text-[10px] sm:text-[11px] font-semibold text-emerald-100/85 truncate leading-tight">
-                        Tap messages to check or uncheck
-                      </p>
-                    </div>
-                  </div>
-
-                  {visibleBroadcastHistory.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        if (allVisibleSelected) {
-                          setSelectedBroadcastIds([]);
-                        } else {
-                          setSelectedBroadcastIds(visibleBroadcastHistory.map((b) => b.id));
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-black cursor-pointer shrink-0 transition-colors"
-                    >
-                      {allVisibleSelected ? 'Deselect All' : 'Select All'}
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="bg-[#075e54] text-white px-3.5 py-2.5 flex items-center justify-between gap-2.5 shrink-0 shadow-xs">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchSection('overview')}
-                      className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                      title="Back to Overview"
-                      aria-label="Back to Overview"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <div className="w-9 h-9 rounded-full bg-[#25d366] text-white flex items-center justify-center font-black shrink-0 shadow-2xs">
-                      <Building2 className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="font-display text-sm sm:text-base font-black text-white truncate leading-tight">
-                        {library?.name || 'Study Library'}
-                      </h2>
-                      <p className="text-[10px] sm:text-[11px] font-semibold text-emerald-100/90 truncate leading-tight mt-0.5">
-                        Student Broadcast Channel ·{' '}
-                        {pendingBroadcastsCount > 0
-                          ? `${pendingBroadcastsCount} pending admin`
-                          : `${visibleBroadcastHistory.length} notices (7d)`}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {visibleBroadcastHistory.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => enterMultiSelectWith()}
-                        className="h-8 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-black inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                        title="Select multiple messages to delete"
-                        aria-label="Enter multi-select mode"
-                      >
-                        <CheckSquare className="w-3.5 h-3.5" />
-                        <span>Select</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        void refreshBroadcastHistory(true);
-                      }}
-                      className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                      title="Refresh delivery status"
-                      aria-label="Refresh delivery status"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${refreshingBroadcasts ? 'animate-spin' : ''}`} />
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Scrollable Chat History Bubbles Area */}
-              <div
-                ref={chatScrollContainerRef}
-                className="flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 space-y-2.5 scroll-smooth"
-              >
-                {/* System Retention / Info Banner */}
-                <div className="flex justify-center">
-                  <div className="bg-[#fff3c4] text-[#54461d] text-[10px] sm:text-[11px] font-semibold px-3 py-1.5 rounded-xl max-w-sm text-center shadow-2xs border border-amber-200/70">
-                    Notices are queued for the Master Admin WhatsApp list. History auto-clears after 7 days; long-press or tap Select to bulk delete.
-                  </div>
-                </div>
-
-                {visibleBroadcastHistory.length === 0 ? (
-                  <div className="py-10 flex flex-col items-center justify-center text-center">
-                    <div className="w-12 h-12 rounded-full bg-white/90 text-[#075e54] flex items-center justify-center shadow-xs mb-2">
-                      <Megaphone className="w-6 h-6" />
-                    </div>
-                    <p className="text-xs font-black text-slate-700">No Broadcast Notices Yet</p>
-                    <p className="text-[11px] font-semibold text-slate-500 max-w-xs mt-0.5">
-                      Type a holiday, cleaning, or maintenance update below to send it directly to the broadcast queue.
-                    </p>
-                  </div>
-                ) : (
-                  visibleBroadcastHistory.map((item, idx) => {
-                    const currentDateLabel = formatDateLabel(item.created_at);
-                    const prevDateLabel =
-                      idx > 0
-                        ? formatDateLabel(visibleBroadcastHistory[idx - 1].created_at)
-                        : null;
-                    const showDateDivider = idx === 0 || currentDateLabel !== prevDateLabel;
-                    const isDispatched = item.status === 'sent' || item.status === 'archived';
-                    const isChecked = selectedBroadcastIds.includes(item.id);
-
-                    const clearLongPressTimer = () => {
-                      if (bubbleLongPressTimerRef.current !== null) {
-                        window.clearTimeout(bubbleLongPressTimerRef.current);
-                        bubbleLongPressTimerRef.current = null;
-                      }
-                    };
-
-                    return (
-                      <React.Fragment key={item.id}>
-                        {showDateDivider && (
-                          <div className="flex justify-center pt-1 pb-0.5">
-                            <span className="bg-white/95 text-slate-600 text-[10px] font-black px-2.5 py-0.5 rounded-lg shadow-2xs border border-slate-200/70 uppercase tracking-wide">
-                              {currentDateLabel}
-                            </span>
-                          </div>
-                        )}
-
-                        <div
-                          onClick={
-                            isMultiSelectMode
-                              ? () => toggleBroadcastSelection(item.id)
-                              : undefined
-                          }
-                          className={`flex items-center gap-2.5 group rounded-xl transition-colors ${
-                            isMultiSelectMode
-                              ? `justify-between px-2 py-1 cursor-pointer ${
-                                  isChecked ? 'bg-[#075e54]/10' : 'hover:bg-black/5'
-                                }`
-                              : 'justify-end'
-                          }`}
-                        >
-                          {isMultiSelectMode ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleBroadcastSelection(item.id);
-                              }}
-                              aria-label={isChecked ? 'Deselect message' : 'Select message'}
-                              aria-pressed={isChecked}
-                              className={`w-6 h-6 rounded-full border-2 flex items-center justify-center shrink-0 cursor-pointer transition-all ${
-                                isChecked
-                                  ? 'bg-[#075e54] border-[#075e54] text-white shadow-xs scale-105'
-                                  : 'bg-white/95 border-slate-400 text-transparent hover:border-[#075e54]'
-                              }`}
-                            >
-                              <Check className="w-3.5 h-3.5 stroke-[3]" />
-                            </button>
-                          ) : (
-                            <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  enterMultiSelectWith(item.id);
-                                }}
-                                className="w-7 h-7 rounded-full bg-white/90 hover:bg-emerald-50 text-slate-500 hover:text-[#075e54] border border-slate-200/80 shadow-2xs flex items-center justify-center cursor-pointer transition-colors"
-                                title="Select message"
-                                aria-label="Select message"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteBroadcastMessage(item.id);
-                                }}
-                                className="w-7 h-7 rounded-full bg-white/90 hover:bg-rose-50 text-slate-400 hover:text-rose-600 border border-slate-200/80 shadow-2xs flex items-center justify-center cursor-pointer transition-colors"
-                                title="Delete message"
-                                aria-label="Delete message"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          )}
-
-                          <div
-                            onTouchStart={() => {
-                              if (isMultiSelectMode) return;
-                              clearLongPressTimer();
-                              bubbleLongPressTriggeredRef.current = false;
-                              bubbleLongPressTimerRef.current = window.setTimeout(() => {
-                                bubbleLongPressTriggeredRef.current = true;
-                                enterMultiSelectWith(item.id);
-                                if (typeof navigator !== 'undefined' && navigator.vibrate) {
-                                  navigator.vibrate(15);
-                                }
-                              }, 400);
-                            }}
-                            onTouchMove={clearLongPressTimer}
-                            onTouchCancel={clearLongPressTimer}
-                            onTouchEnd={clearLongPressTimer}
-                            onContextMenu={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (isMultiSelectMode) {
-                                toggleBroadcastSelection(item.id);
-                              } else {
-                                enterMultiSelectWith(item.id);
-                              }
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (bubbleLongPressTriggeredRef.current) {
-                                bubbleLongPressTriggeredRef.current = false;
-                                return;
-                              }
-                              const hasTextSelection =
-                                typeof window !== 'undefined' &&
-                                Boolean(window.getSelection()?.toString().trim());
-                              if (hasTextSelection) return;
-
-                              if (isMultiSelectMode) {
-                                toggleBroadcastSelection(item.id);
-                              } else {
-                                enterMultiSelectWith(item.id);
-                              }
-                            }}
-                            className={`rounded-2xl rounded-tr-xs px-3 py-2 max-w-[84%] sm:max-w-[75%] shadow-xs border cursor-pointer select-text transition-all ${
-                              isMultiSelectMode && isChecked
-                                ? 'bg-[#c5f6bc] text-[#111b21] border-[#075e54] ring-2 ring-[#075e54]/30'
-                                : 'bg-[#d9fdd3] text-[#111b21] border-[#c3eec0]'
-                            }`}
-                          >
-                            <p className="text-xs sm:text-[13px] font-medium whitespace-pre-wrap break-words leading-relaxed">
-                              {item.message.split(/(\*[^*\n]+\*)/g).map((part, pIdx) =>
-                                part.startsWith('*') && part.endsWith('*') && part.length > 2 ? (
-                                  <strong key={pIdx} className="font-black text-[#0b141a]">
-                                    {part.slice(1, -1)}
-                                  </strong>
-                                ) : (
-                                  <React.Fragment key={pIdx}>{part}</React.Fragment>
-                                )
-                              )}
-                            </p>
-                            <div className="flex items-center justify-end gap-1.5 mt-1">
-                              <span className="text-[10px] font-semibold text-slate-500 tabular-nums">
-                                {formatTimeLabel(item.created_at)}
-                              </span>
-                              {isDispatched ? (
-                                <span
-                                  className="inline-flex items-center gap-0.5 text-[10px] font-black text-[#0284c7]"
-                                  title="Broadcasted by Master Admin"
-                                >
-                                  <CheckCheck className="w-4 h-4 text-[#0284c7] stroke-[2.4]" />
-                                </span>
-                              ) : (
-                                <span
-                                  className="inline-flex items-center gap-0.5 text-[10px] font-bold text-slate-500"
-                                  title="Pending Admin Broadcast"
-                                >
-                                  <Clock className="w-3.5 h-3.5 text-slate-500" />
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </React.Fragment>
-                    );
-                  })
-                )}
-
-                <div ref={chatBottomRef} />
-              </div>
-
-              {/* Bottom Bar: Multi-Select Bulk Delete OR WhatsApp-Style Auto-Expanding Chat Composer */}
-              {isMultiSelectMode ? (
-                <div className="bg-white border-t border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-2.5 shrink-0 shadow-xs">
-                  <div className="min-w-0">
-                    <p className="text-xs sm:text-sm font-black text-slate-800 truncate">
-                      {selectedBroadcastIds.length === 0
-                        ? 'No messages selected'
-                        : `${selectedBroadcastIds.length} message${
-                            selectedBroadcastIds.length === 1 ? '' : 's'
-                          } selected`}
-                    </p>
-                    <p className="text-[10px] font-semibold text-slate-500 truncate">
-                      Clears from chat &amp; Admin queue instantly
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={selectedBroadcastIds.length === 0 || bulkDeletingBroadcasts}
-                    onClick={() => void handleBulkDeleteBroadcasts()}
-                    className="inline-flex items-center gap-1.5 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white text-xs sm:text-sm font-black px-4 py-2.5 rounded-xl shadow-sm cursor-pointer disabled:cursor-not-allowed shrink-0 transition-all active:scale-95"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>
-                      {bulkDeletingBroadcasts
-                        ? 'Deleting...'
-                        : `Delete Selected (${selectedBroadcastIds.length})`}
-                    </span>
-                  </button>
-                </div>
-              ) : (
-                <form
-                  onSubmit={handleSubmitBroadcast}
-                  className="bg-[#f0f2f5] border-t border-slate-200/80 px-2.5 py-2.5 flex items-end gap-2 shrink-0"
-                >
-                  <button
-                    type="button"
-                    onClick={handleOpenMagicWand}
-                    className="w-10 h-10 rounded-full bg-gradient-to-br from-amber-400 to-orange-500 hover:from-amber-500 hover:to-orange-600 text-white flex items-center justify-center shadow-sm cursor-pointer shrink-0 transition-transform active:scale-95 relative"
-                    title="Magic Wand Notice Generator"
-                    aria-label="Open Magic Wand AI Notice Generator"
-                  >
-                    <Wand2 className="w-4 h-4 stroke-[2.3]" />
-                    <Sparkles className="w-2.5 h-2.5 absolute top-1.5 right-1.5 text-yellow-100" />
-                  </button>
-                  <div className="flex-1 min-w-0 bg-white rounded-[22px] px-3.5 py-2 border border-slate-200 focus-within:border-[#25d366] shadow-2xs flex items-end">
-                    <textarea
-                      ref={broadcastTextareaRef}
-                      rows={1}
-                      value={broadcastMessage}
-                      onChange={(e) => setBroadcastMessage(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          if (broadcastMessage.trim()) {
-                            handleSubmitBroadcast(e);
-                          }
-                        }
-                      }}
-                      placeholder="Type a broadcast notice..."
-                      aria-label="Type broadcast notice message"
-                      className="w-full bg-transparent focus:outline-hidden text-xs sm:text-sm font-medium text-slate-800 resize-none min-h-[24px] max-h-40 leading-[22px] py-0 overflow-hidden"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={!broadcastMessage.trim()}
-                    className="w-10 h-10 rounded-full bg-[#25d366] hover:bg-[#1ebe5d] disabled:bg-slate-300 text-white flex items-center justify-center shadow-sm cursor-pointer disabled:cursor-not-allowed shrink-0 transition-colors"
-                    title="Send Notice"
-                    aria-label="Send Notice"
-                  >
-                    <Send className="w-4 h-4 translate-x-[-1px]" />
-                  </button>
-                </form>
-              )}
-            </div>
-          );
-        })()}
+        {/* TAB 7: AUTOMATED UTILITY WHATSAPP BROADCAST MANAGER (ZERO MANUAL TYPING) */}
+        {ownerSection === 'broadcasts' && (
+          <BroadcastManager
+            libraryId={libraryId}
+            libraryName={library?.name || 'Ekā Study Library'}
+            students={students}
+            shifts={shifts}
+            onBackToOverview={() => handleSwitchSection('overview')}
+          />
+        )}
 
         {/* TAB 8: MONTHLY FEES MANAGEMENT */}
         {ownerSection === 'fees' && (() => {
@@ -8023,45 +7452,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         );
       })()}
 
-      {/* MODAL 6: Instant Broadcast Submission Confirmation Popup */}
-      {showBroadcastSuccessModal && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
-          <div className="bg-white border-3 border-[#58cc02]/40 rounded-3xl max-w-sm w-full p-6 duo-card shadow-2xl text-center space-y-4 animate-in zoom-in-95 duration-200">
-            <div className="w-14 h-14 rounded-2xl bg-[#58cc02] text-white flex items-center justify-center border-b-4 border-[#46a302] mx-auto shadow-sm">
-              <CheckCircle2 className="w-8 h-8 stroke-[2.5]" />
-            </div>
-
-            <div className="space-y-1.5">
-              <h3 className="font-display text-xl font-black text-[#3c3c3c]">
-                Message Submitted!
-              </h3>
-              <p className="text-xs sm:text-sm font-semibold text-slate-600 leading-relaxed">
-                Your message has been submitted and will be broadcasted to students by the admin within a few hours.
-              </p>
-            </div>
-
-            {lastSubmittedBroadcast && (
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 text-left">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1">
-                  Queued Notice
-                </span>
-                <p className="text-xs font-semibold text-slate-700 line-clamp-3 whitespace-pre-wrap">
-                  {lastSubmittedBroadcast}
-                </p>
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setShowBroadcastSuccessModal(false)}
-              className="w-full py-2.5 px-4 rounded-2xl text-xs font-black duo-btn-green uppercase tracking-wider cursor-pointer"
-            >
-              Got It
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* MODAL 7: Filter by Shift Popup (Bottom-sheet on mobile, Centered Modal on desktop) */}
       {showShiftFilterModal && (
         <div
@@ -8211,248 +7601,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               })}
             </div>
           </div>
-        </div>
-      )}
-
-      {/* MODAL 8: Magic Wand AI Notice Generator */}
-      {showMagicWandModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
-          onClick={() => !generatingMagicNotice && setShowMagicWandModal(false)}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="magic-wand-modal-title"
-        >
-          <form
-            onSubmit={handleGenerateMagicNotice}
-            className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl border-t-2 sm:border-2 border-[#e5e5e5] shadow-2xl p-4 sm:p-6 space-y-4 animate-in slide-in-from-bottom-4 sm:zoom-in-95 duration-200 max-h-[90dvh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Mobile drag handle */}
-            <div className="w-10 h-1 rounded-full bg-slate-200 mx-auto sm:hidden" />
-
-            {/* Modal Header */}
-            <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 text-white flex items-center justify-center shadow-xs shrink-0">
-                  <Wand2 className="w-5 h-5 stroke-[2.3]" />
-                </div>
-                <div className="min-w-0">
-                  <h3
-                    id="magic-wand-modal-title"
-                    className="font-display text-base sm:text-lg font-black text-[#3c3c3c] leading-tight truncate"
-                  >
-                    Magic Notice Writer
-                  </h3>
-                  <p className="text-[11px] font-semibold text-slate-400 truncate mt-0.5">
-                    Pick details below to draft a ready-to-send notice
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={generatingMagicNotice}
-                onClick={() => setShowMagicWandModal(false)}
-                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-800 flex items-center justify-center cursor-pointer transition-colors shrink-0 disabled:opacity-50"
-                aria-label="Close Magic Notice Writer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {magicWandError && (
-              <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{magicWandError}</span>
-              </div>
-            )}
-
-            {/* 1. Category Dropdown */}
-            <div className="space-y-1">
-              <label
-                htmlFor="magic-category"
-                className="block text-[11px] font-black uppercase tracking-wider text-slate-500"
-              >
-                Category
-              </label>
-              <select
-                id="magic-category"
-                value={magicCategory}
-                onChange={(e) => setMagicCategory(e.target.value as any)}
-                className="w-full px-3.5 py-2.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs sm:text-sm font-bold text-[#3c3c3c] bg-white cursor-pointer"
-              >
-                <option value="Festival">Festival / Holiday</option>
-                <option value="Maintenance">Maintenance / Repairs</option>
-                <option value="Cleaning">Cleaning / Sanitization</option>
-                <option value="Emergency">Emergency / Urgent Notice</option>
-                <option value="General Notice">General Notice</option>
-              </select>
-            </div>
-
-            {/* 2. Event / Reason Input */}
-            <div className="space-y-1">
-              <label
-                htmlFor="magic-reason"
-                className="block text-[11px] font-black uppercase tracking-wider text-slate-500"
-              >
-                Event / Reason *
-              </label>
-              <input
-                id="magic-reason"
-                type="text"
-                required
-                placeholder="e.g. Chhath Puja, Diwali, Water Tank Cleaning"
-                value={magicReason}
-                onChange={(e) => {
-                  setMagicReason(e.target.value);
-                  if (magicWandError) setMagicWandError(null);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs sm:text-sm font-bold text-[#3c3c3c] bg-white"
-              />
-            </div>
-
-            {/* 3. Date & Time Mode + Inputs */}
-            <div className="space-y-2">
-              <span className="block text-[11px] font-black uppercase tracking-wider text-slate-500">
-                Date &amp; Time
-              </span>
-              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
-                {(
-                  [
-                    { id: 'single', label: 'Single Date' },
-                    { id: 'range', label: 'Date Range' },
-                    { id: 'hours', label: 'Specific Hours' },
-                  ] as const
-                ).map((mode) => (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    onClick={() => {
-                      playSound('pop');
-                      setMagicScheduleMode(mode.id);
-                    }}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-black transition-all cursor-pointer truncate ${
-                      magicScheduleMode === mode.id
-                        ? 'bg-white text-[#3c3c3c] shadow-xs'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
-              </div>
-
-              {magicScheduleMode === 'single' && (
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                    Select Date
-                  </label>
-                  <input
-                    type="date"
-                    value={magicSingleDate}
-                    onChange={(e) => setMagicSingleDate(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                  />
-                </div>
-              )}
-
-              {magicScheduleMode === 'range' && (
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                      From Date
-                    </label>
-                    <input
-                      type="date"
-                      value={magicFromDate}
-                      onChange={(e) => setMagicFromDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                      To Date
-                    </label>
-                    <input
-                      type="date"
-                      value={magicToDate}
-                      onChange={(e) => setMagicToDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {magicScheduleMode === 'hours' && (
-                <div className="space-y-2">
-                  <div>
-                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                      Date
-                    </label>
-                    <input
-                      type="date"
-                      value={magicHoursDate}
-                      onChange={(e) => setMagicHoursDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                        From Time
-                      </label>
-                      <input
-                        type="time"
-                        value={magicStartTime}
-                        onChange={(e) => setMagicStartTime(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-500 mb-1">
-                        To Time
-                      </label>
-                      <input
-                        type="time"
-                        value={magicEndTime}
-                        onChange={(e) => setMagicEndTime(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white tabular-nums"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Footer Actions */}
-            <div className="flex items-center justify-end gap-2 pt-2 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
-              <button
-                type="button"
-                disabled={generatingMagicNotice}
-                onClick={() => setShowMagicWandModal(false)}
-                className="px-4 py-2.5 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[42px] disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={generatingMagicNotice}
-                className="flex-1 sm:flex-none px-5 py-2.5 rounded-xl text-xs font-black duo-btn-green flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[42px] disabled:opacity-70"
-              >
-                {generatingMagicNotice ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Generating...</span>
-                  </>
-                ) : (
-                  <>
-                    <Sparkles className="w-4 h-4" />
-                    <span>Generate Message</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </form>
         </div>
       )}
 
@@ -9245,49 +8393,104 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </div>
               )}
 
-              {/* Primary & Secondary Actions */}
+              {/* Automated Meta WhatsApp Cloud API Utility Delivery Status (Zero Manual Tap) */}
               {(() => {
-                const successWaUrl = getInstantReceiptWhatsAppUrl(receiptSuccessPopup.student, {
-                  receiptType: receiptSuccessPopup.receiptType,
-                  monthKey: receiptSuccessPopup.monthKey,
-                  overrides: {
-                    receiptType: receiptSuccessPopup.receiptType,
-                    totalFees: receiptSuccessPopup.totalFee,
-                    discount: receiptSuccessPopup.discount,
-                    paidAmount: receiptSuccessPopup.paidAmount,
-                    dueAmount: receiptSuccessPopup.dueAmount,
-                  },
-                });
-                return successWaUrl ? (
-                  <a
-                    {...getWhatsAppLinkProps(successWaUrl)}
-                    onClick={() => {
-                      playSound('success');
-                      forcePersistReceiptForStudent(receiptSuccessPopup.student, {
-                        receiptType: receiptSuccessPopup.receiptType,
-                        monthKey: receiptSuccessPopup.monthKey,
-                        overrides: {
-                          receiptType: receiptSuccessPopup.receiptType,
-                          totalFees: receiptSuccessPopup.totalFee,
-                          discount: receiptSuccessPopup.discount,
-                          paidAmount: receiptSuccessPopup.paidAmount,
-                          dueAmount: receiptSuccessPopup.dueAmount,
-                        },
-                      });
-                    }}
-                    className="w-full py-3 px-4 rounded-2xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[4px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
-                  >
-                    <MessageCircle className="w-4 h-4 fill-white" />
-                    <span>Send on WhatsApp</span>
-                  </a>
-                ) : (
+                const statusForStudent =
+                  autoWaStatus && autoWaStatus.studentId === receiptSuccessPopup.student.id
+                    ? autoWaStatus
+                    : null;
+
+                if (statusForStudent?.state === 'sending') {
+                  return (
+                    <div className="w-full py-3 px-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-xs font-bold flex items-center gap-2.5">
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-600 shrink-0" />
+                      <div className="min-w-0">
+                        <div>Sending automated WhatsApp utility confirmation...</div>
+                        <div className="text-[10.5px] font-mono text-sky-700 truncate">
+                          Template: {statusForStudent.templateName}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (statusForStudent?.state === 'sent') {
+                  return (
+                    <div className="w-full py-3 px-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-start gap-2.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0 flex-1">
+                        <div>Automated WhatsApp Utility Notice Sent</div>
+                        <div className="text-[10.5px] font-mono text-emerald-700 truncate mt-0.5">
+                          {statusForStudent.templateName} · +{statusForStudent.phone}
+                        </div>
+                        {statusForStudent.messageId && (
+                          <div className="text-[10px] font-mono text-emerald-600/90 truncate">
+                            Meta ID: {statusForStudent.messageId}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (statusForStudent?.state === 'failed') {
+                  return (
+                    <div className="w-full p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs space-y-2">
+                      <div className="flex items-start gap-2 font-bold">
+                        <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div>Automated WhatsApp Delivery Pending / Failed</div>
+                          {statusForStudent.error && (
+                            <div className="text-[10.5px] font-semibold text-rose-700 break-words mt-0.5">
+                              {statusForStudent.error}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      {statusForStudent.retryPayload && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const retry = statusForStudent.retryPayload;
+                            if (!retry) return;
+                            if (retry.mode === 'admission') {
+                              void runAutoAdmissionWhatsApp(retry.student);
+                            } else {
+                              void runAutoRenewalWhatsApp(
+                                retry.student,
+                                retry.paidAmount ?? receiptSuccessPopup.paidAmount,
+                                retry.validTill ?? receiptSuccessPopup.validTill
+                              );
+                            }
+                          }}
+                          className="w-full py-2 px-3 rounded-xl bg-[#1B4332] hover:bg-[#143326] text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Retry Automated WhatsApp Send</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
                   <button
                     type="button"
-                    onClick={() => handleMissingPhoneForWhatsApp(receiptSuccessPopup.student)}
-                    className="w-full py-3 px-4 rounded-2xl bg-[#25d366] hover:bg-[#1ebe5d] border-b-[4px] border-[#169c49] active:border-b-0 active:translate-y-[3px] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
+                    onClick={() => {
+                      if (receiptSuccessPopup.receiptType === 'Admission Receipt') {
+                        void runAutoAdmissionWhatsApp(receiptSuccessPopup.student);
+                      } else {
+                        void runAutoRenewalWhatsApp(
+                          receiptSuccessPopup.student,
+                          receiptSuccessPopup.paidAmount,
+                          receiptSuccessPopup.validTill
+                        );
+                      }
+                    }}
+                    className="w-full py-3 px-4 rounded-2xl bg-[#1B4332] hover:bg-[#143326] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
                   >
-                    <MessageCircle className="w-4 h-4 fill-white" />
-                    <span>Send on WhatsApp</span>
+                    <Send className="w-4 h-4" />
+                    <span>Trigger Automated WhatsApp Utility</span>
                   </button>
                 );
               })()}

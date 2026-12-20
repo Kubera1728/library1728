@@ -10,7 +10,6 @@ import {
   Search,
   KeyRound,
   Users,
-  UserPlus,
   CheckCircle2,
   AlertTriangle,
   RefreshCw,
@@ -29,15 +28,16 @@ import {
   HeartHandshake,
   Check,
   X,
-  Megaphone,
   Eye,
   QrCode,
   Download,
   Loader2,
   RotateCcw,
   Layers,
+  Clock,
+  UserX,
 } from 'lucide-react';
-import { BroadcastRequest, Library, LoginRecord, Student } from '../types/database';
+import { Library, LoginRecord, Student } from '../types/database';
 import {
   dataService,
   getSupabaseClient,
@@ -55,32 +55,24 @@ import {
 } from '../lib/qrAndPdf';
 import { buildCanonicalSeatLabels } from '../lib/masterQrPdfBuilder';
 import { normalizeSeatLabel } from '../lib/seatQrGenerator';
+import { getIstDateTimeParts } from '../lib/shiftTiming';
 import {
-  buildStudentJoiningMessage,
   buildStudentReminderMessage,
-  buildStudentRenewalMessage,
-  buildStudentThankYouMessage,
   calculateDaysRemaining,
   formatFriendlyDate,
   generatePhoneCallUrl,
-  generateWhatsAppBroadcastUrl,
   generateWhatsAppLibraryLicenseUrl,
   generateWhatsAppReminderUrl,
   generateWhatsAppThankYouUrl,
   generateWhatsAppToPhoneUrl,
   generateWhatsAppWelcomeUrl,
+  getIstCalendarDaysRemaining,
   getStudentExitDate,
   getStudentJoinedDate,
-  getStudentRenewedDate,
   getWhatsAppLinkProps,
-  isExitAlertDismissed,
-  isExitAlertSent,
+  isDueForMorningRenewalOutreach,
   isExpiringAlertDismissed,
   isExpiringAlertSent,
-  isJoinAlertDismissed,
-  isJoinAlertSent,
-  isRenewAlertDismissed,
-  isRenewAlertSent,
   isStudentExited,
   playSound,
   fireDuolingoConfetti,
@@ -105,10 +97,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [logins, setLogins] = useState<LoginRecord[]>([]);
   const [allStudents, setAllStudents] = useState<Student[]>([]);
-  const [broadcastRequests, setBroadcastRequests] = useState<BroadcastRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
-  const [alertView, setAlertView] = useState<'broadcasts' | 'exited' | 'licenses'>('broadcasts');
+  const [alertView, setAlertView] = useState<'renewals' | 'licenses'>('renewals');
 
   // Filter & Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -120,13 +111,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [libPage, setLibPage] = useState(0);
   const [codePage, setCodePage] = useState(0);
   const [alertPage, setAlertPage] = useState(0);
-  const [exitedAlertPage, setExitedAlertPage] = useState(0);
-  const [broadcastPage, setBroadcastPage] = useState(0);
-  const [studentAlertFilter, setStudentAlertFilter] = useState<
-    'joining' | 'renewed' | 'expiring' | 'exited'
-  >('joining');
+  const [renewalAlertPage, setRenewalAlertPage] = useState(0);
   const [studentAlertSearch, setStudentAlertSearch] = useState('');
-  const hasManuallyPickedAlertGroupRef = useRef(false);
   const [sentLicenseIds, setSentLicenseIds] = useState<string[]>([]);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false
@@ -142,20 +128,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteLib, setConfirmDeleteLib] = useState<{ id: string; name: string } | null>(null);
   const [confirmDeleteCode, setConfirmDeleteCode] = useState<string | null>(null);
-  const [selectedBroadcastModal, setSelectedBroadcastModal] = useState<BroadcastRequest | null>(null);
+  const [confirmExpireStudent, setConfirmExpireStudent] = useState<{
+    student: Student;
+    libraryName: string;
+  } | null>(null);
+  const [expiringStudent, setExpiringStudent] = useState(false);
+  const [expireStudentError, setExpireStudentError] = useState<string | null>(null);
   const [selectedStudentAlertModal, setSelectedStudentAlertModal] = useState<{
-    alert: StudentLifecycleAlert;
+    alert: RenewalAlert;
     badgeText: string;
     badgeClass: string;
     defaultMessage: string;
   } | null>(null);
   const [editStudentAlertText, setEditStudentAlertText] = useState('');
-  const [selectedBroadcastLibraryId, setSelectedBroadcastLibraryId] = useState<string | null>(null);
-  const [selectedBroadcastLibraryName, setSelectedBroadcastLibraryName] = useState<string>('');
-  const adminChatBottomRef = useRef<HTMLDivElement | null>(null);
-  const [editBroadcastText, setEditBroadcastText] = useState('');
-  const [savingBroadcastEdit, setSavingBroadcastEdit] = useState(false);
-  const [broadcastEditSaved, setBroadcastEditSaved] = useState(false);
 
   // Action Modals & Dedicated Library Page States
   const [showAddLibraryModal, setShowAddLibraryModal] = useState(false);
@@ -353,21 +338,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLibraries([]);
         setLogins([]);
         setAllStudents([]);
-        setBroadcastRequests([]);
         return;
       }
 
-      const [libsRes, logsRes, studsRes, bcastsRes] = await Promise.allSettled([
+      const [libsRes, logsRes, studsRes] = await Promise.allSettled([
         dataService.getAllLibraries(),
         dataService.getAllLogins(),
         dataService.getAllStudents(),
-        dataService.getBroadcastRequests(),
       ]);
 
       if (libsRes.status === 'fulfilled') setLibraries(libsRes.value);
       if (logsRes.status === 'fulfilled') setLogins(logsRes.value);
       if (studsRes.status === 'fulfilled') setAllStudents(studsRes.value);
-      if (bcastsRes.status === 'fulfilled') setBroadcastRequests(bcastsRes.value);
 
       const loadErrors: string[] = [];
       if (libsRes.status === 'rejected') {
@@ -382,10 +364,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         console.error('[AdminDashboard] Failed to fetch students:', studsRes.reason);
         loadErrors.push(`Students: ${studsRes.reason?.message || 'Failed to load'}`);
       }
-      if (bcastsRes.status === 'rejected') {
-        console.error('[AdminDashboard] Failed to fetch broadcast_requests:', bcastsRes.reason);
-        loadErrors.push(`Broadcasts: ${bcastsRes.reason?.message || 'Failed to load'}`);
-      }
 
       if (loadErrors.length > 0) {
         setActionError(`Supabase query error: ${loadErrors.join(' · ')}`);
@@ -394,7 +372,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           libraries: libsRes.status === 'fulfilled' ? libsRes.value.length : 0,
           logins: logsRes.status === 'fulfilled' ? logsRes.value.length : 0,
           students: studsRes.status === 'fulfilled' ? studsRes.value.length : 0,
-          broadcasts: bcastsRes.status === 'fulfilled' ? bcastsRes.value.length : 0,
         });
       }
 
@@ -407,23 +384,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const syncBroadcastQueueSilently = async () => {
+  const syncAdminDataSilently = async () => {
     if (!isSupabaseConfigured() || !getSupabaseClient()) return;
     try {
-      const [libsRes, bcastsRes, studsRes, logsRes] = await Promise.allSettled([
+      const [libsRes, studsRes, logsRes] = await Promise.allSettled([
         dataService.getAllLibraries(),
-        dataService.getBroadcastRequests(),
         dataService.getAllStudents(),
         dataService.getAllLogins(),
       ]);
       if (libsRes.status === 'fulfilled') setLibraries(libsRes.value);
-      if (bcastsRes.status === 'fulfilled') {
-        const bcasts = bcastsRes.value;
-        setBroadcastRequests(bcasts);
-        setSelectedBroadcastModal((prev) =>
-          prev && !bcasts.some((item) => item.id === prev.id) ? null : prev
-        );
-      }
       if (studsRes.status === 'fulfilled') setAllStudents(studsRes.value);
       if (logsRes.status === 'fulfilled') setLogins(logsRes.value);
     } catch (err) {
@@ -441,12 +410,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!active) return;
       unsubscribeLibraries = dataService.subscribeToLibraryUpdates({
         onUpdate: () => {
-          void syncBroadcastQueueSilently();
+          void syncAdminDataSilently();
         },
       });
       unsubscribeStudents = dataService.subscribeToStudentUpdates({
         onUpdate: () => {
-          void syncBroadcastQueueSilently();
+          void syncAdminDataSilently();
         },
       });
     };
@@ -460,20 +429,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, []);
 
-  // Keep Master Admin broadcast queue synced live so owner-deleted or expired requests vanish immediately
+  // Keep renewal & license alerts synced on tab focus / storage changes
   useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      void syncBroadcastQueueSilently();
-    }, 5000);
-
     const onSyncEvent = () => {
-      void syncBroadcastQueueSilently();
+      void syncAdminDataSilently();
     };
 
     window.addEventListener('storage', onSyncEvent);
     window.addEventListener('focus', onSyncEvent);
     return () => {
-      window.clearInterval(intervalId);
       window.removeEventListener('storage', onSyncEvent);
       window.removeEventListener('focus', onSyncEvent);
     };
@@ -493,17 +457,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [libStudentSearch, libStudentFilter]);
 
   useEffect(() => {
-    setExitedAlertPage(0);
-  }, [studentAlertFilter, studentAlertSearch]);
+    setRenewalAlertPage(0);
+  }, [studentAlertSearch]);
 
   const handleSwitchTab = (tab: AdminTab) => {
     if (selectedLibrary) {
       playSound('pop');
       setSelectedLibrary(null);
       setSelectedLibStudentDetail(null);
-    }
-    if (selectedBroadcastLibraryId) {
-      setSelectedBroadcastLibraryId(null);
     }
     if (tab !== activeTab) {
       playSound('pop');
@@ -745,80 +706,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleClearExitedStudentAlert = async (student: Student, isThankYou = false) => {
+  const handleConfirmExpireStudent = async () => {
+    if (!confirmExpireStudent || expiringStudent) return;
+    setExpiringStudent(true);
+    setExpireStudentError(null);
     try {
-      // Optimistically remove the notification card from active alerts & library view immediately
-      setAllStudents((prev) => prev.filter((s) => s.id !== student.id));
-      setSelectedLibStudents((prev) => prev.filter((s) => s.id !== student.id));
-      playSound(isThankYou ? 'success' : 'pop');
-      // Permanently clean up archived exited student record and login code from DB
-      await dataService.deleteStudent(student.id);
-      setLogins((prev) => prev.filter((l) => l.reference_id !== student.id));
-    } catch (err: any) {
-      setActionError(`Error clearing exited student alert: ${err.message}`);
-    }
-  };
-
-  const openBroadcastModal = (req: BroadcastRequest) => {
-    playSound('pop');
-    setEditBroadcastText(req.message);
-    setBroadcastEditSaved(false);
-    setSelectedBroadcastModal(req);
-  };
-
-  const handleSaveBroadcastEdit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!selectedBroadcastModal) return;
-    const trimmed = editBroadcastText.trim();
-    if (!trimmed) return;
-    setSavingBroadcastEdit(true);
-    try {
-      setBroadcastRequests((prev) =>
-        prev.map((item) =>
-          item.id === selectedBroadcastModal.id ? { ...item, message: trimmed } : item
-        )
-      );
-      setSelectedBroadcastModal((prev) => (prev ? { ...prev, message: trimmed } : null));
-      await dataService.updateBroadcastMessage(selectedBroadcastModal.id, trimmed);
-      playSound('success');
-      setBroadcastEditSaved(true);
-    } catch (err: any) {
-      setActionError(`Error updating broadcast message: ${err.message}`);
-    } finally {
-      setSavingBroadcastEdit(false);
-    }
-  };
-
-  const handleMarkBroadcastSent = async (req: BroadcastRequest, overrideMessage?: string) => {
-    try {
-      const finalMessage = overrideMessage?.trim();
-      if (finalMessage && finalMessage !== req.message) {
-        await dataService.updateBroadcastMessage(req.id, finalMessage);
-      }
-      // Keep the message visible in the queue with 'sent' status so admin can Send Again or manually Clear
-      setBroadcastRequests((prev) =>
-        prev.map((item) =>
-          item.id === req.id
-            ? { ...item, status: 'sent', message: finalMessage || item.message }
-            : item
-        )
-      );
-      playSound('success');
-      await dataService.updateBroadcastStatus(req.id, 'sent');
-    } catch (err: any) {
-      setActionError(`Error updating broadcast status: ${err.message}`);
-    }
-  };
-
-  const handleDeleteBroadcastRequest = async (id: string) => {
-    try {
-      setBroadcastRequests((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, status: 'archived' } : item))
-      );
+      const target = confirmExpireStudent.student;
+      const exitedStudent = await dataService.exitStudent(target);
+      setAllStudents((prev) => prev.map((s) => (s.id === target.id ? exitedStudent : s)));
+      setSelectedLibStudents((prev) => prev.map((s) => (s.id === target.id ? exitedStudent : s)));
       playSound('pop');
-      await dataService.updateBroadcastStatus(id, 'archived');
+      setConfirmExpireStudent(null);
+      await loadData();
     } catch (err: any) {
-      setActionError(`Error removing broadcast request: ${err.message}`);
+      setExpireStudentError(
+        err?.message || 'Could not expire subscription right now. Please try again.'
+      );
+    } finally {
+      setExpiringStudent(false);
     }
   };
 
@@ -904,15 +809,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     safeAlertPage * ALERTS_PER_PAGE + ALERTS_PER_PAGE
   );
 
-  // Unified Student Lifecycle Alerts: New Joining, Renewal, Upcoming Expiry (2 Days Left), and Exited
-  type StudentLifecycleType = 'joining' | 'renewed' | 'expiring' | 'exited';
-  interface StudentLifecycleAlert {
+  // Single Manual Queue: Subscription Renewals / Expiring Today
+  // Uses 12:00 AM (midnight) IST day boundary so morning outreach can be sent before 7:00 AM.
+  interface RenewalAlert {
     key: string;
-    type: StudentLifecycleType;
     student: Student;
     libraryName: string;
     daysLeft: number;
-    triggerDate: string | null;
   }
 
   const getStudentCodeForAlert = (student: Pick<Student, 'id' | 'student_pin'>) => {
@@ -924,111 +827,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return loginPin;
   };
 
-  const isRecentStudentRecord = (st: Student) => {
-    const refDate = getStudentJoinedDate(st) || st.created_at || st.subscription_start;
-    if (!refDate) return false;
-    const diffDays = (Date.now() - new Date(refDate).getTime()) / (1000 * 60 * 60 * 24);
-    return diffDays >= -1 && diffDays <= 7;
-  };
-
+  const todayIstDateKey = getIstDateTimeParts().dateKey;
   const libraryNameById = new Map(libraries.map((l) => [l.id, l.name]));
-  const studentLifecycleAlerts: StudentLifecycleAlert[] = [];
+  const renewalAlerts: RenewalAlert[] = [];
+
   for (const st of allStudents) {
-    const libName = libraryNameById.get(st.library_id) || 'Study Library';
+    if (isStudentExited(st)) continue;
+    if (!isDueForMorningRenewalOutreach(st.subscription_end)) continue;
+    if (isExpiringAlertDismissed(st)) continue;
 
-    if (isStudentExited(st)) {
-      if (!isExitAlertDismissed(st)) {
-        studentLifecycleAlerts.push({
-          key: `exited_${st.id}`,
-          type: 'exited',
-          student: st,
-          libraryName: libName,
-          daysLeft: calculateDaysRemaining(st.subscription_end),
-          triggerDate: getStudentExitDate(st),
-        });
-      }
-      continue;
-    }
-
-    const daysLeft = calculateDaysRemaining(st.subscription_end);
-    if (daysLeft >= 0 && daysLeft <= 2 && !isExpiringAlertDismissed(st)) {
-      studentLifecycleAlerts.push({
-        key: `expiring_${st.id}`,
-        type: 'expiring',
-        student: st,
-        libraryName: libName,
-        daysLeft,
-        triggerDate: st.subscription_end,
-      });
-    }
-
-    const renewedDate = getStudentRenewedDate(st);
-    if (renewedDate && !isRenewAlertDismissed(st)) {
-      studentLifecycleAlerts.push({
-        key: `renewed_${st.id}`,
-        type: 'renewed',
-        student: st,
-        libraryName: libName,
-        daysLeft,
-        triggerDate: renewedDate,
-      });
-    }
-
-    // Always generate a New Joining welcome alert for newly entered students (even if migrating with past start date or immediate expiry/renewal)
-    const joinedDate = getStudentJoinedDate(st);
-    if ((joinedDate || (isRecentStudentRecord(st) && !renewedDate)) && !isJoinAlertDismissed(st)) {
-      studentLifecycleAlerts.push({
-        key: `joining_${st.id}`,
-        type: 'joining',
-        student: st,
-        libraryName: libName,
-        daysLeft,
-        triggerDate: joinedDate || (st.created_at ? st.created_at.split('T')[0] : st.subscription_start),
-      });
-    }
+    const daysLeft = getIstCalendarDaysRemaining(st.subscription_end) ?? 0;
+    renewalAlerts.push({
+      key: `renewal_${st.id}`,
+      student: st,
+      libraryName: libraryNameById.get(st.library_id) || 'Study Library',
+      daysLeft,
+    });
   }
 
-  const lifecycleOrder: Record<StudentLifecycleType, number> = {
-    expiring: 0,
-    exited: 1,
-    renewed: 2,
-    joining: 3,
-  };
-  studentLifecycleAlerts.sort((a, b) => {
-    if (a.type !== b.type) return lifecycleOrder[a.type] - lifecycleOrder[b.type];
-    if (a.type === 'expiring') return a.daysLeft - b.daysLeft;
-    const dateDiff = (b.triggerDate || '').localeCompare(a.triggerDate || '');
-    if (dateDiff !== 0) return dateDiff;
+  // Overdue first (most overdue at top), then Expiring Today, then library / seat / name
+  renewalAlerts.sort((a, b) => {
+    if (a.daysLeft !== b.daysLeft) return a.daysLeft - b.daysLeft;
+    const libDiff = a.libraryName.localeCompare(b.libraryName);
+    if (libDiff !== 0) return libDiff;
     return (a.student.name || '').localeCompare(b.student.name || '');
   });
 
-  const studentAlertCounts = {
-    joining: studentLifecycleAlerts.filter((a) => a.type === 'joining').length,
-    renewed: studentLifecycleAlerts.filter((a) => a.type === 'renewed').length,
-    expiring: studentLifecycleAlerts.filter((a) => a.type === 'expiring').length,
-    exited: studentLifecycleAlerts.filter((a) => a.type === 'exited').length,
-  };
-
-  useEffect(() => {
-    if (hasManuallyPickedAlertGroupRef.current) return;
-    if (studentAlertCounts[studentAlertFilter] > 0) return;
-    const firstNonEmpty = (['joining', 'renewed', 'expiring', 'exited'] as const).find(
-      (group) => studentAlertCounts[group] > 0
-    );
-    if (firstNonEmpty && firstNonEmpty !== studentAlertFilter) {
-      setStudentAlertFilter(firstNonEmpty);
-    }
-  }, [
-    studentAlertCounts.joining,
-    studentAlertCounts.renewed,
-    studentAlertCounts.expiring,
-    studentAlertCounts.exited,
-    studentAlertFilter,
-  ]);
-
   const studentAlertQuery = studentAlertSearch.trim().toLowerCase();
-  const filteredStudentAlerts = studentLifecycleAlerts.filter((a) => {
-    if (a.type !== studentAlertFilter) return false;
+  const filteredRenewalAlerts = renewalAlerts.filter((a) => {
     if (!studentAlertQuery) return true;
     return (
       (a.student.name || '').toLowerCase().includes(studentAlertQuery) ||
@@ -1039,36 +865,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   });
 
-  const exitedAlertStudents = allStudents.filter(
-    (s) => isStudentExited(s) && !isExitAlertDismissed(s)
-  );
-
-  const isStudentAlertSent = (alert: StudentLifecycleAlert): boolean => {
-    if (alert.type === 'exited') return isExitAlertSent(alert.student);
-    if (alert.type === 'joining') return isJoinAlertSent(alert.student);
-    if (alert.type === 'renewed') return isRenewAlertSent(alert.student);
-    return isExpiringAlertSent(alert.student);
-  };
-
-  // Mark a student alert as sent via WhatsApp WITHOUT removing it from the queue (persists *_SENT tag in Supabase)
-  const handleMarkStudentAlertSent = async (alert: StudentLifecycleAlert) => {
-    const tag =
-      alert.type === 'exited'
-        ? 'EXIT_SENT'
-        : alert.type === 'joining'
-        ? 'JOIN_SENT'
-        : alert.type === 'renewed'
-        ? 'RENEW_SENT'
-        : `EXPIRING_SENT:${alert.student.subscription_end}`;
-
+  // Mark a renewal reminder as sent via manual WhatsApp (persists [EXPIRING_SENT:<date>] in Supabase)
+  const handleMarkRenewalAlertSent = async (alert: RenewalAlert) => {
+    const tag = `EXPIRING_SENT:${alert.student.subscription_end}`;
     const token = `[${tag}]`;
-    let nextNotes = alert.student.notes || '';
-    if (tag.startsWith('EXPIRING_SENT:')) {
-      nextNotes = nextNotes.replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '').trim();
-    }
-    if (!nextNotes.includes(token)) {
-      nextNotes = nextNotes ? `${nextNotes} ${token}` : token;
-    }
+    let nextNotes = (alert.student.notes || '')
+      .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
+      .trim();
+    nextNotes = nextNotes ? `${nextNotes} ${token}` : token;
 
     setAllStudents((prev) =>
       prev.map((s) => (s.id === alert.student.id ? { ...s, notes: nextNotes } : s))
@@ -1078,27 +882,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       await dataService.markStudentAlertTag(alert.student, tag);
     } catch (err: any) {
-      setActionError(`Error updating alert status: ${err.message}`);
+      setActionError(`Error updating renewal alert status: ${err.message}`);
     }
   };
 
-  // Explicitly clear / dismiss a student alert only when the manual Clear button is clicked
-  const handleAcknowledgeStudentLifecycleAlert = async (
-    alert: StudentLifecycleAlert,
-    sentWhatsApp = false
-  ) => {
-    if (alert.type === 'exited') {
-      await handleClearExitedStudentAlert(alert.student, sentWhatsApp);
-      return;
-    }
-
-    const tag =
-      alert.type === 'joining'
-        ? 'JOIN_ACK'
-        : alert.type === 'renewed'
-        ? 'RENEW_ACK'
-        : `EXPIRING_ACK:${alert.student.subscription_end}`;
-
+  // Mark done / dismiss from the morning queue without deleting the student record
+  const handleAcknowledgeRenewalAlert = async (alert: RenewalAlert) => {
+    const tag = `EXPIRING_ACK:${alert.student.subscription_end}`;
     const token = `[${tag}]`;
     const optimisticNotes = (alert.student.notes || '').includes(token)
       ? alert.student.notes || ''
@@ -1109,91 +899,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setAllStudents((prev) =>
       prev.map((s) => (s.id === alert.student.id ? { ...s, notes: optimisticNotes } : s))
     );
-    playSound(sentWhatsApp ? 'success' : 'pop');
+    playSound('pop');
 
     try {
       await dataService.markStudentAlertTag(alert.student, tag);
     } catch (err: any) {
-      setActionError(`Error updating alert status: ${err.message}`);
+      setActionError(`Error updating renewal alert status: ${err.message}`);
     }
   };
 
-  const EXITED_ALERTS_PER_PAGE = isDesktop ? 7 : 5;
-  const totalExitedAlertPages = Math.max(1, Math.ceil(filteredStudentAlerts.length / EXITED_ALERTS_PER_PAGE));
-  const safeExitedAlertPage = Math.min(exitedAlertPage, totalExitedAlertPages - 1);
-  const visibleStudentAlerts = filteredStudentAlerts.slice(
-    safeExitedAlertPage * EXITED_ALERTS_PER_PAGE,
-    safeExitedAlertPage * EXITED_ALERTS_PER_PAGE + EXITED_ALERTS_PER_PAGE
+  const RENEWAL_ALERTS_PER_PAGE = isDesktop ? 7 : 5;
+  const totalRenewalAlertPages = Math.max(1, Math.ceil(filteredRenewalAlerts.length / RENEWAL_ALERTS_PER_PAGE));
+  const safeRenewalAlertPage = Math.min(renewalAlertPage, totalRenewalAlertPages - 1);
+  const visibleRenewalAlerts = filteredRenewalAlerts.slice(
+    safeRenewalAlertPage * RENEWAL_ALERTS_PER_PAGE,
+    safeRenewalAlertPage * RENEWAL_ALERTS_PER_PAGE + RENEWAL_ALERTS_PER_PAGE
   );
 
-  // Active Owner Broadcast Requests grouped by Library (keeps both 'pending' and 'sent' until manually cleared)
-  const activeQueueBroadcasts = broadcastRequests.filter(
-    (b) => b.status === 'pending' || b.status === 'sent'
-  );
-  const pendingBroadcastsCount = activeQueueBroadcasts.length;
-
-  interface BroadcastLibraryThread {
-    library_id: string;
-    library_name: string;
-    messages: BroadcastRequest[];
-    unreadCount: number;
-    latestMessage: BroadcastRequest;
-  }
-
-  const broadcastThreadsMap = new Map<string, BroadcastRequest[]>();
-  for (const req of activeQueueBroadcasts) {
-    const list = broadcastThreadsMap.get(req.library_id) || [];
-    list.push(req);
-    broadcastThreadsMap.set(req.library_id, list);
-  }
-
-  const broadcastThreads: BroadcastLibraryThread[] = Array.from(broadcastThreadsMap.entries())
-    .map(([libId, msgs]) => {
-      const sortedChrono = [...msgs].sort(
-        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-      );
-      const latestMessage = sortedChrono[sortedChrono.length - 1];
-      const matchedLibName =
-        libraries.find((l) => l.id === libId)?.name || latestMessage.library_name || 'Study Library';
-      return {
-        library_id: libId,
-        library_name: matchedLibName,
-        messages: sortedChrono,
-        unreadCount: sortedChrono.filter((m) => m.status === 'pending').length,
-        latestMessage,
-      };
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.latestMessage.created_at).getTime() -
-        new Date(a.latestMessage.created_at).getTime()
-    );
-
-  const BROADCASTS_PER_PAGE = isDesktop ? 7 : 5;
-  const totalBroadcastPages = Math.max(1, Math.ceil(broadcastThreads.length / BROADCASTS_PER_PAGE));
-  const safeBroadcastPage = Math.min(broadcastPage, totalBroadcastPages - 1);
-  const visibleBroadcastThreads = broadcastThreads.slice(
-    safeBroadcastPage * BROADCASTS_PER_PAGE,
-    safeBroadcastPage * BROADCASTS_PER_PAGE + BROADCASTS_PER_PAGE
-  );
-
-  const activeLibraryThread = selectedBroadcastLibraryId
-    ? broadcastThreads.find((t) => t.library_id === selectedBroadcastLibraryId) || null
-    : null;
-  const activeThreadMessages = activeLibraryThread?.messages || [];
-  const activeThreadLibraryName =
-    activeLibraryThread?.library_name ||
-    libraries.find((l) => l.id === selectedBroadcastLibraryId)?.name ||
-    selectedBroadcastLibraryName ||
-    'Study Library';
-
-  useEffect(() => {
-    if (activeTab === 'alerts' && alertView === 'broadcasts' && selectedBroadcastLibraryId) {
-      adminChatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [activeTab, alertView, selectedBroadcastLibraryId, activeThreadMessages.length]);
-
-  const totalAlertsCount = pendingBroadcastsCount + studentLifecycleAlerts.length + attentionLibraries.length;
+  const totalAlertsCount = renewalAlerts.length + attentionLibraries.length;
 
   // Helpers & Pagination for Dedicated Library Management Page
   const getStudentAccessCode = (studentId: string) => {
@@ -1393,13 +1116,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setAlertView(
-                      pendingBroadcastsCount > 0
-                        ? 'broadcasts'
-                        : studentLifecycleAlerts.length > 0
-                        ? 'exited'
-                        : 'licenses'
-                    );
+                    setAlertView(renewalAlerts.length > 0 ? 'renewals' : 'licenses');
                     handleSwitchTab('alerts');
                   }}
                   className={`p-3.5 sm:p-4 duo-card text-left cursor-pointer transition-colors flex flex-col justify-between ${
@@ -1408,7 +1125,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   <div className="flex items-center justify-between w-full">
                     <span className="text-[10px] font-black uppercase tracking-wider text-amber-700">
-                      Alerts &amp; Queue
+                      Alerts &amp; Renewals
                     </span>
                     <Bell className="w-4 h-4 text-amber-600" />
                   </div>
@@ -1416,12 +1133,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {totalAlertsCount}
                   </div>
                   <span className="text-[11px] font-bold text-amber-700 truncate">
-                    {pendingBroadcastsCount > 0
-                      ? `${pendingBroadcastsCount} broadcast · ${studentLifecycleAlerts.length} student`
-                      : studentLifecycleAlerts.length > 0
-                      ? `${studentLifecycleAlerts.length} student · ${attentionLibraries.length} license`
+                    {renewalAlerts.length > 0
+                      ? `${renewalAlerts.length} renewal${renewalAlerts.length === 1 ? '' : 's'} · ${attentionLibraries.length} license`
                       : attentionLibraries.length > 0
-                      ? `${attentionLibraries.length} license alerts`
+                      ? `${attentionLibraries.length} license alert${attentionLibraries.length === 1 ? '' : 's'}`
                       : 'All clear'}
                   </span>
                 </button>
@@ -1429,53 +1144,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {/* Bottom Sync / Quick Actions Panel (Fills remaining height cleanly) */}
               <div className="flex-1 min-h-0 bg-white p-4 sm:p-6 duo-card flex flex-col justify-between gap-2.5">
-                {pendingBroadcastsCount > 0 && (
+                {renewalAlerts.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setAlertView('broadcasts');
-                      handleSwitchTab('alerts');
-                    }}
-                    className="p-2.5 sm:p-3 rounded-2xl bg-emerald-50 border-2 border-emerald-200 hover:border-emerald-400 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors shrink-0"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-[#58cc02] text-white flex items-center justify-center shrink-0">
-                        <Megaphone className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-black text-emerald-950 truncate">
-                          {pendingBroadcastsCount} Broadcast Request{pendingBroadcastsCount > 1 ? 's' : ''}
-                        </div>
-                        <div className="text-[10px] font-bold text-emerald-800 truncate">
-                          Tap to send via WhatsApp to library broadcast list
-                        </div>
-                      </div>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-xl text-[10px] font-black duo-btn-green shrink-0 uppercase">
-                      Send
-                    </span>
-                  </button>
-                )}
-
-                {studentLifecycleAlerts.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAlertView('exited');
+                      setAlertView('renewals');
                       handleSwitchTab('alerts');
                     }}
                     className="p-2.5 sm:p-3 rounded-2xl bg-amber-50 border-2 border-amber-200 hover:border-amber-400 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors shrink-0"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className="w-8 h-8 rounded-xl bg-[#ff9600] text-white flex items-center justify-center shrink-0">
-                        <HeartHandshake className="w-4 h-4" />
+                        <Clock className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
                         <div className="text-xs font-black text-amber-950 truncate">
-                          {studentLifecycleAlerts.length} Student Alert{studentLifecycleAlerts.length > 1 ? 's' : ''}
+                          {renewalAlerts.length} Renewal{renewalAlerts.length > 1 ? 's' : ''} Due Today
                         </div>
                         <div className="text-[10px] font-bold text-amber-800 truncate">
-                          Joining, renewals, 2d expiry &amp; exit WhatsApp triggers ready
+                          Manual WhatsApp outreach queue (from 12:00 AM IST)
                         </div>
                       </div>
                     </div>
@@ -2179,847 +1866,309 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 3: ALERTS, BROADCAST QUEUE & NOTIFICATIONS PANEL */}
+        {/* TAB 3: ALERTS & RENEWALS PANEL (MANUAL WORKFLOW ONLY) */}
         {activeTab === 'alerts' && (
           <div className="flex-1 min-h-0 flex flex-col justify-between gap-2.5">
-            {/* Hide top segment header when inside a dedicated Library WhatsApp Chat Window */}
-            {!(alertView === 'broadcasts' && selectedBroadcastLibraryId) && (
-              <div className="bg-white p-3 duo-card flex flex-col gap-2 shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-[#ff9600]/15 text-[#e08500] flex items-center justify-center shrink-0">
-                      <Bell className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
-                        Broadcasts &amp; Alerts ({totalAlertsCount})
-                      </h2>
-                      <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate">
-                        Select a library chat to forward WhatsApp notices, or manage alerts
-                      </p>
-                    </div>
+            <div className="bg-white p-3 duo-card flex flex-col gap-2 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#ff9600]/15 text-[#e08500] flex items-center justify-center shrink-0">
+                    <Bell className="w-4 h-4" />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      loadData();
-                      playSound('pop');
-                    }}
-                    className="p-2 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0 min-h-[36px] min-w-[36px] flex items-center justify-center"
-                    title="Refresh Alerts"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                  </button>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
+                      Alerts &amp; Renewals ({totalAlertsCount})
+                    </h2>
+                    <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate">
+                      Manual WhatsApp outreach from 12:00 AM IST &amp; license expiry tracking
+                    </p>
+                  </div>
                 </div>
-
-                <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAlertView('broadcasts');
-                      setSelectedBroadcastLibraryId(null);
-                    }}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-black transition-all cursor-pointer truncate ${
-                      alertView === 'broadcasts'
-                        ? 'bg-white text-[#46a302] shadow-xs'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    Broadcasts ({pendingBroadcastsCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAlertView('exited');
-                      setSelectedBroadcastLibraryId(null);
-                    }}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-black transition-all cursor-pointer truncate ${
-                      alertView === 'exited'
-                        ? 'bg-white text-[#e08500] shadow-xs'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    Students ({studentLifecycleAlerts.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAlertView('licenses');
-                      setSelectedBroadcastLibraryId(null);
-                    }}
-                    className={`py-1.5 px-1 rounded-lg text-[10px] sm:text-[11px] font-black transition-all cursor-pointer truncate ${
-                      alertView === 'licenses'
-                        ? 'bg-white text-[#3c3c3c] shadow-xs'
-                        : 'text-slate-500 hover:text-slate-800'
-                    }`}
-                  >
-                    Licenses ({attentionLibraries.length})
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadData();
+                    playSound('pop');
+                  }}
+                  className="p-2 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0 min-h-[36px] min-w-[36px] flex items-center justify-center"
+                  title="Refresh Alerts"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                </button>
               </div>
-            )}
 
-            {/* Dedicated Broadcasts Section: Library-Wise WhatsApp Inbox OR Isolated Library Chat Window */}
-            {alertView === 'broadcasts' && (
-              selectedBroadcastLibraryId ? (
-                /* WHATSAPP-STYLE DEDICATED CHAT WINDOW FOR SELECTED LIBRARY */
-                <div className="flex-1 min-h-0 flex flex-col rounded-2xl overflow-hidden border-2 border-[#d1d7db] shadow-xs bg-[#efeae2]">
-                  {/* Dark Green WhatsApp Chat Header */}
-                  <div className="bg-[#075e54] text-white px-3 py-2.5 flex items-center justify-between gap-2 shrink-0 shadow-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setSelectedBroadcastLibraryId(null);
-                        }}
-                        className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                        title="Back to Library Inbox"
-                        aria-label="Back to Library Inbox"
-                      >
-                        <ChevronLeft className="w-5 h-5" />
-                      </button>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setAlertView('renewals')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer truncate ${
+                    alertView === 'renewals'
+                      ? 'bg-white text-[#e08500] shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Students ({renewalAlerts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAlertView('licenses')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer truncate ${
+                    alertView === 'licenses'
+                      ? 'bg-white text-[#3c3c3c] shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Licenses ({attentionLibraries.length})
+                </button>
+              </div>
+            </div>
 
-                      <div className="w-9 h-9 rounded-full bg-[#25d366] text-white flex items-center justify-center font-black text-xs shrink-0 shadow-2xs uppercase">
-                        {activeThreadLibraryName
-                          .split(/\s+/)
-                          .filter(Boolean)
-                          .slice(0, 2)
-                          .map((w) => w[0])
-                          .join('') || 'SL'}
-                      </div>
-
+            {/* Single Manual List: Subscription Renewals / Expiring Today (Midnight IST Day Boundary) */}
+            {alertView === 'renewals' && (
+              <>
+                <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
+                  <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
                       <div className="min-w-0">
-                        <h3 className="font-display text-sm sm:text-base font-black text-white truncate leading-tight">
-                          {activeThreadLibraryName}
-                        </h3>
-                        <p className="text-[10px] sm:text-[11px] font-semibold text-emerald-100/90 truncate leading-tight mt-0.5">
-                          {activeThreadMessages.length > 0
-                            ? `${activeThreadMessages.length} active notice${
-                                activeThreadMessages.length === 1 ? '' : 's'
-                              } in queue`
-                            : 'All broadcast notices cleared'}
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        void syncBroadcastQueueSilently();
-                      }}
-                      className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                      title="Refresh Library Chat"
-                      aria-label="Refresh Library Chat"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-                    </button>
-                  </div>
-
-                  {/* Scrollable Chat-Bubble History for This Specific Library */}
-                  <div className="flex-1 min-h-0 overflow-y-auto px-3 pt-3 pb-4 space-y-3 scroll-smooth">
-                    <div className="flex justify-center">
-                      <div className="bg-[#fff3c4] text-[#54461d] text-[10px] sm:text-[11px] font-semibold px-3 py-1.5 rounded-xl max-w-sm text-center shadow-2xs border border-amber-200/70">
-                        Sent messages stay in <strong>{activeThreadLibraryName}</strong> so you can <strong>Send Again</strong> anytime. Tap <strong>Clear (×)</strong> once delivered.
-                      </div>
-                    </div>
-
-                    {activeThreadMessages.length === 0 ? (
-                      <div className="py-10 flex flex-col items-center justify-center text-center">
-                        <div className="w-12 h-12 rounded-full bg-white/95 text-[#25d366] flex items-center justify-center shadow-xs mb-2.5">
-                          <CheckCircle2 className="w-7 h-7" />
+                        <div className="text-xs font-black text-[#3c3c3c] truncate">
+                          Subscription Renewals / Expiring Today
                         </div>
-                        <p className="font-display text-sm font-black text-slate-800">
-                          All Caught Up for {activeThreadLibraryName}!
+                        <div className="text-[10px] font-bold text-slate-500 flex items-center gap-1.5 flex-wrap tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-amber-700">
+                            <Clock className="w-3 h-3" />
+                            <span>From 12:00 AM IST ({formatFriendlyDate(todayIstDateKey)})</span>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{filteredRenewalAlerts.length} due</span>
+                        </div>
+                      </div>
+
+                      {renewalAlerts.length > 0 && (
+                        <div className="relative w-full sm:w-56 shrink-0">
+                          <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={studentAlertSearch}
+                            onChange={(e) => setStudentAlertSearch(e.target.value)}
+                            placeholder="Search student, library, seat..."
+                            aria-label="Search expiring subscriptions"
+                            className="w-full pl-7 pr-7 py-1.5 rounded-lg border border-slate-200 bg-white focus:border-[#1cb0f6] focus:outline-hidden text-[11px] font-bold text-slate-700"
+                          />
+                          {studentAlertSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setStudentAlertSearch('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                              aria-label="Clear search"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {filteredRenewalAlerts.length === 0 ? (
+                      <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
+                        <CheckCircle2 className="w-10 h-10 text-[#58cc02] mb-2" />
+                        <h3 className="font-display text-base font-black text-[#3c3c3c]">
+                          {studentAlertQuery
+                            ? 'No Matching Renewals'
+                            : 'All Caught Up for Today'}
+                        </h3>
+                        <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
+                          {studentAlertQuery
+                            ? 'Try another student name, library, seat number, or phone.'
+                            : 'No active subscriptions are expiring today (from 12:00 AM IST) or overdue for manual follow-up.'}
                         </p>
-                        <p className="text-[11px] font-semibold text-slate-500 max-w-xs mt-1 mb-4">
-                          Every broadcast notice from this library has been manually cleared from its queue.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            playSound('pop');
-                            setSelectedBroadcastLibraryId(null);
-                          }}
-                          className="px-4 py-2 rounded-xl text-xs font-black duo-btn-green cursor-pointer inline-flex items-center gap-1.5"
-                        >
-                          <ChevronLeft className="w-4 h-4" />
-                          <span>Back to Library Inbox</span>
-                        </button>
+                        {studentAlertQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setStudentAlertSearch('')}
+                            className="mt-3 px-3.5 py-1.5 rounded-xl text-xs font-black duo-btn-white cursor-pointer"
+                          >
+                            Clear Search
+                          </button>
+                        )}
                       </div>
                     ) : (
-                      activeThreadMessages.map((req, idx) => {
-                        const dateIso = req.created_at ? req.created_at.split('T')[0] : '';
-                        const prevDateIso =
-                          idx > 0 && activeThreadMessages[idx - 1].created_at
-                            ? activeThreadMessages[idx - 1].created_at.split('T')[0]
-                            : '';
-                        const showDateDivider = idx === 0 || (dateIso && dateIso !== prevDateIso);
-                        const timeLabel = req.created_at
-                          ? new Date(req.created_at).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : '';
-                        const waBroadcastUrl = generateWhatsAppBroadcastUrl(req.message);
-                        const isSent = req.status === 'sent';
+                      <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
+                        {visibleRenewalAlerts.map((alert) => {
+                          const st = alert.student;
+                          const studentPin = getStudentCodeForAlert(st);
+                          const isOverdue = alert.daysLeft < 0;
+                          const badgeText = isOverdue
+                            ? `OVERDUE ${Math.abs(alert.daysLeft)}D`
+                            : 'EXPIRES TODAY';
+                          const badgeClass = isOverdue
+                            ? 'bg-rose-100 text-rose-700 border-rose-200'
+                            : 'bg-amber-100 text-amber-800 border-amber-200';
+                          const defaultMessage = buildStudentReminderMessage(
+                            st.name,
+                            alert.libraryName,
+                            st.seat_number,
+                            st.subscription_end,
+                            alert.daysLeft,
+                            studentPin
+                          );
+                          const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
+                          const shiftShort = (st.shift || '').split('(')[0].trim();
+                          const alreadySent = isExpiringAlertSent(st);
 
-                        return (
-                          <React.Fragment key={req.id}>
-                            {showDateDivider && dateIso && (
-                              <div className="flex justify-center pt-1 pb-0.5">
-                                <span className="bg-white/95 text-slate-600 text-[10px] font-black px-2.5 py-0.5 rounded-lg shadow-2xs border border-slate-200/70 uppercase tracking-wide">
-                                  {formatFriendlyDate(dateIso)}
-                                </span>
-                              </div>
-                            )}
-
-                            <div className="flex justify-start items-end gap-2">
-                              {/* Incoming Library Notice Bubble */}
-                              <div className="bg-white text-[#111b21] rounded-2xl rounded-tl-xs px-3.5 py-2.5 max-w-[78%] sm:max-w-[72%] shadow-xs border border-slate-200/80">
-                                <p className="text-xs sm:text-[13px] font-medium whitespace-pre-wrap break-words leading-relaxed">
-                                  {req.message.split(/(\*[^*\n]+\*)/g).map((part, pIdx) =>
-                                    part.startsWith('*') && part.endsWith('*') && part.length > 2 ? (
-                                      <strong key={pIdx} className="font-black text-[#0b141a]">
-                                        {part.slice(1, -1)}
-                                      </strong>
-                                    ) : (
-                                      <React.Fragment key={pIdx}>{part}</React.Fragment>
-                                    )
-                                  )}
-                                </p>
-                                <div className="flex items-center justify-between gap-3 mt-1.5 pt-1 border-t border-slate-100">
-                                  {isSent ? (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[10px] font-black uppercase text-emerald-700">
-                                      <Check className="w-3 h-3 stroke-[3]" />
-                                      Sent
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] font-black uppercase text-amber-600">
-                                      Pending
-                                    </span>
-                                  )}
-                                  <span className="text-[10px] font-semibold text-slate-400 tabular-nums">
-                                    {timeLabel}
+                          return (
+                            <div
+                              key={alert.key}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                  <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate leading-tight">
+                                    {st.name}
                                   </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-tight shrink-0 ${badgeClass}`}
+                                  >
+                                    {badgeText}
+                                  </span>
+                                  {alreadySent && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                      SENT
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
+                                  <span className="font-bold text-slate-600">{alert.libraryName}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>Seat #{st.seat_number}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>{shiftShort}</span>
+                                  <span aria-hidden="true"> · </span>
+                                  <span>Ends {formatFriendlyDate(st.subscription_end)}</span>
                                 </div>
                               </div>
 
-                              {/* Direct Bubble Actions: Eye (Edit/Preview), Send / Send Again, Manual Clear */}
-                              <div className="flex items-center gap-1.5 shrink-0 pb-0.5">
+                              <div className="flex items-center gap-1.5 shrink-0">
                                 <button
                                   type="button"
-                                  onClick={() => openBroadcastModal(req)}
-                                  className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-700 hover:text-slate-950 border border-slate-200/80 shadow-xs flex items-center justify-center cursor-pointer transition-colors"
-                                  title="Preview & edit message"
-                                  aria-label="Preview & edit message"
+                                  onClick={() => {
+                                    playSound('pop');
+                                    setEditStudentAlertText(defaultMessage);
+                                    setSelectedStudentAlertModal({
+                                      alert,
+                                      badgeText,
+                                      badgeClass,
+                                      defaultMessage,
+                                    });
+                                  }}
+                                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-950 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                                  title="Preview & edit WhatsApp reminder"
+                                  aria-label={`Preview or edit message for ${st.name}`}
                                 >
                                   <Eye className="w-4 h-4" />
                                 </button>
 
                                 <a
-                                  {...getWhatsAppLinkProps(waBroadcastUrl)}
-                                  onClick={() => void handleMarkBroadcastSent(req)}
+                                  {...getWhatsAppLinkProps(waUrl)}
+                                  onClick={() => void handleMarkRenewalAlertSent(alert)}
                                   className={
-                                    isSent
-                                      ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-sm inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 whitespace-nowrap'
-                                      : 'w-9 h-9 rounded-full bg-black hover:bg-neutral-800 text-white shadow-sm flex items-center justify-center cursor-pointer transition-transform active:scale-95'
+                                    alreadySent
+                                      ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
+                                      : 'h-8 px-2.5 rounded-full bg-[#25D366] hover:bg-[#1ebe5a] text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
                                   }
                                   title={
-                                    isSent
-                                      ? `Send Again via WhatsApp for ${activeThreadLibraryName}`
-                                      : `Send via WhatsApp for ${activeThreadLibraryName}`
+                                    alreadySent
+                                      ? `Send reminder again via WhatsApp to ${st.name}`
+                                      : `Send manual WhatsApp reminder to ${st.name}`
                                   }
                                   aria-label={
-                                    isSent
-                                      ? `Send again broadcast for ${activeThreadLibraryName}`
-                                      : `Send broadcast for ${activeThreadLibraryName}`
+                                    alreadySent
+                                      ? `Send again WhatsApp to ${st.name}`
+                                      : `Send WhatsApp to ${st.name}`
                                   }
                                 >
-                                  {isSent ? (
+                                  {alreadySent ? (
                                     <>
                                       <RotateCcw className="w-3 h-3 stroke-[2.5]" />
-                                      <span>Send Again</span>
+                                      <span className="hidden sm:inline">Send Again</span>
                                     </>
                                   ) : (
-                                    <svg
-                                      viewBox="0 0 24 24"
-                                      className="w-4 h-4 fill-current translate-x-[0.5px]"
-                                      aria-hidden="true"
-                                    >
-                                      <path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" />
-                                    </svg>
+                                    <>
+                                      <MessageCircle className="w-3.5 h-3.5 stroke-[2.5]" />
+                                      <span className="hidden sm:inline">WhatsApp</span>
+                                    </>
                                   )}
                                 </a>
 
                                 <button
                                   type="button"
-                                  onClick={() => void handleDeleteBroadcastRequest(req.id)}
-                                  className="w-8 h-8 rounded-full bg-white hover:bg-red-50 text-slate-500 hover:text-red-600 border border-slate-200/90 shadow-2xs flex items-center justify-center cursor-pointer transition-colors"
-                                  title="Clear / Dismiss delivered message"
-                                  aria-label="Clear and dismiss broadcast message"
+                                  onClick={() => void handleAcknowledgeRenewalAlert(alert)}
+                                  className="w-8 h-8 rounded-full bg-white hover:bg-emerald-50 text-slate-500 hover:text-emerald-700 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                  title="Mark done (keep student active)"
+                                  aria-label={`Mark done for ${st.name}`}
                                 >
-                                  <X className="w-4 h-4" />
+                                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
                                 </button>
-                              </div>
-                            </div>
-                          </React.Fragment>
-                        );
-                      })
-                    )}
 
-                    <div ref={adminChatBottomRef} />
-                  </div>
-                </div>
-              ) : (
-                /* WHATSAPP-STYLE LIBRARY INBOX LIST VIEW */
-                <>
-                  <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
-                    {broadcastThreads.length === 0 ? (
-                      <div className="flex-1 bg-white p-6 duo-card flex flex-col items-center justify-center text-center">
-                        <Megaphone className="w-10 h-10 text-[#58cc02]/70 mb-2" />
-                        <h3 className="font-display text-base font-black text-[#3c3c3c]">
-                          No Pending Broadcast Requests
-                        </h3>
-                        <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
-                          When library owners submit holiday, cleaning, or maintenance notices, each library appears here like a WhatsApp chat inbox.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
-                        {/* Slim Inbox Header */}
-                        <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-                          <span>Active Library Chats ({broadcastThreads.length})</span>
-                          <span>Unread</span>
-                        </div>
-
-                        {/* Library Chat Threads */}
-                        <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
-                          {visibleBroadcastThreads.map((thread) => {
-                            const latestPreview = thread.latestMessage.message
-                              .replace(/\*/g, '')
-                              .replace(/\s+/g, ' ')
-                              .trim();
-                            const latestTime = thread.latestMessage.created_at
-                              ? new Date(thread.latestMessage.created_at).toLocaleTimeString([], {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })
-                              : '';
-                            const initials =
-                              thread.library_name
-                                .split(/\s+/)
-                                .filter(Boolean)
-                                .slice(0, 2)
-                                .map((w) => w[0])
-                                .join('') || 'SL';
-
-                            return (
-                              <button
-                                key={thread.library_id}
-                                type="button"
-                                onClick={() => {
-                                  playSound('pop');
-                                  setSelectedBroadcastLibraryName(thread.library_name);
-                                  setSelectedBroadcastLibraryId(thread.library_id);
-                                }}
-                                className="w-full px-3.5 py-3 flex items-center justify-between gap-3 hover:bg-emerald-50/50 active:bg-emerald-50 transition-colors cursor-pointer text-left group"
-                              >
-                                <div className="w-10 h-10 rounded-full bg-[#075e54] text-white font-black text-xs flex items-center justify-center shrink-0 shadow-2xs uppercase">
-                                  {initials}
-                                </div>
-
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#075e54] truncate leading-tight">
-                                      {thread.library_name}
-                                    </span>
-                                    {latestTime && (
-                                      <span className="text-[10px] font-bold text-[#075e54] tabular-nums shrink-0">
-                                        {latestTime}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] font-medium text-slate-500 truncate mt-0.5">
-                                    {latestPreview}
-                                  </p>
-                                </div>
-
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  {thread.unreadCount > 0 ? (
-                                    <span
-                                      className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#25d366] text-white text-[11px] font-black flex items-center justify-center tabular-nums shadow-2xs"
-                                      title={`${thread.unreadCount} pending request${
-                                        thread.unreadCount === 1 ? '' : 's'
-                                      }`}
-                                    >
-                                      {thread.unreadCount}
-                                    </span>
-                                  ) : (
-                                    <span
-                                      className="px-2 h-[22px] rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black flex items-center justify-center tabular-nums"
-                                      title={`${thread.messages.length} sent — awaiting manual clear`}
-                                    >
-                                      Sent ({thread.messages.length})
-                                    </span>
-                                  )}
-                                  <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-[#075e54] transition-colors" />
-                                </div>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {broadcastThreads.length > BROADCASTS_PER_PAGE && (
-                    <div className="bg-white px-3 py-1.5 duo-card flex items-center justify-between shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setBroadcastPage((p) => Math.max(0, p - 1));
-                        }}
-                        disabled={safeBroadcastPage === 0}
-                        className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
-                      >
-                        <ChevronLeft className="w-3.5 h-3.5" />
-                        <span>Prev</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setBroadcastPage((p) => Math.min(totalBroadcastPages - 1, p + 1));
-                        }}
-                        disabled={safeBroadcastPage >= totalBroadcastPages - 1}
-                        className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
-                      >
-                        <span>Next</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </>
-              )
-            )}
-
-            {/* Student Lifecycle Alerts: 4 Distinct Group Folders (New Joining, Renewals, 2d Exp, Exited) */}
-            {alertView === 'exited' && (() => {
-              const studentAlertGroups: {
-                id: 'joining' | 'renewed' | 'expiring' | 'exited';
-                label: string;
-                subtitle: string;
-                emptyTitle: string;
-                emptyDesc: string;
-                icon: React.ComponentType<any>;
-                count: number;
-                activeCardClass: string;
-                activeIconClass: string;
-                idleIconClass: string;
-                activeCountClass: string;
-              }[] = [
-                {
-                  id: 'joining',
-                  label: 'New Joining',
-                  subtitle: 'Welcome alerts',
-                  emptyTitle: 'No Pending New Joinings',
-                  emptyDesc: 'All newly registered student welcome broadcasts have been dispatched.',
-                  icon: UserPlus,
-                  count: studentAlertCounts.joining,
-                  activeCardClass: 'border-[#58cc02] bg-emerald-50/80',
-                  activeIconClass: 'bg-[#58cc02] text-white',
-                  idleIconClass: 'bg-emerald-50 text-emerald-700',
-                  activeCountClass: 'text-[#46a302]',
-                },
-                {
-                  id: 'renewed',
-                  label: 'Renewals',
-                  subtitle: 'Renewed plans',
-                  emptyTitle: 'No Pending Renewal Alerts',
-                  emptyDesc: 'Owner-submitted subscription renewals ready for WhatsApp confirmation appear here.',
-                  icon: RefreshCw,
-                  count: studentAlertCounts.renewed,
-                  activeCardClass: 'border-[#1cb0f6] bg-sky-50/80',
-                  activeIconClass: 'bg-[#1cb0f6] text-white',
-                  idleIconClass: 'bg-sky-50 text-sky-700',
-                  activeCountClass: 'text-[#1899d6]',
-                },
-                {
-                  id: 'expiring',
-                  label: '2d Exp',
-                  subtitle: 'Expiry alerts',
-                  emptyTitle: 'No 2-Day Expiry Alerts',
-                  emptyDesc: 'No active students are expiring today or within the next 2 days.',
-                  icon: AlertTriangle,
-                  count: studentAlertCounts.expiring,
-                  activeCardClass: 'border-rose-500 bg-rose-50/80',
-                  activeIconClass: 'bg-rose-500 text-white',
-                  idleIconClass: 'bg-rose-50 text-rose-600',
-                  activeCountClass: 'text-rose-600',
-                },
-                {
-                  id: 'exited',
-                  label: 'Exited',
-                  subtitle: 'Left library',
-                  emptyTitle: 'No Pending Exit Alerts',
-                  emptyDesc: 'Thank-you alerts for students who left the library appear here.',
-                  icon: LogOut,
-                  count: studentAlertCounts.exited,
-                  activeCardClass: 'border-[#ff9600] bg-amber-50/80',
-                  activeIconClass: 'bg-[#ff9600] text-white',
-                  idleIconClass: 'bg-amber-50 text-amber-700',
-                  activeCountClass: 'text-[#e08500]',
-                },
-              ];
-
-              const activeGroupMeta =
-                studentAlertGroups.find((g) => g.id === studentAlertFilter) || studentAlertGroups[0];
-
-              return (
-                <>
-                  {/* 4 Prominent Group Folder Tabs */}
-                  <div
-                    role="tablist"
-                    aria-label="Student alert categories"
-                    className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0"
-                  >
-                    {studentAlertGroups.map((group) => {
-                      const GroupIcon = group.icon;
-                      const isActive = studentAlertFilter === group.id;
-
-                      return (
-                        <button
-                          key={group.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={isActive}
-                          onClick={() => {
-                            playSound('pop');
-                            hasManuallyPickedAlertGroupRef.current = true;
-                            setStudentAlertFilter(group.id);
-                            setExitedAlertPage(0);
-                          }}
-                          className={`p-2.5 sm:p-3 rounded-2xl border-2 text-left transition-all cursor-pointer flex flex-col justify-between gap-1 min-h-[64px] ${
-                            isActive
-                              ? `${group.activeCardClass} shadow-xs`
-                              : 'bg-white border-[#e5e5e5] hover:border-slate-300'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1.5 w-full">
-                            <div
-                              className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                                isActive ? group.activeIconClass : group.idleIconClass
-                              }`}
-                            >
-                              <GroupIcon className="w-3.5 h-3.5 stroke-[2.5]" />
-                            </div>
-                            <span
-                              className={`font-display text-base sm:text-lg font-black tabular-nums leading-none ${
-                                isActive
-                                  ? group.activeCountClass
-                                  : group.count > 0
-                                  ? 'text-[#3c3c3c]'
-                                  : 'text-slate-300'
-                              }`}
-                            >
-                              {group.count}
-                            </span>
-                          </div>
-
-                          <div className="min-w-0">
-                            <div className="font-display text-xs font-black text-[#3c3c3c] truncate leading-tight">
-                              {group.label}
-                            </div>
-                            <div className="text-[10px] font-semibold text-slate-500 truncate leading-tight">
-                              {group.subtitle}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Active Group Folder List Container */}
-                  <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
-                    <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
-                      {/* Folder Header + Scalable In-Group Search */}
-                      <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
-                        <div className="flex items-center justify-between sm:justify-start gap-2 min-w-0">
-                          <span className="text-[11px] font-black uppercase tracking-wider text-slate-600 truncate tabular-nums">
-                            {activeGroupMeta.label} · {filteredStudentAlerts.length} pending
-                          </span>
-                          {!studentAlertQuery && filteredStudentAlerts.length > 0 && (
-                            <span className="sm:hidden text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-                              Actions
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          {studentAlertCounts[studentAlertFilter] > 0 && (
-                            <div className="relative flex-1 sm:w-56">
-                              <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                              <input
-                                type="text"
-                                value={studentAlertSearch}
-                                onChange={(e) => setStudentAlertSearch(e.target.value)}
-                                placeholder={`Search ${activeGroupMeta.label.toLowerCase()}...`}
-                                aria-label={`Search ${activeGroupMeta.label} alerts`}
-                                className="w-full pl-7 pr-7 py-1 rounded-lg border border-slate-200 bg-white focus:border-[#1cb0f6] focus:outline-hidden text-[11px] font-bold text-slate-700"
-                              />
-                              {studentAlertSearch && (
                                 <button
                                   type="button"
-                                  onClick={() => setStudentAlertSearch('')}
-                                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                                  aria-label="Clear search"
+                                  onClick={() => {
+                                    playSound('pop');
+                                    setExpireStudentError(null);
+                                    setConfirmExpireStudent({
+                                      student: st,
+                                      libraryName: alert.libraryName,
+                                    });
+                                  }}
+                                  className="w-8 h-8 rounded-full bg-white hover:bg-rose-50 text-slate-500 hover:text-rose-600 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                  title="Expire subscription & vacate seat"
+                                  aria-label={`Expire subscription and vacate seat for ${st.name}`}
                                 >
-                                  <X className="w-3 h-3" />
+                                  <UserX className="w-3.5 h-3.5" />
                                 </button>
-                              )}
-                            </div>
-                          )}
-                          <span className="hidden sm:inline text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-                            Actions
-                          </span>
-                        </div>
-                      </div>
-
-                      {filteredStudentAlerts.length === 0 ? (
-                        <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
-                          <CheckCircle2 className="w-10 h-10 text-[#58cc02] mb-2" />
-                          <h3 className="font-display text-base font-black text-[#3c3c3c]">
-                            {studentAlertQuery
-                              ? `No Matches in ${activeGroupMeta.label}`
-                              : activeGroupMeta.emptyTitle}
-                          </h3>
-                          <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
-                            {studentAlertQuery
-                              ? 'Try another student name, library, seat number, or phone.'
-                              : activeGroupMeta.emptyDesc}
-                          </p>
-                          {studentAlertQuery && (
-                            <button
-                              type="button"
-                              onClick={() => setStudentAlertSearch('')}
-                              className="mt-3 px-3.5 py-1.5 rounded-xl text-xs font-black duo-btn-white cursor-pointer"
-                            >
-                              Clear Search
-                            </button>
-                          )}
-                        </div>
-                      ) : (
-                        /* High-Density Compact List Rows for the Selected Category */
-                        <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
-                          {visibleStudentAlerts.map((alert) => {
-                            const st = alert.student;
-                            const studentPin = getStudentCodeForAlert(st);
-
-                            let badgeText = 'EXITED';
-                            let badgeClass = 'bg-amber-100 text-amber-800 border-amber-200';
-                            let defaultMessage = buildStudentThankYouMessage(st.name, alert.libraryName);
-
-                            if (alert.type === 'joining') {
-                              badgeText = 'NEW JOINING';
-                              badgeClass = 'bg-emerald-100 text-emerald-800 border-emerald-200';
-                              defaultMessage = buildStudentJoiningMessage(
-                                st.name,
-                                alert.libraryName,
-                                st.seat_number,
-                                st.shift,
-                                st.subscription_end,
-                                studentPin
-                              );
-                            } else if (alert.type === 'renewed') {
-                              badgeText = 'RENEWED';
-                              badgeClass = 'bg-sky-100 text-sky-800 border-sky-200';
-                              defaultMessage = buildStudentRenewalMessage(
-                                st.name,
-                                alert.libraryName,
-                                st.seat_number,
-                                st.subscription_end,
-                                st.shift,
-                                studentPin
-                              );
-                            } else if (alert.type === 'expiring') {
-                              const urgent = alert.daysLeft <= 1;
-                              badgeText =
-                                alert.daysLeft === 0
-                                  ? 'EXPIRES TODAY'
-                                  : alert.daysLeft === 1
-                                  ? '1 DAY LEFT'
-                                  : '2 DAYS LEFT';
-                              badgeClass = urgent
-                                ? 'bg-rose-100 text-rose-700 border-rose-200'
-                                : 'bg-amber-100 text-amber-800 border-amber-200';
-                              defaultMessage = buildStudentReminderMessage(
-                                st.name,
-                                alert.libraryName,
-                                st.seat_number,
-                                st.subscription_end,
-                                alert.daysLeft,
-                                studentPin
-                              );
-                            }
-
-                            const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
-                            const shiftShort = (st.shift || '').split('(')[0].trim();
-                            const alreadySent = isStudentAlertSent(alert);
-
-                            return (
-                              <div
-                                key={alert.key}
-                                className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                                    <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate leading-tight">
-                                      {st.name}
-                                    </span>
-                                    <span
-                                      className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-tight shrink-0 ${badgeClass}`}
-                                    >
-                                      {badgeText}
-                                    </span>
-                                    {alreadySent && (
-                                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
-                                        <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                        SENT
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
-                                    <span className="font-bold text-slate-600">{alert.libraryName}</span>
-                                    <span aria-hidden="true"> · </span>
-                                    <span>
-                                      Seat #{st.seat_number}
-                                      {alert.type === 'exited' ? ' (Freed)' : ''}
-                                    </span>
-                                    <span aria-hidden="true"> · </span>
-                                    <span>{shiftShort}</span>
-                                    {alert.triggerDate && (
-                                      <>
-                                        <span aria-hidden="true"> · </span>
-                                        <span>
-                                          {alert.type === 'expiring' ? 'Ends ' : ''}
-                                          {formatFriendlyDate(alert.triggerDate)}
-                                        </span>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      playSound('pop');
-                                      setEditStudentAlertText(defaultMessage);
-                                      setSelectedStudentAlertModal({
-                                        alert,
-                                        badgeText,
-                                        badgeClass,
-                                        defaultMessage,
-                                      });
-                                    }}
-                                    className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-950 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-                                    title="Preview & edit WhatsApp message"
-                                    aria-label={`Preview or edit message for ${st.name}`}
-                                  >
-                                    <Eye className="w-4 h-4" />
-                                  </button>
-
-                                  <a
-                                    {...getWhatsAppLinkProps(waUrl)}
-                                    onClick={() => void handleMarkStudentAlertSent(alert)}
-                                    className={
-                                      alreadySent
-                                        ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
-                                        : 'w-8 h-8 rounded-full bg-black hover:bg-neutral-800 text-white shadow-xs flex items-center justify-center cursor-pointer transition-transform active:scale-95 shrink-0'
-                                    }
-                                    title={
-                                      alreadySent
-                                        ? `Send Again via WhatsApp to ${st.name}`
-                                        : `Send WhatsApp to ${st.name}`
-                                    }
-                                    aria-label={
-                                      alreadySent
-                                        ? `Send again WhatsApp to ${st.name}`
-                                        : `Send WhatsApp to ${st.name}`
-                                    }
-                                  >
-                                    {alreadySent ? (
-                                      <>
-                                        <RotateCcw className="w-3 h-3 stroke-[2.5]" />
-                                        <span>Send Again</span>
-                                      </>
-                                    ) : (
-                                      <svg
-                                        viewBox="0 0 24 24"
-                                        className="w-3.5 h-3.5 fill-current translate-x-[0.5px]"
-                                        aria-hidden="true"
-                                      >
-                                        <path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" />
-                                      </svg>
-                                    )}
-                                  </a>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleAcknowledgeStudentLifecycleAlert(alert, false)}
-                                    className="w-8 h-8 rounded-full bg-white hover:bg-red-50 text-slate-500 hover:text-red-600 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                                    title="Clear / Dismiss alert"
-                                    aria-label={`Clear and dismiss alert for ${st.name}`}
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
                               </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
+                </div>
 
-                  {filteredStudentAlerts.length > EXITED_ALERTS_PER_PAGE && (
-                    <div className="bg-white px-3 py-1.5 duo-card flex items-center justify-between gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setExitedAlertPage((p) => Math.max(0, p - 1));
-                        }}
-                        disabled={safeExitedAlertPage === 0}
-                        className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
-                      >
-                        <ChevronLeft className="w-3.5 h-3.5" />
-                        <span>Prev</span>
-                      </button>
-                      <span className="text-[11px] font-black text-slate-500 tabular-nums">
-                        Page {safeExitedAlertPage + 1} of {totalExitedAlertPages} · {filteredStudentAlerts.length}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          playSound('pop');
-                          setExitedAlertPage((p) => Math.min(totalExitedAlertPages - 1, p + 1));
-                        }}
-                        disabled={safeExitedAlertPage >= totalExitedAlertPages - 1}
-                        className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
-                      >
-                        <span>Next</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+                {filteredRenewalAlerts.length > RENEWAL_ALERTS_PER_PAGE && (
+                  <div className="bg-white px-3 py-1.5 duo-card flex items-center justify-between gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setRenewalAlertPage((p) => Math.max(0, p - 1));
+                      }}
+                      disabled={safeRenewalAlertPage === 0}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Prev</span>
+                    </button>
+                    <span className="text-[11px] font-black text-slate-500 tabular-nums">
+                      Page {safeRenewalAlertPage + 1} of {totalRenewalAlertPages} · {filteredRenewalAlerts.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setRenewalAlertPage((p) => Math.min(totalRenewalAlertPages - 1, p + 1));
+                      }}
+                      disabled={safeRenewalAlertPage >= totalRenewalAlertPages - 1}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
 
             {/* Library License Expiry Alerts (2 Days Before Expiry & Expiry Day WhatsApp Triggers) */}
             {alertView === 'licenses' && (
@@ -3238,38 +2387,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 flex-1">
+              <div className="grid grid-cols-2 gap-2 flex-1">
                 <button
                   type="button"
                   onClick={() => {
-                    setAlertView('broadcasts');
-                    handleSwitchTab('alerts');
-                  }}
-                  className="p-3 rounded-2xl bg-emerald-50/70 border-2 border-emerald-200 text-left flex flex-col justify-between cursor-pointer hover:border-emerald-400"
-                >
-                  <span className="text-[10px] font-black uppercase text-emerald-800 truncate">Broadcasts</span>
-                  <span className="font-display text-2xl font-black text-emerald-950 tabular-nums">
-                    {pendingBroadcastsCount}
-                  </span>
-                  <span className="text-[10px] font-bold text-emerald-700 truncate">
-                    {pendingBroadcastsCount > 0 ? 'Ready to send' : 'All clear'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAlertView('exited');
+                    setAlertView('renewals');
                     handleSwitchTab('alerts');
                   }}
                   className="p-3 rounded-2xl bg-amber-50/70 border-2 border-amber-200 text-left flex flex-col justify-between cursor-pointer hover:border-amber-400"
                 >
-                  <span className="text-[10px] font-black uppercase text-amber-800 truncate">Students</span>
+                  <span className="text-[10px] font-black uppercase text-amber-800 truncate">Renewals</span>
                   <span className="font-display text-2xl font-black text-amber-950 tabular-nums">
-                    {studentLifecycleAlerts.length}
+                    {renewalAlerts.length}
                   </span>
                   <span className="text-[10px] font-bold text-amber-700 truncate">
-                    {studentLifecycleAlerts.length > 0 ? 'WA triggers ready' : 'All clear'}
+                    {renewalAlerts.length > 0 ? 'Due today (IST)' : 'All clear'}
                   </span>
                 </button>
 
@@ -3726,134 +2858,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
-      {/* MODAL 6: Broadcast Message Preview & Edit Popup */}
-      {selectedBroadcastModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setSelectedBroadcastModal(null)}
-        >
-          <form
-            onSubmit={handleSaveBroadcastEdit}
-            className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-md w-full p-5 sm:p-6 duo-card shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-slate-100">
-              <div className="min-w-0">
-                <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate">
-                  {selectedBroadcastModal.library_name}
-                </h3>
-                <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-400 mt-0.5 tabular-nums">
-                  <span className="font-black uppercase text-amber-600">
-                    Pending
-                  </span>
-                  {selectedBroadcastModal.created_at && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{formatFriendlyDate(selectedBroadcastModal.created_at.split('T')[0])}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {new Date(selectedBroadcastModal.created_at).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
-                    </>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedBroadcastModal(null)}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
-                aria-label="Close message preview"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="admin-broadcast-editor"
-                className="block text-[10px] font-black uppercase tracking-wider text-slate-500"
-              >
-                Edit Notice Message Before Forwarding
-              </label>
-              <textarea
-                id="admin-broadcast-editor"
-                rows={5}
-                value={editBroadcastText}
-                onChange={(e) => {
-                  setEditBroadcastText(e.target.value);
-                  setBroadcastEditSaved(false);
-                }}
-                placeholder="Edit library broadcast notice..."
-                className="w-full p-3.5 rounded-2xl bg-[#efeae2]/50 border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:bg-white focus:outline-hidden text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed resize-none"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setSelectedBroadcastModal(null)}
-                className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[40px]"
-              >
-                Close
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="submit"
-                  disabled={savingBroadcastEdit || !editBroadcastText.trim()}
-                  className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-green cursor-pointer min-h-[40px] flex items-center gap-1 disabled:opacity-50"
-                >
-                  {broadcastEditSaved ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 stroke-[3]" />
-                      <span>Saved</span>
-                    </>
-                  ) : (
-                    <span>{savingBroadcastEdit ? 'Saving...' : 'Save Update'}</span>
-                  )}
-                </button>
-
-                <a
-                  {...getWhatsAppLinkProps(
-                    generateWhatsAppBroadcastUrl(
-                      editBroadcastText.trim() || selectedBroadcastModal.message
-                    )
-                  )}
-                  onClick={() => {
-                    const msgToSend = editBroadcastText.trim() || selectedBroadcastModal.message;
-                    const reqToSend = selectedBroadcastModal;
-                    setSelectedBroadcastModal(null);
-                    void handleMarkBroadcastSent(reqToSend, msgToSend);
-                  }}
-                  className={`px-4 py-2 rounded-full text-xs font-black text-white flex items-center gap-1.5 cursor-pointer min-h-[40px] shadow-xs transition-transform active:scale-95 ${
-                    selectedBroadcastModal.status === 'sent'
-                      ? 'bg-emerald-600 hover:bg-emerald-700'
-                      : 'bg-black hover:bg-neutral-800'
-                  }`}
-                >
-                  {selectedBroadcastModal.status === 'sent' ? (
-                    <>
-                      <RotateCcw className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
-                      <span>Send Again</span>
-                    </>
-                  ) : (
-                    <>
-                      <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true">
-                        <path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" />
-                      </svg>
-                      <span>Send</span>
-                    </>
-                  )}
-                </a>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
-      {/* MODAL 7: Student Lifecycle Alert Message Preview & Edit Popup */}
+      {/* MODAL 6: Renewal Reminder Message Preview & Edit Popup */}
       {selectedStudentAlertModal && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
@@ -3917,7 +2922,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 rows={6}
                 value={editStudentAlertText}
                 onChange={(e) => setEditStudentAlertText(e.target.value)}
-                placeholder="Edit automated student WhatsApp message..."
+                placeholder="Edit manual renewal WhatsApp message..."
                 className="w-full p-3.5 rounded-2xl bg-[#efeae2]/50 border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:bg-white focus:outline-hidden text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed resize-none"
               />
             </div>
@@ -3941,28 +2946,85 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 onClick={() => {
                   const alertToSend = selectedStudentAlertModal.alert;
                   setSelectedStudentAlertModal(null);
-                  void handleMarkStudentAlertSent(alertToSend);
+                  void handleMarkRenewalAlertSent(alertToSend);
                 }}
                 className={`px-4 py-2 rounded-full text-xs font-black text-white flex items-center gap-1.5 cursor-pointer min-h-[40px] shadow-xs transition-transform active:scale-95 ${
-                  isStudentAlertSent(selectedStudentAlertModal.alert)
+                  isExpiringAlertSent(selectedStudentAlertModal.alert.student)
                     ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-black hover:bg-neutral-800'
+                    : 'bg-[#25D366] hover:bg-[#1ebe5a]'
                 }`}
               >
-                {isStudentAlertSent(selectedStudentAlertModal.alert) ? (
+                {isExpiringAlertSent(selectedStudentAlertModal.alert.student) ? (
                   <>
                     <RotateCcw className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
                     <span>Send Again</span>
                   </>
                 ) : (
                   <>
-                    <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true">
-                      <path d="M3.478 2.404a.75.75 0 0 0-.926.941l2.432 7.905H13.5a.75.75 0 0 1 0 1.5H4.984l-2.432 7.905a.75.75 0 0 0 .926.94 60.519 60.519 0 0 0 18.445-8.986.75.75 0 0 0 0-1.218A60.517 60.517 0 0 0 3.478 2.404Z" />
-                    </svg>
+                    <MessageCircle className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
                     <span>Send WhatsApp</span>
                   </>
                 )}
               </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 7: In-App Confirmation to Expire Subscription & Vacate Seat */}
+      {confirmExpireStudent && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !expiringStudent && setConfirmExpireStudent(null)}
+        >
+          <div
+            className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-sm w-full p-5 sm:p-6 duo-card shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                <UserX className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-black text-[#3c3c3c]">
+                  Expire &amp; Vacate Seat?
+                </h3>
+                <p className="text-xs font-medium text-slate-600 mt-1 leading-relaxed">
+                  This will mark <strong className="text-[#3c3c3c]">{confirmExpireStudent.student.name}</strong> (Seat #{confirmExpireStudent.student.seat_number} · {confirmExpireStudent.libraryName}) as expired/inactive and free their desk. Student history and receipts remain preserved.
+                </p>
+              </div>
+            </div>
+
+            {expireStudentError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
+                {expireStudentError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={expiringStudent}
+                onClick={() => setConfirmExpireStudent(null)}
+                className="px-4 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[40px] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={expiringStudent}
+                onClick={() => void handleConfirmExpireStudent()}
+                className="px-4 py-2 rounded-xl text-xs font-black bg-rose-600 hover:bg-rose-700 text-white border-b-4 border-rose-800 cursor-pointer min-h-[40px] flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {expiringStudent ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Expiring...</span>
+                  </>
+                ) : (
+                  <span>Mark Expired</span>
+                )}
+              </button>
             </div>
           </div>
         </div>

@@ -5,7 +5,6 @@ import zlib from 'node:zlib';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './src/lib/masterQrPdfBuilder.ts';
 import {
@@ -218,51 +217,6 @@ function broadcastAttendanceEvent(payload: {
   }
 }
 
-interface BroadcastGenerateBody {
-  libraryName?: string;
-  category?: string;
-  reason?: string;
-  scheduleMode?: 'single' | 'range' | 'hours';
-  singleDate?: string;
-  fromDate?: string;
-  toDate?: string;
-  hoursDate?: string;
-  startTime?: string;
-  endTime?: string;
-}
-
-function formatReadableDate(dateStr?: string): string {
-  if (!dateStr) return '';
-  try {
-    const [year, month, day] = dateStr.split('-').map(Number);
-    if (!year || !month || !day) return dateStr;
-    const d = new Date(year, month - 1, day);
-    return d.toLocaleDateString('en-IN', {
-      weekday: 'long',
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-    });
-  } catch {
-    return dateStr;
-  }
-}
-
-function formatReadableTime(timeStr?: string): string {
-  if (!timeStr) return '';
-  try {
-    const [hourStr, minStr] = timeStr.split(':');
-    const hour = Number(hourStr);
-    const min = Number(minStr);
-    if (Number.isNaN(hour) || Number.isNaN(min)) return timeStr;
-    const period = hour >= 12 ? 'PM' : 'AM';
-    const hour12 = hour % 12 === 0 ? 12 : hour % 12;
-    return `${hour12}:${String(min).padStart(2, '0')} ${period}`;
-  } catch {
-    return timeStr;
-  }
-}
-
 const PRODUCTION_QR_BASE_ORIGIN = 'https://library1728.vercel.app';
 
 function isPreviewOrLocalHost(urlOrHost: string): boolean {
@@ -413,134 +367,6 @@ async function startServer() {
       supabaseUrl: publicEnv.VITE_SUPABASE_URL,
       supabaseAnonKey: publicEnv.VITE_SUPABASE_ANON_KEY,
     });
-  });
-
-  app.post('/api/broadcast/generate', async (req: Request, res: Response) => {
-    const startedAt = Date.now();
-    try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-        res.status(400).json({
-          error:
-            'Gemini API key is not configured. Please set GEMINI_API_KEY in the Settings > Secrets panel.',
-        });
-        return;
-      }
-
-      const body = (req.body || {}) as BroadcastGenerateBody;
-      const libraryName = (body.libraryName || 'the library').trim();
-      const category = (body.category || 'General Notice').trim();
-      const reason = (body.reason || '').trim();
-      const scheduleMode = body.scheduleMode || 'single';
-
-      if (!reason) {
-        res.status(400).json({ error: 'Please enter an event or reason to generate the notice.' });
-        return;
-      }
-
-      let timingDescription = '';
-      if (scheduleMode === 'range') {
-        const fromFmt = formatReadableDate(body.fromDate);
-        const toFmt = formatReadableDate(body.toDate);
-        timingDescription =
-          fromFmt && toFmt
-            ? `From ${fromFmt} to ${toFmt}`
-            : fromFmt || toFmt || 'for the upcoming dates';
-      } else if (scheduleMode === 'hours') {
-        const dateFmt = formatReadableDate(body.hoursDate);
-        const startFmt = formatReadableTime(body.startTime);
-        const endFmt = formatReadableTime(body.endTime);
-        const timeRange =
-          startFmt && endFmt ? `${startFmt} to ${endFmt}` : startFmt || endFmt || 'scheduled hours';
-        timingDescription = dateFmt ? `On ${dateFmt}, between ${timeRange}` : `Between ${timeRange}`;
-      } else {
-        const singleFmt = formatReadableDate(body.singleDate);
-        timingDescription = singleFmt ? `On ${singleFmt} (full day)` : 'Tomorrow';
-      }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          timeout: 40000,
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-
-      const prompt = [
-        `Draft a concise, warm, and professional WhatsApp broadcast message to study library students.`,
-        `Library Name: ${libraryName}`,
-        `Notice Category: ${category}`,
-        `Event / Reason: ${reason}`,
-        `Schedule / Timing: ${timingDescription}`,
-        `WhatsApp Bold Formatting Rules (STRICT):`,
-        `- Use ONLY single asterisks *text* for WhatsApp bold formatting. NEVER use double asterisks **text**.`,
-        `- Always bold the Library Name in uppercase or title case (e.g., *${libraryName.toUpperCase()}* or *${libraryName}*).`,
-        `- Always bold the Status / Action phrase (e.g., *remain closed*, *deep cleaning session*, *scheduled maintenance*, *revised timings*).`,
-        `- Always bold the Specific Date(s) and Time(s) (e.g., *Sunday, 15 November 2026*, *4:00 PM to 10:00 PM*).`,
-        `- Always bold the Event / Festival / Reason name (e.g., *${reason}*).`,
-        `Tone & Structure Requirements:`,
-        `- Address students warmly (e.g., "Dear Students,").`,
-        `- Clearly state whether the library is closed, operating on revised hours, or undergoing maintenance/cleaning during the specified date/time.`,
-        `- Mention the resumption note politely if applicable, or thank students for their cooperation.`,
-        `- Include 1 to 2 tasteful relevant emojis suitable for WhatsApp.`,
-        `- Keep it crisp (2 to 4 short sentences, under 80 words).`,
-        `- Return ONLY the final ready-to-send WhatsApp message text without outer quotation marks or preamble.`,
-      ].join('\n');
-
-      const generationPromise = ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a communication assistant for Indian study hall and library owners writing clear, polite WhatsApp notices for enrolled students. Always highlight key details (library name, closure/action status, dates/times, and event/reason) using WhatsApp single-asterisk *bold* syntax, never Markdown **bold**.',
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MINIMAL,
-          },
-        },
-      });
-
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => {
-          reject(Object.assign(new Error('Gemini request timed out. Please try again.'), { status: 504 }));
-        }, 40000);
-      });
-
-      const response = await Promise.race([generationPromise, timeoutPromise]);
-
-      let generatedText = (response.text || '').trim().replace(/^["']|["']$/g, '');
-      if (!generatedText) {
-        res.status(502).json({ error: 'Gemini returned an empty notice. Please try again.' });
-        return;
-      }
-
-      // Normalize any Markdown **bold** -> WhatsApp *bold*
-      generatedText = generatedText.replace(/\*\*([^*\n]+?)\*\*/g, '*$1*');
-
-      // Ensure libraryName and reason are wrapped in *...* if left unbolded
-      const ensureWhatsAppBold = (text: string, phrase: string): string => {
-        const clean = phrase.trim();
-        if (!clean || clean.length < 3) return text;
-        const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(`(?<!\\*)\\b(${escaped})\\b(?!\\*)`, 'i');
-        // Skip replacement if already bolded anywhere in text
-        const alreadyBoldRegex = new RegExp(`\\*[^*\\n]*${escaped}[^*\\n]*\\*`, 'i');
-        if (alreadyBoldRegex.test(text)) return text;
-        return text.replace(regex, '*$1*');
-      };
-
-      generatedText = ensureWhatsAppBold(generatedText, libraryName);
-      generatedText = ensureWhatsAppBold(generatedText, reason);
-
-      console.log(`Gemini broadcast generated in ${Date.now() - startedAt}ms`);
-      res.json({ message: generatedText });
-    } catch (err: any) {
-      console.error(`Gemini broadcast generation error (${Date.now() - startedAt}ms):`, err?.message || err);
-      const status = typeof err?.status === 'number' ? err.status : 500;
-      const rawMessage = err?.message || 'Failed to generate broadcast message.';
-      res.status(status).json({ error: rawMessage });
-    }
   });
 
   // =========================================================================

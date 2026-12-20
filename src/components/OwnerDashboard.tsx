@@ -36,8 +36,7 @@ import {
   Moon,
   GraduationCap,
   CheckCircle2,
-  Megaphone,
-  Send,
+  ArrowUpRight,
   MessageSquare,
   X,
   Loader2,
@@ -49,7 +48,6 @@ import {
   Copy,
   ShieldCheck,
   Printer,
-  XCircle,
 } from 'lucide-react';
 import { AttendanceRecord, FeePayment, Library, Shift, Student } from '../types/database';
 import {
@@ -57,11 +55,6 @@ import {
   isValidStudentPin,
   pickAvailableFourDigitPin,
 } from '../lib/supabase';
-import { BroadcastManager } from './BroadcastManager';
-import {
-  triggerAdmissionWelcomeWhatsApp,
-  triggerFeeRenewalWhatsApp,
-} from '../lib/whatsappAutomation';
 import {
   AttendanceTableRow,
   buildAttendanceTableRows,
@@ -123,7 +116,6 @@ export type OwnerNavSection =
   | 'shifts'
   | 'qrcodes'
   | 'attendance'
-  | 'broadcasts'
   | 'fees';
 
 interface OwnerDashboardProps {
@@ -268,99 +260,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     studentId: string;
     message: string;
   } | null>(null);
-  const [autoWaStatus, setAutoWaStatus] = useState<{
-    studentId: string;
-    templateName: 'eka_admission_welcome' | 'eka_fee_renewal';
-    state: 'sending' | 'sent' | 'failed';
-    phone?: string;
-    messageId?: string | null;
-    error?: string;
-    retryPayload?: {
-      mode: 'admission' | 'renewal';
-      student: Student;
-      paidAmount?: number;
-      validTill?: string;
-    };
-  } | null>(null);
-
-  const runAutoAdmissionWhatsApp = async (student: Student) => {
-    setAutoWaStatus({
-      studentId: student.id,
-      templateName: 'eka_admission_welcome',
-      state: 'sending',
-      phone: student.phone,
-      retryPayload: { mode: 'admission', student },
-    });
-    const res = await triggerAdmissionWelcomeWhatsApp({
-      libraryId,
-      libraryName: library?.name || 'Ekā Study Library',
-      student,
-    });
-    const firstResult = res.results[0];
-    if (res.sentCount > 0) {
-      setAutoWaStatus({
-        studentId: student.id,
-        templateName: 'eka_admission_welcome',
-        state: 'sent',
-        phone: firstResult?.phone || student.phone,
-        messageId: firstResult?.metaMessageId || null,
-      });
-    } else {
-      setAutoWaStatus({
-        studentId: student.id,
-        templateName: 'eka_admission_welcome',
-        state: 'failed',
-        phone: student.phone,
-        error:
-          firstResult?.errorMessage ||
-          res.error ||
-          'Failed to dispatch automated admission confirmation.',
-        retryPayload: { mode: 'admission', student },
-      });
-    }
-  };
-
-  const runAutoRenewalWhatsApp = async (
-    student: Student,
-    paidAmount: number,
-    validTill: string
-  ) => {
-    setAutoWaStatus({
-      studentId: student.id,
-      templateName: 'eka_fee_renewal',
-      state: 'sending',
-      phone: student.phone,
-      retryPayload: { mode: 'renewal', student, paidAmount, validTill },
-    });
-    const res = await triggerFeeRenewalWhatsApp({
-      libraryId,
-      student,
-      paidAmount,
-      validTill,
-    });
-    const firstResult = res.results[0];
-    if (res.sentCount > 0) {
-      setAutoWaStatus({
-        studentId: student.id,
-        templateName: 'eka_fee_renewal',
-        state: 'sent',
-        phone: firstResult?.phone || student.phone,
-        messageId: firstResult?.metaMessageId || null,
-      });
-    } else {
-      setAutoWaStatus({
-        studentId: student.id,
-        templateName: 'eka_fee_renewal',
-        state: 'failed',
-        phone: student.phone,
-        error:
-          firstResult?.errorMessage ||
-          res.error ||
-          'Failed to dispatch automated renewal receipt.',
-        retryPayload: { mode: 'renewal', student, paidAmount, validTill },
-      });
-    }
-  };
 
   const [payDueTarget, setPayDueTarget] = useState<{
     student: Student;
@@ -2132,11 +2031,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             dueAmount: dueVal,
             validTill: updatedStudentPayload.subscription_end,
           });
-          void runAutoRenewalWhatsApp(
-            updatedStudentPayload,
-            paidVal,
-            updatedStudentPayload.subscription_end
-          );
         }
         loadData();
       } catch (err: any) {
@@ -2264,7 +2158,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           dueAmount: dueVal,
           validTill: newStudent.subscription_end,
         });
-        void runAutoAdmissionWhatsApp(newStudent);
         loadData();
       } catch (err: any) {
         setStudentFormError(`Error adding student: ${err.message}`);
@@ -2628,7 +2521,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         dueAmount: dueVal,
         validTill: renewedTill,
       });
-      void runAutoRenewalWhatsApp(updatedStudentObj, paidVal, renewedTill);
       loadData();
     } catch (err: any) {
       setRenewFormError(`Error renewing subscription: ${err.message}`);
@@ -2794,6 +2686,30 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const availableSeats = seatOccupancy.availableSeatSlots;
   const occupancyPercent = seatOccupancy.occupancyPercent;
 
+  // Live revenue summary for the standout Overview Revenue card
+  const overviewCurrentMonthKey = getLocalDateKey().slice(0, 7);
+  let overviewMonthRevenue = 0;
+  let overviewMonthDue = 0;
+  let overviewAllTimeRevenue = 0;
+  for (const fp of feePayments) {
+    if (fp.status === 'paid') {
+      const paid = Number(fp.paid_amount ?? fp.amount ?? 0) || 0;
+      overviewAllTimeRevenue += paid;
+      if (fp.month_key === overviewCurrentMonthKey) {
+        overviewMonthRevenue += paid;
+      }
+    }
+    if (fp.month_key === overviewCurrentMonthKey) {
+      const due =
+        fp.due_amount !== undefined && fp.due_amount !== null
+          ? Math.max(0, Number(fp.due_amount) || 0)
+          : fp.status !== 'paid'
+          ? Math.max(0, Number(fp.total_fee ?? fp.amount ?? 0) - Number(fp.discount ?? 0))
+          : 0;
+      overviewMonthDue += due;
+    }
+  }
+
   const handleSwitchSection = (sec: OwnerNavSection) => {
     if (sec !== ownerSection) {
       playSound('pop');
@@ -2864,9 +2780,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               const isActive =
                 ownerSection === tab.id ||
                 (tab.id === 'overview' &&
-                  (ownerSection === 'attendance' ||
-                    ownerSection === 'qrcodes' ||
-                    ownerSection === 'broadcasts'));
+                  (ownerSection === 'attendance' || ownerSection === 'qrcodes'));
               return (
                 <button
                   key={tab.id}
@@ -3161,27 +3075,45 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 </button>
 
-                {/* BUTTON 3: AUTOMATED UTILITY BROADCASTS */}
+                {/* BUTTON 3: STANDOUT REVENUE CARD */}
                 <button
                   type="button"
-                  onClick={() => handleSwitchSection('broadcasts')}
-                  className="relative p-3 sm:p-5 rounded-2xl bg-[#ff9600] hover:bg-[#ffa51f] border-2 border-[#e08500] border-b-4 text-white flex flex-col justify-between text-left cursor-pointer transition-all active:translate-y-[2px] min-h-0 overflow-hidden"
+                  onClick={() => {
+                    setFeeMonth(overviewCurrentMonthKey);
+                    handleSwitchSection('fees');
+                  }}
+                  className="group relative p-3 sm:p-5 rounded-2xl bg-gradient-to-br from-[#0f172a] via-[#172554] to-[#064e3b] hover:from-[#131d35] hover:via-[#1e3a8a]/90 hover:to-[#065f46] border-2 border-amber-400/70 border-b-4 border-b-amber-500/80 shadow-lg shadow-slate-900/15 text-white flex flex-col justify-between text-left cursor-pointer transition-all active:translate-y-[2px] min-h-0 overflow-hidden"
                 >
-                  <div className="flex items-start justify-between gap-2 w-full">
-                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
-                      <Megaphone className="w-5 h-5 sm:w-6 sm:h-6" />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-8 -right-8 w-24 h-24 rounded-full bg-amber-400/20 blur-2xl"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -bottom-8 -left-8 w-20 h-20 rounded-full bg-emerald-400/15 blur-xl"
+                  />
+                  <div className="relative flex items-start justify-between gap-2 w-full">
+                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-amber-400/15 border border-amber-300/40 backdrop-blur-sm flex items-center justify-center shrink-0 text-amber-300">
+                      <IndianRupee className="w-5 h-5 sm:w-6 sm:h-6 stroke-[2.5]" />
                     </div>
-                    <span className="w-7 h-7 rounded-full bg-white/20 flex items-center justify-center shrink-0">
-                      <Send className="w-3.5 h-3.5" />
+                    <span className="w-7 h-7 rounded-full bg-white/10 border border-white/20 flex items-center justify-center shrink-0 text-amber-200 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
+                      <ArrowUpRight className="w-3.5 h-3.5 stroke-[2.5]" />
                     </span>
                   </div>
 
-                  <div className="min-w-0 w-full mt-1">
-                    <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
-                      Broadcasts
+                  <div className="relative min-w-0 w-full mt-1">
+                    <div className="flex items-baseline gap-1.5 min-w-0">
+                      <span className="font-display text-base sm:text-xl font-black text-white leading-tight truncate tabular-nums">
+                        ₹{overviewMonthRevenue.toLocaleString('en-IN')}
+                      </span>
                     </div>
-                    <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5">
-                      Automated Utility alerts
+                    <p className="text-[11px] sm:text-xs font-bold text-amber-200/95 truncate mt-0.5 tabular-nums">
+                      Revenue ·{' '}
+                      {overviewMonthDue > 0
+                        ? `₹${overviewMonthDue.toLocaleString('en-IN')} due`
+                        : overviewAllTimeRevenue > overviewMonthRevenue
+                        ? `Total ₹${overviewAllTimeRevenue.toLocaleString('en-IN')}`
+                        : 'This month'}
                     </p>
                   </div>
                 </button>
@@ -4681,18 +4613,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           );
         })()}
 
-        {/* TAB 7: AUTOMATED UTILITY WHATSAPP BROADCAST MANAGER (ZERO MANUAL TYPING) */}
-        {ownerSection === 'broadcasts' && (
-          <BroadcastManager
-            libraryId={libraryId}
-            libraryName={library?.name || 'Ekā Study Library'}
-            students={students}
-            shifts={shifts}
-            onBackToOverview={() => handleSwitchSection('overview')}
-          />
-        )}
-
-        {/* TAB 8: MONTHLY FEES MANAGEMENT */}
+        {/* TAB 7: MONTHLY FEES MANAGEMENT */}
         {ownerSection === 'fees' && (() => {
           const formatMonthYearLabel = (monthKey: string): string => {
             const [yStr, mStr] = monthKey.split('-');
@@ -5407,9 +5328,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             const isActive =
               ownerSection === tab.id ||
               (tab.id === 'overview' &&
-                (ownerSection === 'attendance' ||
-                  ownerSection === 'qrcodes' ||
-                  ownerSection === 'broadcasts'));
+                (ownerSection === 'attendance' || ownerSection === 'qrcodes'));
             return (
               <button
                 key={tab.id}
@@ -8393,104 +8312,48 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </div>
               )}
 
-              {/* Automated Meta WhatsApp Cloud API Utility Delivery Status (Zero Manual Tap) */}
+              {/* Manual WhatsApp Receipt Share */}
               {(() => {
-                const statusForStudent =
-                  autoWaStatus && autoWaStatus.studentId === receiptSuccessPopup.student.id
-                    ? autoWaStatus
-                    : null;
-
-                if (statusForStudent?.state === 'sending') {
-                  return (
-                    <div className="w-full py-3 px-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-xs font-bold flex items-center gap-2.5">
-                      <Loader2 className="w-4 h-4 animate-spin text-sky-600 shrink-0" />
-                      <div className="min-w-0">
-                        <div>Sending automated WhatsApp utility confirmation...</div>
-                        <div className="text-[10.5px] font-mono text-sky-700 truncate">
-                          Template: {statusForStudent.templateName}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                }
-
-                if (statusForStudent?.state === 'sent') {
-                  return (
-                    <div className="w-full py-3 px-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-start gap-2.5">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                      <div className="min-w-0 flex-1">
-                        <div>Automated WhatsApp Utility Notice Sent</div>
-                        <div className="text-[10.5px] font-mono text-emerald-700 truncate mt-0.5">
-                          {statusForStudent.templateName} · +{statusForStudent.phone}
-                        </div>
-                        {statusForStudent.messageId && (
-                          <div className="text-[10px] font-mono text-emerald-600/90 truncate">
-                            Meta ID: {statusForStudent.messageId}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                }
-
-                if (statusForStudent?.state === 'failed') {
-                  return (
-                    <div className="w-full p-3 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs space-y-2">
-                      <div className="flex items-start gap-2 font-bold">
-                        <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <div>Automated WhatsApp Delivery Pending / Failed</div>
-                          {statusForStudent.error && (
-                            <div className="text-[10.5px] font-semibold text-rose-700 break-words mt-0.5">
-                              {statusForStudent.error}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      {statusForStudent.retryPayload && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const retry = statusForStudent.retryPayload;
-                            if (!retry) return;
-                            if (retry.mode === 'admission') {
-                              void runAutoAdmissionWhatsApp(retry.student);
-                            } else {
-                              void runAutoRenewalWhatsApp(
-                                retry.student,
-                                retry.paidAmount ?? receiptSuccessPopup.paidAmount,
-                                retry.validTill ?? receiptSuccessPopup.validTill
-                              );
-                            }
-                          }}
-                          className="w-full py-2 px-3 rounded-xl bg-[#1B4332] hover:bg-[#143326] text-white text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Retry Automated WhatsApp Send</span>
-                        </button>
-                      )}
-                    </div>
-                  );
-                }
-
-                return (
+                const manualWaUrl = getInstantReceiptWhatsAppUrl(receiptSuccessPopup.student, {
+                  receiptType: receiptSuccessPopup.receiptType,
+                  monthKey: receiptSuccessPopup.monthKey,
+                  overrides: {
+                    receiptType: receiptSuccessPopup.receiptType,
+                    totalFees: receiptSuccessPopup.totalFee,
+                    discount: receiptSuccessPopup.discount,
+                    paidAmount: receiptSuccessPopup.paidAmount,
+                    dueAmount: receiptSuccessPopup.dueAmount,
+                  },
+                });
+                return manualWaUrl ? (
+                  <a
+                    {...getWhatsAppLinkProps(manualWaUrl)}
+                    onClick={() => {
+                      void forcePersistReceiptForStudent(receiptSuccessPopup.student, {
+                        receiptType: receiptSuccessPopup.receiptType,
+                        monthKey: receiptSuccessPopup.monthKey,
+                        overrides: {
+                          receiptType: receiptSuccessPopup.receiptType,
+                          totalFees: receiptSuccessPopup.totalFee,
+                          discount: receiptSuccessPopup.discount,
+                          paidAmount: receiptSuccessPopup.paidAmount,
+                          dueAmount: receiptSuccessPopup.dueAmount,
+                        },
+                      });
+                    }}
+                    className="w-full py-3 px-4 rounded-2xl bg-[#25D366] hover:bg-[#1ebe5a] border-b-4 border-[#1da851] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all active:translate-y-[2px]"
+                  >
+                    <MessageCircle className="w-4 h-4 stroke-[2.5]" />
+                    <span>Send Receipt on WhatsApp</span>
+                  </a>
+                ) : (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (receiptSuccessPopup.receiptType === 'Admission Receipt') {
-                        void runAutoAdmissionWhatsApp(receiptSuccessPopup.student);
-                      } else {
-                        void runAutoRenewalWhatsApp(
-                          receiptSuccessPopup.student,
-                          receiptSuccessPopup.paidAmount,
-                          receiptSuccessPopup.validTill
-                        );
-                      }
-                    }}
-                    className="w-full py-3 px-4 rounded-2xl bg-[#1B4332] hover:bg-[#143326] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all"
+                    onClick={() => handleMissingPhoneForWhatsApp(receiptSuccessPopup.student)}
+                    className="w-full py-3 px-4 rounded-2xl bg-[#25D366] hover:bg-[#1ebe5a] border-b-4 border-[#1da851] text-white font-display text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-all active:translate-y-[2px]"
                   >
-                    <Send className="w-4 h-4" />
-                    <span>Trigger Automated WhatsApp Utility</span>
+                    <MessageCircle className="w-4 h-4 stroke-[2.5]" />
+                    <span>Send Receipt on WhatsApp</span>
                   </button>
                 );
               })()}

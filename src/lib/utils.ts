@@ -4,6 +4,7 @@
  */
 
 import confetti from 'canvas-confetti';
+import { getIstDateTimeParts } from './shiftTiming';
 
 /**
  * Fires celebratory Duolingo-style confetti
@@ -93,6 +94,41 @@ export function isExpiringIn2DaysOrToday(endDateStr: string): boolean {
 export function isExpired(endDateStr: string): boolean {
   const days = calculateDaysRemaining(endDateStr);
   return days < 0;
+}
+
+function parseDateKeyToUtcMidnightMs(dateKey: string): number | null {
+  const match = (dateKey || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return Date.UTC(year, month - 1, day);
+}
+
+/**
+ * Returns integer calendar days remaining relative to IST (Asia/Kolkata) midnight (12:00 AM).
+ *  0  => expires today (starting 12:00 AM IST, ready for morning outreach before 7:00 AM)
+ * < 0 => overdue / already past subscription_end date
+ *  1  => expires tomorrow
+ */
+export function getIstCalendarDaysRemaining(endDateStr: string, now: Date = new Date()): number | null {
+  const targetMs = parseDateKeyToUtcMidnightMs(endDateStr);
+  if (targetMs === null) return null;
+  const todayIstKey = getIstDateTimeParts(now).dateKey;
+  const todayIstMs = parseDateKeyToUtcMidnightMs(todayIstKey);
+  if (todayIstMs === null) return null;
+  return Math.round((targetMs - todayIstMs) / (1000 * 60 * 60 * 24));
+}
+
+/**
+ * True when an active subscription expires today (from 12:00 AM midnight IST) or is overdue.
+ * Enables admins to manually process WhatsApp renewals before 7:00 AM library opening hours.
+ */
+export function isDueForMorningRenewalOutreach(endDateStr: string, now: Date = new Date()): boolean {
+  const daysRemaining = getIstCalendarDaysRemaining(endDateStr, now);
+  return daysRemaining !== null && daysRemaining <= 0;
 }
 
 export function formatFriendlyDate(dateStr: string): string {

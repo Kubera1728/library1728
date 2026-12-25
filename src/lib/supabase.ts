@@ -8,6 +8,7 @@ import {
   AttendanceRecord,
   BroadcastRequest,
   FeePayment,
+  GymPlan,
   Library,
   LoginRecord,
   SeatQrReference,
@@ -23,7 +24,12 @@ import {
   normalizeSeatLabel,
 } from './seatQrGenerator';
 import { getIstDateTimeParts, validateStudentShiftTiming } from './shiftTiming';
-import { parseFeeBreakdownMeta, upsertFeeBreakdownMetaTag, upsertReceiptIdTag } from './utils';
+import {
+  parseFeeBreakdownMeta,
+  upsertFeeBreakdownMetaTag,
+  upsertGymFeeMetaTag,
+  upsertReceiptIdTag,
+} from './utils';
 
 // Storage keys for dynamic Supabase settings
 const STORAGE_KEY_URL = 'studylingo_supabase_url';
@@ -2141,6 +2147,218 @@ export const dataService = {
     await apiPostJson('/api/store/sync', { deleteShiftId: id });
   },
 
+  // Gym Plans ("Make Your Own Plan" — strictly scoped to venue_type = 'gym')
+  async getGymPlansByVenue(venueId: string): Promise<GymPlan[]> {
+    const cleanVenueId = (venueId || '').trim();
+    if (!cleanVenueId) return [];
+
+    const readLocalGymPlans = (): GymPlan[] => {
+      if (typeof window === 'undefined') return [];
+      try {
+        const raw = localStorage.getItem(`eka_gym_plans_v1_${cleanVenueId}`);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? (parsed as GymPlan[]) : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const writeLocalGymPlans = (plans: GymPlan[]) => {
+      if (typeof window === 'undefined') return;
+      try {
+        localStorage.setItem(`eka_gym_plans_v1_${cleanVenueId}`, JSON.stringify(plans));
+      } catch {
+        // ignore quota errors
+      }
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      const { data, error } = await client
+        .from('gym_plans')
+        .select('*')
+        .eq('venue_id', cleanVenueId)
+        .order('created_at', { ascending: true });
+
+      if (error) {
+        if (isMissingRelationError(error)) {
+          return readLocalGymPlans();
+        }
+        console.warn('Supabase getGymPlansByVenue fallback to local:', error.message);
+        return readLocalGymPlans();
+      }
+
+      const normalized = ((data || []) as GymPlan[]).map((p) => ({
+        ...p,
+        duration_days: Math.max(1, Number(p.duration_days) || 30),
+        bonus_days: Math.max(0, Number(p.bonus_days) || 0),
+        total_sessions:
+          p.total_sessions !== null && p.total_sessions !== undefined
+            ? Math.max(0, Number(p.total_sessions) || 0)
+            : null,
+        registration_fee: Math.max(0, Number(p.registration_fee) || 0),
+        registration_new_only: p.registration_new_only !== false,
+        plan_fee: Math.max(0, Number(p.plan_fee) || 0),
+        addon_fee: Math.max(0, Number(p.addon_fee) || 0),
+        is_active: p.is_active !== false,
+      }));
+      writeLocalGymPlans(normalized);
+      return normalized;
+    }
+
+    return readLocalGymPlans();
+  },
+
+  async createGymPlan(plan: GymPlan): Promise<GymPlan> {
+    const cleanVenueId = (plan.venue_id || '').trim();
+    const nowIso = new Date().toISOString();
+    const cleanPlan: GymPlan = {
+      id: plan.id,
+      venue_id: cleanVenueId,
+      name: plan.name.trim(),
+      category: plan.category,
+      duration_days: Math.max(1, Math.round(Number(plan.duration_days) || 30)),
+      bonus_days: Math.max(0, Math.round(Number(plan.bonus_days) || 0)),
+      total_sessions:
+        plan.total_sessions !== null && plan.total_sessions !== undefined && Number(plan.total_sessions) > 0
+          ? Math.round(Number(plan.total_sessions))
+          : null,
+      registration_fee: Math.max(0, Math.round(Number(plan.registration_fee) || 0)),
+      registration_new_only: plan.registration_new_only !== false,
+      plan_fee: Math.max(0, Math.round(Number(plan.plan_fee) || 0)),
+      addon_fee: Math.max(0, Math.round(Number(plan.addon_fee) || 0)),
+      is_active: plan.is_active !== false,
+      created_at: plan.created_at || nowIso,
+      updated_at: nowIso,
+    };
+
+    const persistLocal = () => {
+      if (typeof window === 'undefined') return;
+      try {
+        const key = `eka_gym_plans_v1_${cleanVenueId}`;
+        const raw = localStorage.getItem(key);
+        const list: GymPlan[] = raw ? JSON.parse(raw) : [];
+        const next = [...list.filter((p) => p.id !== cleanPlan.id), cleanPlan];
+        localStorage.setItem(key, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      const { error } = await client.from('gym_plans').insert({
+        id: cleanPlan.id,
+        venue_id: cleanPlan.venue_id,
+        name: cleanPlan.name,
+        category: cleanPlan.category,
+        duration_days: cleanPlan.duration_days,
+        bonus_days: cleanPlan.bonus_days,
+        total_sessions: cleanPlan.total_sessions,
+        registration_fee: cleanPlan.registration_fee,
+        registration_new_only: cleanPlan.registration_new_only,
+        plan_fee: cleanPlan.plan_fee,
+        addon_fee: cleanPlan.addon_fee,
+        is_active: cleanPlan.is_active,
+      });
+      if (error && !isMissingRelationError(error)) {
+        console.warn('Supabase createGymPlan error:', error.message);
+        throw new Error(error.message);
+      }
+    }
+
+    persistLocal();
+    return cleanPlan;
+  },
+
+  async updateGymPlan(plan: GymPlan): Promise<GymPlan> {
+    const cleanVenueId = (plan.venue_id || '').trim();
+    const nowIso = new Date().toISOString();
+    const cleanPlan: GymPlan = {
+      ...plan,
+      venue_id: cleanVenueId,
+      name: plan.name.trim(),
+      duration_days: Math.max(1, Math.round(Number(plan.duration_days) || 30)),
+      bonus_days: Math.max(0, Math.round(Number(plan.bonus_days) || 0)),
+      total_sessions:
+        plan.total_sessions !== null && plan.total_sessions !== undefined && Number(plan.total_sessions) > 0
+          ? Math.round(Number(plan.total_sessions))
+          : null,
+      registration_fee: Math.max(0, Math.round(Number(plan.registration_fee) || 0)),
+      registration_new_only: plan.registration_new_only !== false,
+      plan_fee: Math.max(0, Math.round(Number(plan.plan_fee) || 0)),
+      addon_fee: Math.max(0, Math.round(Number(plan.addon_fee) || 0)),
+      is_active: plan.is_active !== false,
+      updated_at: nowIso,
+    };
+
+    const persistLocal = () => {
+      if (typeof window === 'undefined') return;
+      try {
+        const key = `eka_gym_plans_v1_${cleanVenueId}`;
+        const raw = localStorage.getItem(key);
+        const list: GymPlan[] = raw ? JSON.parse(raw) : [];
+        const exists = list.some((p) => p.id === cleanPlan.id);
+        const next = exists
+          ? list.map((p) => (p.id === cleanPlan.id ? cleanPlan : p))
+          : [...list, cleanPlan];
+        localStorage.setItem(key, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      const { error } = await client
+        .from('gym_plans')
+        .update({
+          name: cleanPlan.name,
+          category: cleanPlan.category,
+          duration_days: cleanPlan.duration_days,
+          bonus_days: cleanPlan.bonus_days,
+          total_sessions: cleanPlan.total_sessions,
+          registration_fee: cleanPlan.registration_fee,
+          registration_new_only: cleanPlan.registration_new_only,
+          plan_fee: cleanPlan.plan_fee,
+          addon_fee: cleanPlan.addon_fee,
+          is_active: cleanPlan.is_active,
+          updated_at: nowIso,
+        })
+        .eq('id', cleanPlan.id);
+      if (error && !isMissingRelationError(error)) {
+        console.warn('Supabase updateGymPlan error:', error.message);
+        throw new Error(error.message);
+      }
+    }
+
+    persistLocal();
+    return cleanPlan;
+  },
+
+  async deleteGymPlan(id: string, venueId: string): Promise<void> {
+    const cleanVenueId = (venueId || '').trim();
+    const client = getSupabaseClient();
+    if (client) {
+      const { error } = await client.from('gym_plans').delete().eq('id', id);
+      if (error && !isMissingRelationError(error)) {
+        console.warn('Supabase deleteGymPlan error:', error.message);
+        throw new Error(error.message);
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const key = `eka_gym_plans_v1_${cleanVenueId}`;
+        const raw = localStorage.getItem(key);
+        const list: GymPlan[] = raw ? JSON.parse(raw) : [];
+        localStorage.setItem(key, JSON.stringify(list.filter((p) => p.id !== id)));
+      } catch {
+        // ignore quota errors
+      }
+    }
+  },
+
   // Seed sample starter data (useful for demonstration & testing)
   async seedStarterData(): Promise<{ success: boolean; message: string }> {
     const today = new Date();
@@ -3500,6 +3718,12 @@ export const dataService = {
     discount,
     paidAmount,
     dueAmount,
+    registrationFee,
+    planFee,
+    addonFee,
+    bonusDays,
+    totalSessions,
+    planName,
     paymentMode,
     receiptType,
   }: {
@@ -3512,6 +3736,12 @@ export const dataService = {
     discount?: number;
     paidAmount?: number;
     dueAmount?: number;
+    registrationFee?: number;
+    planFee?: number;
+    addonFee?: number;
+    bonusDays?: number;
+    totalSessions?: number | null;
+    planName?: string;
     paymentMode?: string;
     receiptType?: 'Admission' | 'Renewal';
   }): Promise<FeePayment[]> {
@@ -3539,6 +3769,21 @@ export const dataService = {
           : Math.max(0, resolvedTotalFee - resolvedDiscount - resolvedPaid)
       )
     );
+    const hasGymBreakdown =
+      registrationFee !== undefined ||
+      planFee !== undefined ||
+      addonFee !== undefined ||
+      bonusDays !== undefined ||
+      planName !== undefined;
+    const resolvedRegFee = Math.max(0, Math.round(Number(registrationFee) || 0));
+    const resolvedPlanFee = Math.max(0, Math.round(Number(planFee) || 0));
+    const resolvedAddonFee = Math.max(0, Math.round(Number(addonFee) || 0));
+    const resolvedBonusDays = Math.max(0, Math.round(Number(bonusDays) || 0));
+    const resolvedSessions =
+      totalSessions !== null && totalSessions !== undefined && Number(totalSessions) > 0
+        ? Math.round(Number(totalSessions))
+        : null;
+    const resolvedPlanName = (planName || '').trim() || undefined;
     const resolvedMode = (paymentMode || 'Cash').trim() || 'Cash';
     const resolvedType: 'Admission' | 'Renewal' =
       receiptType === 'Renewal' ? 'Renewal' : 'Admission';
@@ -3559,6 +3804,16 @@ export const dataService = {
       discount: idx === 0 ? resolvedDiscount : 0,
       paid_amount: idx === 0 ? resolvedPaid : 0,
       due_amount: idx === 0 ? resolvedDue : 0,
+      ...(hasGymBreakdown
+        ? {
+            registration_fee: idx === 0 ? resolvedRegFee : 0,
+            plan_fee: idx === 0 ? resolvedPlanFee : 0,
+            addon_fee: idx === 0 ? resolvedAddonFee : 0,
+            bonus_days: idx === 0 ? resolvedBonusDays : 0,
+            total_sessions: idx === 0 ? resolvedSessions : null,
+            plan_name: idx === 0 ? resolvedPlanName : undefined,
+          }
+        : {}),
       payment_mode: resolvedMode,
       receipt_type: resolvedType,
       status: 'paid',
@@ -3567,7 +3822,19 @@ export const dataService = {
       updated_at: nowIso,
     }));
 
-    const coreRecords = records.map(
+    const baseRecordsWithoutGymCols = records.map(
+      ({
+        registration_fee: _rf,
+        plan_fee: _pf,
+        addon_fee: _af,
+        bonus_days: _bd,
+        total_sessions: _ts,
+        plan_name: _pn,
+        ...rest
+      }) => rest
+    );
+
+    const coreRecords = baseRecordsWithoutGymCols.map(
       ({
         total_fee: _tf,
         discount: _d,
@@ -3587,7 +3854,9 @@ export const dataService = {
         try {
           const { error } = await client
             .from('fee_payments')
-            .upsert(records, { onConflict: 'library_id,student_id,month_key' });
+            .upsert(hasGymBreakdown ? records : baseRecordsWithoutGymCols, {
+              onConflict: 'library_id,student_id,month_key',
+            });
           if (!error) {
             persistedInTable = true;
           } else if (isMissingRelationError(error)) {
@@ -3597,15 +3866,41 @@ export const dataService = {
             error.code === 'PGRST204' ||
             error.code === '42703'
           ) {
-            // Table exists without the optional breakdown columns yet: retry core columns & persist breakdown in notes
-            const retry = await client
-              .from('fee_payments')
-              .upsert(coreRecords, { onConflict: 'library_id,student_id,month_key' });
-            if (!retry.error) {
-              persistedInTable = true;
-              usedLegacyColumnsFallback = true;
+            // Table exists without the optional breakdown columns yet: retry without gym cols first, then core columns
+            if (hasGymBreakdown) {
+              const retryBase = await client
+                .from('fee_payments')
+                .upsert(baseRecordsWithoutGymCols, { onConflict: 'library_id,student_id,month_key' });
+              if (!retryBase.error) {
+                persistedInTable = true;
+                usedLegacyColumnsFallback = true;
+              } else if (
+                (retryBase.error.message || '').toLowerCase().includes('column') ||
+                retryBase.error.code === 'PGRST204' ||
+                retryBase.error.code === '42703'
+              ) {
+                const retryCore = await client
+                  .from('fee_payments')
+                  .upsert(coreRecords, { onConflict: 'library_id,student_id,month_key' });
+                if (!retryCore.error) {
+                  persistedInTable = true;
+                  usedLegacyColumnsFallback = true;
+                } else {
+                  throw new Error(retryCore.error.message);
+                }
+              } else {
+                throw new Error(retryBase.error.message);
+              }
             } else {
-              throw new Error(retry.error.message);
+              const retry = await client
+                .from('fee_payments')
+                .upsert(coreRecords, { onConflict: 'library_id,student_id,month_key' });
+              if (!retry.error) {
+                persistedInTable = true;
+                usedLegacyColumnsFallback = true;
+              } else {
+                throw new Error(retry.error.message);
+              }
             }
           } else {
             throw new Error(error.message);
@@ -3626,6 +3921,16 @@ export const dataService = {
           paymentMode: resolvedMode,
           receiptType: resolvedType,
         });
+        if (hasGymBreakdown) {
+          updatedNotes = upsertGymFeeMetaTag(updatedNotes, {
+            registrationFee: resolvedRegFee,
+            planFee: resolvedPlanFee,
+            addonFee: resolvedAddonFee,
+            bonusDays: resolvedBonusDays,
+            totalSessions: resolvedSessions,
+            planName: resolvedPlanName,
+          });
+        }
         uniqueMonths.forEach((monthKey, idx) => {
           updatedNotes = upsertFeePaidNoteTag(
             updatedNotes,
@@ -3698,6 +4003,12 @@ export const dataService = {
     discount,
     paidAmount,
     dueAmount,
+    registrationFee,
+    planFee,
+    addonFee,
+    bonusDays,
+    totalSessions,
+    planName,
     paymentMode,
     receiptType,
   }: {
@@ -3710,6 +4021,12 @@ export const dataService = {
     discount?: number;
     paidAmount?: number;
     dueAmount?: number;
+    registrationFee?: number;
+    planFee?: number;
+    addonFee?: number;
+    bonusDays?: number;
+    totalSessions?: number | null;
+    planName?: string;
     paymentMode?: string;
     receiptType?: 'Admission' | 'Renewal';
   }): Promise<FeePayment> {
@@ -3723,6 +4040,12 @@ export const dataService = {
       discount,
       paidAmount,
       dueAmount,
+      registrationFee,
+      planFee,
+      addonFee,
+      bonusDays,
+      totalSessions,
+      planName,
       paymentMode,
       receiptType,
     });

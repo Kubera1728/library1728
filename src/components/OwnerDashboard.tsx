@@ -50,7 +50,7 @@ import {
   Printer,
   Dumbbell,
 } from 'lucide-react';
-import { AttendanceRecord, FeePayment, Library, Shift, Student, normalizeVenueType } from '../types/database';
+import { AttendanceRecord, FeePayment, GymPlan, Library, Shift, Student, normalizeVenueType } from '../types/database';
 import {
   dataService,
   isValidStudentPin,
@@ -95,11 +95,19 @@ import {
   isStudentExited,
   isValidWhatsAppPhone,
   parseFeeBreakdownMeta,
+  parseGymFeeMeta,
   stripSystemNoteTags,
   upsertFeeBreakdownMetaTag,
+  upsertGymFeeMetaTag,
   playSound,
   fireDuolingoConfetti,
 } from '../lib/utils';
+import {
+  computeGymExpiryDate,
+  computeGymPlanTotals,
+  computeGymRenewalDatesFromPlan,
+  formatGymDurationLabel,
+} from '../lib/gymPlans';
 import { EkaSigmaIcon } from './EkaLogoMark';
 import {
   buildInstantReceiptShareUrl,
@@ -110,6 +118,7 @@ import {
 } from '../lib/receiptGenerator';
 import { BulkReceiptBatchModal, SingleReceiptModal } from './ReceiptPrintModal';
 import { LibraryQrCard } from './LibraryQrCard';
+import { GymPlansSection } from './GymPlansSection';
 
 export type OwnerNavSection =
   | 'overview'
@@ -133,6 +142,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const [library, setLibrary] = useState<Library | null>(null);
   const [students, setStudents] = useState<Student[]>([]);
   const [shifts, setShifts] = useState<Shift[]>([]);
+  const [gymPlans, setGymPlans] = useState<GymPlan[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -266,6 +276,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     discount: number;
     paidAmount: number;
     dueAmount: number;
+    registrationFee?: number;
+    planFee?: number;
+    addonFee?: number;
+    bonusDays?: number;
+    totalSessions?: number | null;
+    planName?: string;
     validTill: string;
   } | null>(null);
   const [quickWaError, setQuickWaError] = useState<{
@@ -497,6 +513,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         discount?: number;
         paidAmount?: number;
         dueAmount?: number;
+        registrationFee?: number;
+        planFee?: number;
+        addonFee?: number;
+        bonusDays?: number;
+        totalSessions?: number | null;
+        planName?: string;
       };
     }
   ) => {
@@ -513,7 +535,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         monthKey: options?.monthKey,
         overrides: {
           ...(baseOverrides || {}),
-          ...(resolvedPin ? { studentPin: resolvedPin } : {}),
+          venueType: isGym ? 'gym' : 'library',
+          ...(!isGym && resolvedPin ? { studentPin: resolvedPin } : {}),
         },
       });
       persistShortReceiptInBackground(receiptData, undefined, true);
@@ -533,6 +556,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         discount?: number;
         paidAmount?: number;
         dueAmount?: number;
+        registrationFee?: number;
+        planFee?: number;
+        addonFee?: number;
+        bonusDays?: number;
+        totalSessions?: number | null;
+        planName?: string;
       };
     }
   ): string | null => {
@@ -805,6 +834,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     subscription_end: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
     student_pin: '',
     notes: '',
+    // Gym Plan fields (ignored in Library Mode)
+    gym_plan_id: '',
+    duration_days: 30,
+    bonus_days: 0,
+    total_sessions: null as number | null,
+    registration_fee: 0,
+    registration_new_only: true,
+    plan_fee: 800,
+    addon_fee: 0,
   });
 
   // Dedicated Student Subscription Renewal Modal states
@@ -825,6 +863,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     subscription_start: '',
     subscription_end: '',
     notes: '',
+    // Gym Plan fields (ignored in Library Mode)
+    gym_plan_id: '',
+    duration_days: 30,
+    bonus_days: 0,
+    total_sessions: null as number | null,
+    registration_fee: 0,
+    registration_new_only: true,
+    plan_fee: 800,
+    addon_fee: 0,
   });
 
   const loadData = async () => {
@@ -848,14 +895,22 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
       const lib = libRes.status === 'fulfilled' ? libRes.value : null;
       const libIsGym = normalizeVenueType(lib?.venue_type) === 'gym';
-      const attLogs = libIsGym
-        ? null
-        : await dataService
-            .getAttendanceByLibrary(
-              libraryId,
-              ownerSection === 'overview' ? { date: todayIst } : undefined
-            )
-            .catch(() => null);
+      const [attLogs, loadedGymPlans] = await Promise.all([
+        libIsGym
+          ? Promise.resolve(null)
+          : dataService
+              .getAttendanceByLibrary(
+                libraryId,
+                ownerSection === 'overview' ? { date: todayIst } : undefined
+              )
+              .catch(() => null),
+        libIsGym
+          ? dataService.getGymPlansByVenue(libraryId).catch(() => [] as GymPlan[])
+          : Promise.resolve(null),
+      ]);
+      if (loadedGymPlans) {
+        setGymPlans(loadedGymPlans);
+      }
 
       const studs = studsRes.status === 'fulfilled' ? studsRes.value : null;
       const customShifts = shiftsRes.status === 'fulfilled' ? shiftsRes.value : null;
@@ -1689,11 +1744,42 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
     const defaultShiftFee = getShiftFeeByString(chosenShift);
     const todayStr = getLocalDateKey();
+    const defaultGymPlan = isGym ? gymPlans[0] || null : null;
+    if (isGym && defaultGymPlan) {
+      const totals = computeGymPlanTotals(defaultGymPlan, false);
+      setStudentForm({
+        name: '',
+        phone: '',
+        seat_number: 'GYM',
+        shift: defaultGymPlan.name,
+        plan_months: Math.max(1, Math.round(totals.durationDays / 30)),
+        base_monthly_fee: totals.planFee,
+        monthly_fee: totals.totalBeforeDiscount,
+        discount: 0,
+        paid_amount: totals.totalBeforeDiscount,
+        payment_mode: 'Cash',
+        subscription_start: todayStr,
+        subscription_end: computeGymExpiryDate(todayStr, totals.durationDays, totals.bonusDays),
+        student_pin: '',
+        notes: '',
+        gym_plan_id: defaultGymPlan.id,
+        duration_days: totals.durationDays,
+        bonus_days: totals.bonusDays,
+        total_sessions: defaultGymPlan.total_sessions ?? null,
+        registration_fee: totals.registrationFee,
+        registration_new_only: defaultGymPlan.registration_new_only !== false,
+        plan_fee: totals.planFee,
+        addon_fee: totals.addonFee,
+      });
+      setShowAddModal(true);
+      return;
+    }
+
     setStudentForm({
       name: '',
       phone: '',
       seat_number: chosenSeat,
-      shift: chosenShift,
+      shift: isGym ? (shifts[0]?.name || 'General Membership') : chosenShift,
       plan_months: 1,
       base_monthly_fee: defaultShiftFee,
       monthly_fee: defaultShiftFee,
@@ -1704,8 +1790,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       subscription_end: addDaysToLocalDate(todayStr, 30),
       student_pin: '',
       notes: '',
+      gym_plan_id: '',
+      duration_days: 30,
+      bonus_days: 0,
+      total_sessions: null,
+      registration_fee: 0,
+      registration_new_only: true,
+      plan_fee: defaultShiftFee,
+      addon_fee: 0,
     });
     setShowAddModal(true);
+    if (isGym) return;
 
     // Sync live students from DB so newly assigned/removed seats are strictly filtered
     setCheckingSeatAvailability(true);
@@ -1752,6 +1847,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     const detectedPlanMonths = matchedPlan || 1;
     const detectedBaseFee = matchedPlan ? shiftRate : parsedFee;
 
+    const gymMeta = isGym ? parseGymFeeMeta(rawNotes) : null;
+    const matchedGymPlan = isGym
+      ? gymPlans.find((p) => p.name.toLowerCase() === (student.shift || '').toLowerCase()) || null
+      : null;
+
     setStudentForm({
       name: student.name,
       phone: student.phone,
@@ -1767,8 +1867,45 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       subscription_end: student.subscription_end,
       student_pin: studentPinMap[student.id] || '',
       notes: cleanNotes,
+      gym_plan_id: matchedGymPlan?.id || '',
+      duration_days: matchedGymPlan?.duration_days || detectedPlanMonths * 30,
+      bonus_days: gymMeta?.bonusDays ?? matchedGymPlan?.bonus_days ?? 0,
+      total_sessions: gymMeta?.totalSessions ?? matchedGymPlan?.total_sessions ?? null,
+      registration_fee: gymMeta?.registrationFee ?? 0,
+      registration_new_only: matchedGymPlan?.registration_new_only !== false,
+      plan_fee: gymMeta?.planFee ?? parsedFee,
+      addon_fee: gymMeta?.addonFee ?? 0,
     });
     setShowAddModal(true);
+  };
+
+  const handleSelectGymPlanForMember = (planId: string) => {
+    const plan = gymPlans.find((p) => p.id === planId);
+    if (!plan) return;
+    playSound('pop');
+    const isRenewalEdit = Boolean(editingStudent);
+    const totals = computeGymPlanTotals(plan, isRenewalEdit);
+    setStudentForm((prev) => {
+      const startStr = prev.subscription_start || getLocalDateKey();
+      const nextEnd = computeGymExpiryDate(startStr, totals.durationDays, totals.bonusDays);
+      return {
+        ...prev,
+        gym_plan_id: plan.id,
+        shift: plan.name,
+        duration_days: totals.durationDays,
+        bonus_days: totals.bonusDays,
+        total_sessions: plan.total_sessions ?? null,
+        registration_fee: totals.registrationFee,
+        registration_new_only: plan.registration_new_only !== false,
+        plan_fee: totals.planFee,
+        addon_fee: totals.addonFee,
+        plan_months: Math.max(1, Math.round(totals.durationDays / 30)),
+        base_monthly_fee: totals.planFee,
+        monthly_fee: totals.totalBeforeDiscount,
+        paid_amount: Math.max(0, totals.totalBeforeDiscount - prev.discount),
+        subscription_end: nextEnd,
+      };
+    });
   };
 
   const applyDurationMonths = (months: number) => {
@@ -1847,31 +1984,44 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       String(nowLocal.getDate()).padStart(2, '0'),
     ].join('-');
     const trimmedNotes = studentForm.notes.trim();
-    const feeVal = Math.max(0, Number(studentForm.monthly_fee) || 0);
+    const feeVal = isGym
+      ? Math.max(
+          0,
+          Math.round(Number(studentForm.registration_fee) || 0) +
+            Math.round(Number(studentForm.plan_fee) || 0) +
+            Math.round(Number(studentForm.addon_fee) || 0)
+        )
+      : Math.max(0, Number(studentForm.monthly_fee) || 0);
+    const gymRegFeeVal = isGym ? Math.max(0, Math.round(Number(studentForm.registration_fee) || 0)) : 0;
+    const gymPlanFeeVal = isGym ? Math.max(0, Math.round(Number(studentForm.plan_fee) || 0)) : 0;
+    const gymAddonFeeVal = isGym ? Math.max(0, Math.round(Number(studentForm.addon_fee) || 0)) : 0;
+    const gymBonusDaysVal = isGym ? Math.max(0, Math.round(Number(studentForm.bonus_days) || 0)) : 0;
+    const gymSessionsVal = isGym ? studentForm.total_sessions : null;
     const discountVal = Math.max(0, Math.round(Number(studentForm.discount) || 0));
     const paidVal = Math.max(0, Math.round(Number(studentForm.paid_amount) || 0));
     const dueVal = Math.max(0, feeVal - discountVal - paidVal);
     const paymentModeVal = (studentForm.payment_mode || 'Cash').trim() || 'Cash';
     const baseComposedNotes = trimmedNotes ? `${trimmedNotes} · Fee: ₹${feeVal}` : `Fee: ₹${feeVal}`;
 
-    const trimmedPin = studentForm.student_pin.trim();
+    const trimmedPin = isGym ? '' : studentForm.student_pin.trim();
 
     if (editingStudent) {
-      const existingPin = studentPinMap[editingStudent.id] || '';
-      const pinChanged = trimmedPin !== existingPin;
       let nextPinToSave: string | null = null;
-
-      if (pinChanged) {
-        if (!trimmedPin && !existingPin) {
+      if (!isGym) {
+        const existingPin = studentPinMap[editingStudent.id] || '';
+        const pinChanged = trimmedPin !== existingPin;
+        if (pinChanged) {
+          if (!trimmedPin && !existingPin) {
+            nextPinToSave = await dataService.generateUniqueStudentPin();
+          } else if (!isValidStudentPin(trimmedPin)) {
+            setStudentFormError('Student Pin must be a 4-digit numeric PIN between 1000 and 9999.');
+            return;
+          } else {
+            nextPinToSave = trimmedPin;
+          }
+        } else if (!existingPin || !isValidStudentPin(existingPin)) {
           nextPinToSave = await dataService.generateUniqueStudentPin();
-        } else if (!isValidStudentPin(trimmedPin)) {
-          setStudentFormError('Student Pin must be a 4-digit numeric PIN between 1000 and 9999.');
-          return;
-        } else {
-          nextPinToSave = trimmedPin;
         }
-      } else if (!existingPin || !isValidStudentPin(existingPin)) {
-        nextPinToSave = await dataService.generateUniqueStudentPin();
       }
 
       const isRenewalExtended =
@@ -1936,7 +2086,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         editPaidMonths = Array.from(monthsSet);
       }
 
-      const editNotesWithFeeTags = upsertFeeBreakdownMetaTag(
+      const baseEditNotesWithFee = upsertFeeBreakdownMetaTag(
         editPaidMonths.length > 0
           ? [
               finalEditNotes,
@@ -1954,6 +2104,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           receiptType: isRenewalExtended ? 'Renewal' : 'Admission',
         }
       );
+      const editNotesWithFeeTags = isGym
+        ? upsertGymFeeMetaTag(baseEditNotesWithFee, {
+            registrationFee: gymRegFeeVal,
+            planFee: gymPlanFeeVal,
+            addonFee: gymAddonFeeVal,
+            bonusDays: gymBonusDaysVal,
+            totalSessions: gymSessionsVal,
+            planName: studentForm.shift,
+          })
+        : baseEditNotesWithFee;
 
       try {
         if (nextPinToSave) {
@@ -1997,6 +2157,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               discount: discountVal,
               paidAmount: paidVal,
               dueAmount: dueVal,
+              ...(isGym
+                ? {
+                    registrationFee: gymRegFeeVal,
+                    planFee: gymPlanFeeVal,
+                    addonFee: gymAddonFeeVal,
+                    bonusDays: gymBonusDaysVal,
+                    totalSessions: gymSessionsVal,
+                    planName: studentForm.shift,
+                  }
+                : {}),
               paymentMode: paymentModeVal,
               receiptType: 'Renewal',
             })
@@ -2017,14 +2187,26 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           fireDuolingoConfetti();
           setReceiptSuccessPopup({
             student: updatedStudentPayload,
-            title: 'Subscription Updated & Renewed!',
-            subtitle: `Seat #${cleanSeat} · ${updatedStudentPayload.shift}`,
+            title: isGym ? 'Membership Updated & Renewed!' : 'Subscription Updated & Renewed!',
+            subtitle: isGym
+              ? `${updatedStudentPayload.shift}`
+              : `Seat #${cleanSeat} · ${updatedStudentPayload.shift}`,
             receiptType: 'Renewal Receipt',
             monthKey: editPaidMonths[0] || todayStr.slice(0, 7),
             totalFee: feeVal,
             discount: discountVal,
             paidAmount: paidVal,
             dueAmount: dueVal,
+            ...(isGym
+              ? {
+                  registrationFee: gymRegFeeVal,
+                  planFee: gymPlanFeeVal,
+                  addonFee: gymAddonFeeVal,
+                  bonusDays: gymBonusDaysVal,
+                  totalSessions: gymSessionsVal,
+                  planName: studentForm.shift,
+                }
+              : {}),
             validTill: updatedStudentPayload.subscription_end,
           });
         }
@@ -2033,13 +2215,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         setStudentFormError(`Error updating student: ${err.message}`);
       }
     } else {
-      if (trimmedPin && !isValidStudentPin(trimmedPin)) {
+      if (!isGym && trimmedPin && !isValidStudentPin(trimmedPin)) {
         setStudentFormError('Student Pin must be a 4-digit numeric PIN between 1000 and 9999.');
         return;
       }
 
       const studentId = 'stu_' + Math.random().toString(36).substring(2, 9);
-      const generatedPin = trimmedPin || (await dataService.generateUniqueStudentPin());
+      const generatedPin = isGym ? '' : trimmedPin || (await dataService.generateUniqueStudentPin());
 
       const currentMonthKey = todayStr.slice(0, 7);
       const startMonthKey = (studentForm.subscription_start || todayStr).slice(0, 7);
@@ -2070,7 +2252,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         .map((mKey, idx) => `[FEE_PAID:${mKey}:${todayStr}:${idx === 0 ? paidVal : 0}]`)
         .join(' ');
 
-      const finalNewNotes = upsertFeeBreakdownMetaTag(
+      const baseNewNotes = upsertFeeBreakdownMetaTag(
         `${baseComposedNotes} [JOINED:${todayStr}] ${feeTags}`.trim(),
         {
           totalFee: feeVal,
@@ -2081,6 +2263,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           receiptType: 'Admission',
         }
       );
+      const finalNewNotes = isGym
+        ? upsertGymFeeMetaTag(baseNewNotes, {
+            registrationFee: gymRegFeeVal,
+            planFee: gymPlanFeeVal,
+            addonFee: gymAddonFeeVal,
+            bonusDays: gymBonusDaysVal,
+            totalSessions: gymSessionsVal,
+            planName: studentForm.shift,
+          })
+        : baseNewNotes;
 
       const newStudent: Student = {
         id: studentId,
@@ -2092,13 +2284,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         subscription_start: studentForm.subscription_start,
         subscription_end: studentForm.subscription_end,
         is_active: true,
-        student_pin: generatedPin,
+        student_pin: isGym ? undefined : generatedPin,
         notes: finalNewNotes,
       };
 
       try {
         await dataService.createStudent(newStudent, generatedPin);
-        setStudentPinMap((prev) => ({ ...prev, [studentId]: generatedPin }));
+        if (!isGym && generatedPin) {
+          setStudentPinMap((prev) => ({ ...prev, [studentId]: generatedPin }));
+        }
         const savedFees = await dataService
           .markFeePaymentsPaid({
             libraryId,
@@ -2110,6 +2304,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             discount: discountVal,
             paidAmount: paidVal,
             dueAmount: dueVal,
+            ...(isGym
+              ? {
+                  registrationFee: gymRegFeeVal,
+                  planFee: gymPlanFeeVal,
+                  addonFee: gymAddonFeeVal,
+                  bonusDays: gymBonusDaysVal,
+                  totalSessions: gymSessionsVal,
+                  planName: studentForm.shift,
+                }
+              : {}),
             paymentMode: paymentModeVal,
             receiptType: 'Admission',
           })
@@ -2124,6 +2328,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               discount: idx === 0 ? discountVal : 0,
               paid_amount: idx === 0 ? paidVal : 0,
               due_amount: idx === 0 ? dueVal : 0,
+              ...(isGym && idx === 0
+                ? {
+                    registration_fee: gymRegFeeVal,
+                    plan_fee: gymPlanFeeVal,
+                    addon_fee: gymAddonFeeVal,
+                    bonus_days: gymBonusDaysVal,
+                    total_sessions: gymSessionsVal,
+                    plan_name: studentForm.shift,
+                  }
+                : {}),
               payment_mode: paymentModeVal,
               receipt_type: 'Admission' as const,
               status: 'paid' as const,
@@ -2144,14 +2358,24 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         setShowAddModal(false);
         setReceiptSuccessPopup({
           student: newStudent,
-          title: 'Seat Assigned Successfully!',
-          subtitle: `Seat #${cleanSeat} · ${newStudent.shift}`,
+          title: isGym ? 'Member Added Successfully!' : 'Seat Assigned Successfully!',
+          subtitle: isGym ? `${newStudent.shift}` : `Seat #${cleanSeat} · ${newStudent.shift}`,
           receiptType: 'Admission Receipt',
           monthKey: admissionPaidMonths[0] || todayStr.slice(0, 7),
           totalFee: feeVal,
           discount: discountVal,
           paidAmount: paidVal,
           dueAmount: dueVal,
+          ...(isGym
+            ? {
+                registrationFee: gymRegFeeVal,
+                planFee: gymPlanFeeVal,
+                addonFee: gymAddonFeeVal,
+                bonusDays: gymBonusDaysVal,
+                totalSessions: gymSessionsVal,
+                planName: studentForm.shift,
+              }
+            : {}),
           validTill: newStudent.subscription_end,
         });
         loadData();
@@ -2206,10 +2430,47 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     const cleanNotes = stripSystemNoteTags(rawNotes);
     const { nextStartStr, nextEndStr } = computeRenewalDates(student, 1);
 
+    if (isGym) {
+      const matchedGymPlan =
+        gymPlans.find((p) => p.name.toLowerCase() === (student.shift || '').toLowerCase()) ||
+        gymPlans[0] ||
+        null;
+      if (matchedGymPlan) {
+        const totals = computeGymPlanTotals(matchedGymPlan, true);
+        const { nextStartStr: gymStart, nextEndStr: gymEnd } = computeGymRenewalDatesFromPlan(
+          student,
+          totals.durationDays,
+          totals.bonusDays
+        );
+        setRenewForm({
+          plan_months: Math.max(1, Math.round(totals.durationDays / 30)),
+          shift: matchedGymPlan.name,
+          seat_number: 'GYM',
+          base_monthly_fee: totals.planFee,
+          monthly_fee: totals.totalBeforeDiscount,
+          discount: 0,
+          paid_amount: totals.totalBeforeDiscount,
+          payment_mode: prevMeta?.paymentMode || 'Cash',
+          subscription_start: gymStart,
+          subscription_end: gymEnd,
+          notes: cleanNotes,
+          gym_plan_id: matchedGymPlan.id,
+          duration_days: totals.durationDays,
+          bonus_days: totals.bonusDays,
+          total_sessions: matchedGymPlan.total_sessions ?? null,
+          registration_fee: totals.registrationFee,
+          registration_new_only: matchedGymPlan.registration_new_only !== false,
+          plan_fee: totals.planFee,
+          addon_fee: totals.addonFee,
+        });
+        return;
+      }
+    }
+
     setRenewForm({
       plan_months: 1,
       shift: student.shift,
-      seat_number: normalizeSeatLabel(student.seat_number),
+      seat_number: isGym ? 'GYM' : normalizeSeatLabel(student.seat_number),
       base_monthly_fee: unitMonthlyFee,
       monthly_fee: unitMonthlyFee,
       discount: 0,
@@ -2218,7 +2479,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       subscription_start: nextStartStr,
       subscription_end: nextEndStr,
       notes: cleanNotes,
+      gym_plan_id: '',
+      duration_days: 30,
+      bonus_days: 0,
+      total_sessions: null,
+      registration_fee: 0,
+      registration_new_only: true,
+      plan_fee: unitMonthlyFee,
+      addon_fee: 0,
     });
+
+    if (isGym) return;
 
     // Live refresh so shift/seat switching checks latest occupancy
     setCheckingSeatAvailability(true);
@@ -2230,6 +2501,40 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     } finally {
       setCheckingSeatAvailability(false);
     }
+  };
+
+  const handleSelectGymPlanForRenewal = (planId: string) => {
+    if (!renewStudentTarget) return;
+    const plan = gymPlans.find((p) => p.id === planId);
+    if (!plan) return;
+    playSound('pop');
+    const totals = computeGymPlanTotals(plan, true);
+    setRenewForm((prev) => {
+      const { nextStartStr, nextEndStr } = computeGymRenewalDatesFromPlan(
+        renewStudentTarget,
+        totals.durationDays,
+        totals.bonusDays,
+        prev.subscription_start || undefined
+      );
+      return {
+        ...prev,
+        gym_plan_id: plan.id,
+        shift: plan.name,
+        duration_days: totals.durationDays,
+        bonus_days: totals.bonusDays,
+        total_sessions: plan.total_sessions ?? null,
+        registration_fee: totals.registrationFee,
+        registration_new_only: plan.registration_new_only !== false,
+        plan_fee: totals.planFee,
+        addon_fee: totals.addonFee,
+        plan_months: Math.max(1, Math.round(totals.durationDays / 30)),
+        base_monthly_fee: totals.planFee,
+        monthly_fee: totals.totalBeforeDiscount,
+        paid_amount: Math.max(0, totals.totalBeforeDiscount - prev.discount),
+        subscription_start: nextStartStr,
+        subscription_end: nextEndStr,
+      };
+    });
   };
 
   const handleRenewShiftChange = async (newShift: string) => {
@@ -2358,7 +2663,19 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         String(today.getDate()).padStart(2, '0'),
       ].join('-');
       const trimmedNotes = renewForm.notes.trim();
-      const feeVal = Math.max(0, Number(renewForm.monthly_fee) || 0);
+      const feeVal = isGym
+        ? Math.max(
+            0,
+            Math.round(Number(renewForm.registration_fee) || 0) +
+              Math.round(Number(renewForm.plan_fee) || 0) +
+              Math.round(Number(renewForm.addon_fee) || 0)
+          )
+        : Math.max(0, Number(renewForm.monthly_fee) || 0);
+      const gymRegFeeVal = isGym ? Math.max(0, Math.round(Number(renewForm.registration_fee) || 0)) : 0;
+      const gymPlanFeeVal = isGym ? Math.max(0, Math.round(Number(renewForm.plan_fee) || 0)) : 0;
+      const gymAddonFeeVal = isGym ? Math.max(0, Math.round(Number(renewForm.addon_fee) || 0)) : 0;
+      const gymBonusDaysVal = isGym ? Math.max(0, Math.round(Number(renewForm.bonus_days) || 0)) : 0;
+      const gymSessionsVal = isGym ? renewForm.total_sessions : null;
       const discountVal = Math.max(0, Math.round(Number(renewForm.discount) || 0));
       const paidVal = Math.max(0, Math.round(Number(renewForm.paid_amount) || 0));
       const dueVal = Math.max(0, feeVal - discountVal - paidVal);
@@ -2426,7 +2743,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         (mKey, idx) => `[FEE_PAID:${mKey}:${todayStr}:${idx === 0 ? paidVal : 0}]`
       );
 
-      const finalRenewNotes = upsertFeeBreakdownMetaTag(
+      const baseRenewNotes = upsertFeeBreakdownMetaTag(
         [
           baseComposedNotes,
           ...filteredExistingTags,
@@ -2444,6 +2761,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           receiptType: 'Renewal',
         }
       );
+      const finalRenewNotes = isGym
+        ? upsertGymFeeMetaTag(baseRenewNotes, {
+            registrationFee: gymRegFeeVal,
+            planFee: gymPlanFeeVal,
+            addonFee: gymAddonFeeVal,
+            bonusDays: gymBonusDaysVal,
+            totalSessions: gymSessionsVal,
+            planName: renewForm.shift,
+          })
+        : baseRenewNotes;
 
       const updatedStudentObj: Student = {
         ...renewStudentTarget,
@@ -2476,6 +2803,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           discount: discountVal,
           paidAmount: paidVal,
           dueAmount: dueVal,
+          ...(isGym
+            ? {
+                registrationFee: gymRegFeeVal,
+                planFee: gymPlanFeeVal,
+                addonFee: gymAddonFeeVal,
+                bonusDays: gymBonusDaysVal,
+                totalSessions: gymSessionsVal,
+                planName: renewForm.shift,
+              }
+            : {}),
           paymentMode: paymentModeVal,
           receiptType: 'Renewal',
         })
@@ -2490,6 +2827,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             discount: idx === 0 ? discountVal : 0,
             paid_amount: idx === 0 ? paidVal : 0,
             due_amount: idx === 0 ? dueVal : 0,
+            ...(isGym && idx === 0
+              ? {
+                  registration_fee: gymRegFeeVal,
+                  plan_fee: gymPlanFeeVal,
+                  addon_fee: gymAddonFeeVal,
+                  bonus_days: gymBonusDaysVal,
+                  total_sessions: gymSessionsVal,
+                  plan_name: renewForm.shift,
+                }
+              : {}),
             payment_mode: paymentModeVal,
             receipt_type: 'Renewal' as const,
             status: 'paid' as const,
@@ -2511,14 +2858,24 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       setRenewStudentTarget(null);
       setReceiptSuccessPopup({
         student: updatedStudentObj,
-        title: 'Subscription Renewed!',
-        subtitle: `Seat #${cleanSeat} · ${renewForm.shift}`,
+        title: isGym ? 'Membership Renewed!' : 'Subscription Renewed!',
+        subtitle: isGym ? `${renewForm.shift}` : `Seat #${cleanSeat} · ${renewForm.shift}`,
         receiptType: 'Renewal Receipt',
         monthKey: renewedPaidMonths[0] || todayStr.slice(0, 7),
         totalFee: feeVal,
         discount: discountVal,
         paidAmount: paidVal,
         dueAmount: dueVal,
+        ...(isGym
+          ? {
+              registrationFee: gymRegFeeVal,
+              planFee: gymPlanFeeVal,
+              addonFee: gymAddonFeeVal,
+              bonusDays: gymBonusDaysVal,
+              totalSessions: gymSessionsVal,
+              planName: renewForm.shift,
+            }
+          : {}),
         validTill: renewedTill,
       });
       loadData();
@@ -3162,10 +3519,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         <Clock className="w-5 h-5 sm:w-6 sm:h-6" />
                       </div>
                       <span
-                        aria-label={`${shifts.length} membership plans`}
+                        aria-label={`${gymPlans.length} gym plans`}
                         className="min-w-[28px] h-7 px-2 rounded-full bg-white text-orange-600 text-xs sm:text-sm font-black flex items-center justify-center tabular-nums shadow-xs shrink-0"
                       >
-                        {shifts.length}
+                        {gymPlans.length}
                       </span>
                     </div>
 
@@ -3860,8 +4217,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 4: SHIFTS & PRICING (On-Screen Single-Card Slide Deck) */}
-        {ownerSection === 'shifts' && (
+        {/* TAB 4: GYM PLANS (Gym Mode) / SHIFTS & PRICING (Library Mode) */}
+        {ownerSection === 'shifts' && isGym && (
+          <GymPlansSection
+            venueId={libraryId}
+            plans={gymPlans}
+            activeMembers={activeStudents}
+            onPlansChanged={setGymPlans}
+          />
+        )}
+        {ownerSection === 'shifts' && !isGym && (
           <div className="flex-1 min-h-0 flex flex-col justify-between gap-2.5">
             {/* Shifts Toolbar */}
             <div className="bg-white p-3 duo-card flex items-center justify-between gap-2 shrink-0">
@@ -6135,10 +6500,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           ? getSeatOccupancyInShift(studentForm.seat_number, studentForm.shift, editingStudent?.id)
           : { isOccupied: false };
         const isCurrentSeatValid =
-          Boolean(studentForm.seat_number) && !currentSeatOccupancy.isOccupied;
+          isGym || (Boolean(studentForm.seat_number) && !currentSeatOccupancy.isOccupied);
 
         const activeShiftLabel = studentForm.shift
           ? studentForm.shift.split('(')[0].trim()
+          : isGym
+          ? 'Select Plan'
           : 'Select Shift';
 
         return (
@@ -6149,10 +6516,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               <div className="flex items-center justify-between px-4 py-3 border-b border-slate-100 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-8 h-8 rounded-xl bg-[#58cc02] text-white flex items-center justify-center border-b-2 border-[#46a302] shrink-0">
-                    <GraduationCap className="w-4 h-4 stroke-[2.5]" />
+                    {isGym ? (
+                      <Dumbbell className="w-4 h-4 stroke-[2.5]" />
+                    ) : (
+                      <GraduationCap className="w-4 h-4 stroke-[2.5]" />
+                    )}
                   </div>
                   <h3 className="font-display text-base font-black text-[#3c3c3c] truncate">
-                    {editingStudent ? 'Edit Student Details' : 'Assign Seat to Student'}
+                    {editingStudent
+                      ? isGym
+                        ? 'Edit Member Details'
+                        : 'Edit Student Details'
+                      : isGym
+                      ? 'Add Gym Member'
+                      : 'Assign Seat to Student'}
                   </h3>
                 </div>
                 <button
@@ -6188,35 +6565,73 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[10px] font-black uppercase text-slate-500">
-                        {isGym ? 'Plan *' : 'Shift *'}
+                        {isGym ? 'Membership Plan *' : 'Shift *'}
                       </label>
                       <button
                         type="button"
                         onClick={() => {
                           setShowAddModal(false);
-                          setShowShiftSliderModal(true);
+                          if (isGym) handleSwitchSection('shifts');
+                          else setShowShiftSliderModal(true);
                         }}
                         className="text-[10px] font-black text-[#8957ff] hover:underline cursor-pointer"
                       >
-                        {isGym ? '+ Plans' : '+ Shifts'}
+                        {isGym ? '+ Manage Plans' : '+ Shifts'}
                       </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        setIsShiftMenuOpen((o) => !o);
-                        setIsSeatPickerOpen(false);
-                      }}
-                      className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-                        isShiftMenuOpen
-                          ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
-                          : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
-                      }`}
-                    >
-                      <span className="truncate">{activeShiftLabel}</span>
-                      <ChevronDown className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${isShiftMenuOpen ? 'rotate-180' : ''}`} />
-                    </button>
+                    {isGym ? (
+                      gymPlans.length > 0 ? (
+                        <select
+                          value={studentForm.gym_plan_id}
+                          onChange={(e) => handleSelectGymPlanForMember(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black text-[#3c3c3c]"
+                        >
+                          {!studentForm.gym_plan_id && (
+                            <option value="">Select saved plan...</option>
+                          )}
+                          {gymPlans.map((plan) => {
+                            const totals = computeGymPlanTotals(plan, Boolean(editingStudent));
+                            return (
+                              <option key={plan.id} value={plan.id}>
+                                {plan.name} · {formatGymDurationLabel(plan.duration_days, plan.bonus_days)} · ₹
+                                {totals.totalBeforeDiscount.toLocaleString('en-IN')}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border-2 border-purple-200 bg-purple-50 text-xs font-bold text-purple-800">
+                          <span className="truncate">No saved plans yet</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowAddModal(false);
+                              handleSwitchSection('shifts');
+                            }}
+                            className="text-[11px] font-black underline shrink-0 cursor-pointer"
+                          >
+                            Create Plan
+                          </button>
+                        </div>
+                      )
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playSound('pop');
+                          setIsShiftMenuOpen((o) => !o);
+                          setIsSeatPickerOpen(false);
+                        }}
+                        className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                          isShiftMenuOpen
+                            ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
+                            : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
+                        }`}
+                      >
+                        <span className="truncate">{activeShiftLabel}</span>
+                        <ChevronDown className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${isShiftMenuOpen ? 'rotate-180' : ''}`} />
+                      </button>
+                    )}
                   </div>
 
                   {/* Seat Number Selector Box (Libraries only) */}
@@ -6350,121 +6765,258 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                {/* Row 2: Student Name & Plan Duration Selector (placed prominently above Fee & Valid Till) */}
+                {/* Row 2: Member/Student Name */}
                 <div>
                   <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                    Student Name *
+                    {isGym ? 'Member Name *' : 'Student Name *'}
                   </label>
                   <input
                     type="text"
                     required
-                    placeholder="e.g. Arjun Mehta"
+                    placeholder={isGym ? 'e.g. Rahul Verma' : 'e.g. Arjun Mehta'}
                     value={studentForm.name}
                     onChange={(e) => setStudentForm({ ...studentForm, name: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
                   />
                 </div>
 
-                {/* Prominent Plan Duration Selector (Auto-multiplies Monthly Fee & updates Valid Till) */}
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
-                      Plan Duration
-                    </label>
-                    <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
-                      ₹{studentForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {studentForm.plan_months}{' '}
-                      {studentForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
-                      {studentForm.monthly_fee.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {[
-                      { label: '+1 Mo', months: 1 },
-                      { label: '+2 Mo', months: 2 },
-                      { label: '+3 Mo', months: 3 },
-                      { label: '+6 Mo', months: 6 },
-                      { label: '+1 Yr', months: 12 },
-                    ].map((dur) => {
-                      const active = studentForm.plan_months === dur.months;
-                      return (
-                        <button
-                          key={dur.months}
-                          type="button"
-                          onClick={() => applyDurationMonths(dur.months)}
-                          className={`py-2 px-1 rounded-xl text-xs font-black transition-all cursor-pointer border-2 whitespace-nowrap ${
-                            active
-                              ? 'bg-[#58cc02] border-[#46a302] text-white shadow-xs'
-                              : 'bg-white border-[#e5e5e5] text-slate-700 hover:border-[#58cc02]/60'
-                          }`}
-                        >
-                          {dur.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Row 3: Total Fee + Start Date + Valid Till */}
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Total Fee (₹) *
-                    </label>
-                    <div className="relative">
-                      <IndianRupee className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="number"
-                        min="0"
-                        required
-                        value={studentForm.monthly_fee}
-                        onChange={(e) => {
-                          const nextFee = Math.max(0, parseInt(e.target.value, 10) || 0);
-                          setStudentForm((prev) => ({
-                            ...prev,
-                            monthly_fee: nextFee,
-                            base_monthly_fee: Math.round(nextFee / Math.max(1, prev.plan_months || 1)),
-                            paid_amount: Math.max(0, nextFee - prev.discount),
-                          }));
-                        }}
-                        className="w-full pl-7 pr-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
-                      />
+                {isGym ? (
+                  <>
+                    {/* Gym Pricing Breakdown (auto-filled from selected plan, editable) */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-2.5 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-black uppercase text-slate-500">
+                        <span>Plan Pricing Breakdown (₹)</span>
+                        {studentForm.bonus_days > 0 && (
+                          <span className="text-emerald-700">+{studentForm.bonus_days} Free Days</span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            Registration
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={studentForm.registration_fee}
+                            onChange={(e) => {
+                              const nextReg = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setStudentForm((prev) => {
+                                const nextTotal = nextReg + prev.plan_fee + prev.addon_fee;
+                                return {
+                                  ...prev,
+                                  registration_fee: nextReg,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            Plan Fee
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={studentForm.plan_fee}
+                            onChange={(e) => {
+                              const nextPlan = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setStudentForm((prev) => {
+                                const nextTotal = prev.registration_fee + nextPlan + prev.addon_fee;
+                                return {
+                                  ...prev,
+                                  plan_fee: nextPlan,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            PT / Add-on
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={studentForm.addon_fee}
+                            onChange={(e) => {
+                              const nextAddon = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setStudentForm((prev) => {
+                                const nextTotal = prev.registration_fee + prev.plan_fee + nextAddon;
+                                return {
+                                  ...prev,
+                                  addon_fee: nextAddon,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                      </div>
                     </div>
-                  </div>
 
-                  <div>
-                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Start Date
-                    </label>
-                    <input
-                      type="date"
-                      value={studentForm.subscription_start}
-                      onChange={(e) => {
-                        const nextStart = e.target.value;
-                        setStudentForm((prev) => ({
-                          ...prev,
-                          subscription_start: nextStart,
-                          subscription_end: nextStart
-                            ? addDaysToLocalDate(nextStart, Math.max(1, prev.plan_months || 1) * 30)
-                            : prev.subscription_end,
-                        }));
-                      }}
-                      className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
-                    />
-                  </div>
+                    {/* Gym Dates + Total */}
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Total (₹)
+                        </label>
+                        <div className="px-2.5 py-2 rounded-xl border-2 border-slate-200 bg-slate-100 text-xs font-black tabular-nums text-slate-900">
+                          ₹{studentForm.monthly_fee.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Start Date
+                        </label>
+                        <input
+                          type="date"
+                          value={studentForm.subscription_start}
+                          onChange={(e) => {
+                            const nextStart = e.target.value;
+                            setStudentForm((prev) => ({
+                              ...prev,
+                              subscription_start: nextStart,
+                              subscription_end: nextStart
+                                ? computeGymExpiryDate(
+                                    nextStart,
+                                    prev.duration_days || 30,
+                                    prev.bonus_days || 0
+                                  )
+                                : prev.subscription_end,
+                            }));
+                          }}
+                          className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Expiry Date *
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={studentForm.subscription_end}
+                          onChange={(e) =>
+                            setStudentForm({ ...studentForm, subscription_end: e.target.value })
+                          }
+                          className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {/* Prominent Plan Duration Selector (Auto-multiplies Monthly Fee & updates Valid Till) */}
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                          Plan Duration
+                        </label>
+                        <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
+                          ₹{studentForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {studentForm.plan_months}{' '}
+                          {studentForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
+                          {studentForm.monthly_fee.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {[
+                          { label: '+1 Mo', months: 1 },
+                          { label: '+2 Mo', months: 2 },
+                          { label: '+3 Mo', months: 3 },
+                          { label: '+6 Mo', months: 6 },
+                          { label: '+1 Yr', months: 12 },
+                        ].map((dur) => {
+                          const active = studentForm.plan_months === dur.months;
+                          return (
+                            <button
+                              key={dur.months}
+                              type="button"
+                              onClick={() => applyDurationMonths(dur.months)}
+                              className={`py-2 px-1 rounded-xl text-xs font-black transition-all cursor-pointer border-2 whitespace-nowrap ${
+                                active
+                                  ? 'bg-[#58cc02] border-[#46a302] text-white shadow-xs'
+                                  : 'bg-white border-[#e5e5e5] text-slate-700 hover:border-[#58cc02]/60'
+                              }`}
+                            >
+                              {dur.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
 
-                  <div>
-                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
-                      Valid Till *
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={studentForm.subscription_end}
-                      onChange={(e) => setStudentForm({ ...studentForm, subscription_end: e.target.value })}
-                      className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
-                    />
-                  </div>
-                </div>
+                    {/* Row 3: Total Fee + Start Date + Valid Till */}
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Total Fee (₹) *
+                        </label>
+                        <div className="relative">
+                          <IndianRupee className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="number"
+                            min="0"
+                            required
+                            value={studentForm.monthly_fee}
+                            onChange={(e) => {
+                              const nextFee = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setStudentForm((prev) => ({
+                                ...prev,
+                                monthly_fee: nextFee,
+                                base_monthly_fee: Math.round(nextFee / Math.max(1, prev.plan_months || 1)),
+                                paid_amount: Math.max(0, nextFee - prev.discount),
+                              }));
+                            }}
+                            className="w-full pl-7 pr-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Start Date
+                        </label>
+                        <input
+                          type="date"
+                          value={studentForm.subscription_start}
+                          onChange={(e) => {
+                            const nextStart = e.target.value;
+                            setStudentForm((prev) => ({
+                              ...prev,
+                              subscription_start: nextStart,
+                              subscription_end: nextStart
+                                ? addDaysToLocalDate(nextStart, Math.max(1, prev.plan_months || 1) * 30)
+                                : prev.subscription_end,
+                            }));
+                          }}
+                          className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
+                          Valid Till *
+                        </label>
+                        <input
+                          type="date"
+                          required
+                          value={studentForm.subscription_end}
+                          onChange={(e) => setStudentForm({ ...studentForm, subscription_end: e.target.value })}
+                          className="w-full px-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 {/* Row 4: Fee Breakdown for Receipt (Discount, Paid, Due, Mode) */}
                 <div className="space-y-1.5">
@@ -6564,8 +7116,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   })()}
                 </div>
 
-                {/* Row 5: WhatsApp Number + Student Pin */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {/* Row 5: WhatsApp Number (+ Student Pin for Libraries ONLY) */}
+                <div className={`grid grid-cols-1 ${isGym ? '' : 'sm:grid-cols-2'} gap-2.5`}>
                   <div>
                     <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">
                       WhatsApp Number *
@@ -6580,43 +7132,49 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     />
                   </div>
 
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-[10px] font-black uppercase text-slate-500">
-                        Student Pin
-                      </label>
-                      <button
-                        type="button"
-                        onClick={generateRandomStudentPin}
-                        className="text-[10px] font-black text-[#1899d6] hover:underline flex items-center gap-0.5 cursor-pointer"
-                      >
-                        <Sparkles className="w-2.5 h-2.5" />
-                        <span>Auto</span>
-                      </button>
+                  {!isGym && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[10px] font-black uppercase text-slate-500">
+                          Student Pin
+                        </label>
+                        <button
+                          type="button"
+                          onClick={generateRandomStudentPin}
+                          className="text-[10px] font-black text-[#1899d6] hover:underline flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          <span>Auto</span>
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        maxLength={4}
+                        placeholder={editingStudent ? '4-digit PIN (e.g. 4821)' : '4-digit PIN (Auto if blank)'}
+                        value={studentForm.student_pin}
+                        onChange={(e) =>
+                          setStudentForm({
+                            ...studentForm,
+                            student_pin: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold font-mono tracking-widest"
+                      />
                     </div>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      maxLength={4}
-                      placeholder={editingStudent ? '4-digit PIN (e.g. 4821)' : '4-digit PIN (Auto if blank)'}
-                      value={studentForm.student_pin}
-                      onChange={(e) =>
-                        setStudentForm({
-                          ...studentForm,
-                          student_pin: e.target.value.replace(/[^0-9]/g, '').slice(0, 4),
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold font-mono tracking-widest"
-                    />
-                  </div>
+                  )}
                 </div>
 
                 {/* Row 5: Optional Notes */}
                 <div>
                   <input
                     type="text"
-                    placeholder="Notes / Exam Prep (optional, e.g. UPSC, NEET)"
+                    placeholder={
+                      isGym
+                        ? 'Notes (optional, e.g. Fitness goal, trainer)'
+                        : 'Notes / Exam Prep (optional, e.g. UPSC, NEET)'
+                    }
                     value={studentForm.notes}
                     onChange={(e) => setStudentForm({ ...studentForm, notes: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
@@ -6642,7 +7200,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     }`}
                   >
                     <Check className="w-4 h-4 stroke-[3]" />
-                    <span>{editingStudent ? 'Save Changes' : 'Assign Seat'}</span>
+                    <span>
+                      {editingStudent
+                        ? 'Save Changes'
+                        : isGym
+                        ? 'Add Member'
+                        : 'Assign Seat'}
+                    </span>
                   </button>
                 </div>
               </form>
@@ -7531,9 +8095,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           ? getSeatOccupancyInShift(renewForm.seat_number, renewForm.shift, renewStudentTarget.id)
           : { isOccupied: false };
         const isRenewSeatValid =
-          Boolean(renewForm.seat_number) && !currentRenewSeatOccupancy.isOccupied;
+          isGym || (Boolean(renewForm.seat_number) && !currentRenewSeatOccupancy.isOccupied);
         const activeRenewShiftLabel = renewForm.shift
           ? renewForm.shift.split('(')[0].trim()
+          : isGym
+          ? 'Select Plan'
           : 'Select Shift';
 
         return (
@@ -7598,8 +8164,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     </span>
                   </div>
                   <div className="text-xs font-bold text-slate-700 truncate tabular-nums">
-                    <span>Seat {renewStudentTarget.seat_number}</span>
-                    <span aria-hidden="true"> · </span>
+                    {!isGym && (
+                      <>
+                        <span>Seat {renewStudentTarget.seat_number}</span>
+                        <span aria-hidden="true"> · </span>
+                      </>
+                    )}
                     <span>{currentShiftShort}</span>
                     <span aria-hidden="true"> · </span>
                     <span>Ends {formatFriendlyDate(renewStudentTarget.subscription_end)}</span>
@@ -7622,109 +8192,233 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                {/* 1-Tap Renewal Duration Selector (Auto-multiplies monthly fee & extends Valid Till) */}
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
-                      Renewal Plan Duration
-                    </label>
-                    <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
-                      ₹{renewForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {renewForm.plan_months}{' '}
-                      {renewForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
-                      {renewForm.monthly_fee.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-1.5">
-                    {[
-                      { label: '+1 Mo', months: 1 },
-                      { label: '+2 Mo', months: 2 },
-                      { label: '+3 Mo', months: 3 },
-                      { label: '+6 Mo', months: 6 },
-                      { label: '+1 Yr', months: 12 },
-                    ].map((opt) => {
-                      const active = renewForm.plan_months === opt.months;
-                      return (
+                {isGym ? (
+                  <>
+                    {/* Gym Renewal Plan Dropdown */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                          Select Renewal Plan
+                        </label>
+                        {renewForm.bonus_days > 0 && (
+                          <span className="text-[10px] font-black text-emerald-700">
+                            +{renewForm.bonus_days} Bonus Days Included
+                          </span>
+                        )}
+                      </div>
+                      {gymPlans.length > 0 ? (
+                        <select
+                          value={renewForm.gym_plan_id}
+                          onChange={(e) => handleSelectGymPlanForRenewal(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black text-[#3c3c3c]"
+                        >
+                          {!renewForm.gym_plan_id && (
+                            <option value="">Select saved plan...</option>
+                          )}
+                          {gymPlans.map((plan) => {
+                            const totals = computeGymPlanTotals(plan, true);
+                            return (
+                              <option key={plan.id} value={plan.id}>
+                                {plan.name} · {formatGymDurationLabel(plan.duration_days, plan.bonus_days)} · ₹
+                                {totals.totalBeforeDiscount.toLocaleString('en-IN')}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      ) : (
+                        <p className="text-[11px] font-semibold text-slate-500 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200">
+                          No saved gym plans yet — you can enter the renewal amount below or create plans under the Plans tab.
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Gym Renewal Pricing Breakdown (Registration auto-skipped when New Members Only) */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-2.5 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-black uppercase text-slate-500">
+                        <span>Renewal Fee Breakdown (₹)</span>
+                        {renewForm.registration_new_only && (
+                          <span className="text-sky-700 normal-case font-bold">
+                            Registration skipped (New Members Only)
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            Registration
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={renewForm.registration_fee}
+                            onChange={(e) => {
+                              const nextReg = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setRenewForm((prev) => {
+                                const nextTotal = nextReg + prev.plan_fee + prev.addon_fee;
+                                return {
+                                  ...prev,
+                                  registration_fee: nextReg,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            Plan Fee
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={renewForm.plan_fee}
+                            onChange={(e) => {
+                              const nextPlan = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setRenewForm((prev) => {
+                                const nextTotal = prev.registration_fee + nextPlan + prev.addon_fee;
+                                return {
+                                  ...prev,
+                                  plan_fee: nextPlan,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black uppercase text-slate-500 mb-0.5">
+                            PT / Add-on
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={renewForm.addon_fee}
+                            onChange={(e) => {
+                              const nextAddon = Math.max(0, parseInt(e.target.value, 10) || 0);
+                              setRenewForm((prev) => {
+                                const nextTotal = prev.registration_fee + prev.plan_fee + nextAddon;
+                                return {
+                                  ...prev,
+                                  addon_fee: nextAddon,
+                                  monthly_fee: nextTotal,
+                                  paid_amount: Math.max(0, nextTotal - prev.discount),
+                                };
+                              });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-xl border-2 border-[#e5e5e5] bg-white text-xs font-black tabular-nums focus:border-[#58cc02] focus:outline-hidden"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    {/* 1-Tap Renewal Duration Selector (Auto-multiplies monthly fee & extends Valid Till) */}
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                          Renewal Plan Duration
+                        </label>
+                        <span className="text-[10px] font-bold text-[#1899d6] tabular-nums">
+                          ₹{renewForm.base_monthly_fee.toLocaleString('en-IN')}/mo × {renewForm.plan_months}{' '}
+                          {renewForm.plan_months === 1 ? 'mo' : 'mos'} = ₹
+                          {renewForm.monthly_fee.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {[
+                          { label: '+1 Mo', months: 1 },
+                          { label: '+2 Mo', months: 2 },
+                          { label: '+3 Mo', months: 3 },
+                          { label: '+6 Mo', months: 6 },
+                          { label: '+1 Yr', months: 12 },
+                        ].map((opt) => {
+                          const active = renewForm.plan_months === opt.months;
+                          return (
+                            <button
+                              key={opt.months}
+                              type="button"
+                              onClick={() => applyRenewDurationMonths(opt.months)}
+                              className={`py-2 px-1 rounded-xl text-xs font-black transition-all cursor-pointer border-2 whitespace-nowrap ${
+                                active
+                                  ? 'bg-[#58cc02] border-[#46a302] text-white shadow-xs'
+                                  : 'bg-white border-[#e5e5e5] text-slate-700 hover:border-[#58cc02]/60'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Editable Shift (& Seat for Libraries) Details */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+                          Shift (Editable)
+                        </label>
                         <button
-                          key={opt.months}
                           type="button"
-                          onClick={() => applyRenewDurationMonths(opt.months)}
-                          className={`py-2 px-1 rounded-xl text-xs font-black transition-all cursor-pointer border-2 whitespace-nowrap ${
-                            active
-                              ? 'bg-[#58cc02] border-[#46a302] text-white shadow-xs'
-                              : 'bg-white border-[#e5e5e5] text-slate-700 hover:border-[#58cc02]/60'
+                          onClick={() => {
+                            playSound('pop');
+                            setIsRenewShiftMenuOpen((o) => !o);
+                            setIsRenewSeatPickerOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors min-h-[40px] ${
+                            isRenewShiftMenuOpen
+                              ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
+                              : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
                           }`}
                         >
-                          {opt.label}
+                          <span className="truncate">{activeRenewShiftLabel}</span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                              isRenewShiftMenuOpen ? 'rotate-180' : ''
+                            }`}
+                          />
                         </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Editable Shift / Plan (& Seat for Libraries) Details */}
-                <div className={`grid ${isGym ? 'grid-cols-1' : 'grid-cols-2'} gap-2.5`}>
-                  <div>
-                    <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
-                      {isGym ? 'Plan (Editable)' : 'Shift (Editable)'}
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        setIsRenewShiftMenuOpen((o) => !o);
-                        setIsRenewSeatPickerOpen(false);
-                      }}
-                      className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors min-h-[40px] ${
-                        isRenewShiftMenuOpen
-                          ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
-                          : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
-                      }`}
-                    >
-                      <span className="truncate">{activeRenewShiftLabel}</span>
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
-                          isRenewShiftMenuOpen ? 'rotate-180' : ''
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  {!isGym && (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
-                        Seat (Editable)
-                      </label>
-                      <span className="text-[10px] font-bold text-[#46a302] tabular-nums">
-                        {checkingSeatAvailability ? 'Checking...' : `${renewVacantCount} free`}
-                      </span>
+                      </div>
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                            Seat (Editable)
+                          </label>
+                          <span className="text-[10px] font-bold text-[#46a302] tabular-nums">
+                            {checkingSeatAvailability ? 'Checking...' : `${renewVacantCount} free`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            playSound('pop');
+                            setIsRenewSeatPickerOpen((o) => !o);
+                            setIsRenewShiftMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors min-h-[40px] ${
+                            isRenewSeatPickerOpen
+                              ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
+                              : !isRenewSeatValid
+                              ? 'border-red-300 bg-red-50/50 text-red-700'
+                              : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
+                          }`}
+                        >
+                          <span className="font-mono truncate">
+                            {renewForm.seat_number || 'Tap to pick'}
+                          </span>
+                          <Grid3X3 className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playSound('pop');
-                        setIsRenewSeatPickerOpen((o) => !o);
-                        setIsRenewShiftMenuOpen(false);
-                      }}
-                      className={`w-full px-3 py-2 rounded-xl border-2 text-left text-xs font-black flex items-center justify-between gap-1.5 cursor-pointer transition-colors min-h-[40px] ${
-                        isRenewSeatPickerOpen
-                          ? 'border-[#58cc02] bg-emerald-50/40 text-[#3c3c3c]'
-                          : !isRenewSeatValid
-                          ? 'border-red-300 bg-red-50/50 text-red-700'
-                          : 'border-[#e5e5e5] bg-white text-[#3c3c3c] hover:border-slate-300'
-                      }`}
-                    >
-                      <span className="font-mono truncate">
-                        {renewForm.seat_number || 'Tap to pick'}
-                      </span>
-                      <Grid3X3 className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
-                    </button>
-                  </div>
-                  )}
-                </div>
+                  </>
+                )}
 
                 {/* Collapsible Shift Switcher */}
-                {isRenewShiftMenuOpen && (
+                {!isGym && isRenewShiftMenuOpen && (
                   <div className="p-2 rounded-2xl bg-slate-50 border-2 border-[#e5e5e5] space-y-1 animate-in fade-in duration-100">
                     {shifts.length > 0 ? (
                       shifts.map((sh) => {
@@ -7778,7 +8472,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 )}
 
                 {/* Collapsible Vacant Seat Grid */}
-                {isRenewSeatPickerOpen && (
+                {!isGym && isRenewSeatPickerOpen && (
                   <div className="p-2.5 rounded-2xl bg-slate-50 border-2 border-[#e5e5e5] space-y-2 animate-in fade-in duration-100">
                     <div className="flex items-center justify-between text-[10px] font-black uppercase text-slate-500">
                       <span>
@@ -7869,6 +8563,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       onChange={(e) => {
                         const nextStart = e.target.value;
                         setRenewForm((prev) => {
+                          if (isGym && nextStart && prev.duration_days > 0) {
+                            return {
+                              ...prev,
+                              subscription_start: nextStart,
+                              subscription_end: computeGymExpiryDate(
+                                nextStart,
+                                prev.duration_days,
+                                prev.bonus_days
+                              ),
+                            };
+                          }
                           const { nextEndStr } = renewStudentTarget
                             ? computeRenewalDates(
                                 renewStudentTarget,
@@ -8012,10 +8717,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   />
                 </div>
 
-                {/* Master Admin Sync Info Line */}
-                <p className="text-[11px] font-semibold text-slate-500 leading-snug">
-                  Confirming automatically sends a renewal confirmation alert to the Master Admin&apos;s Students Alerts queue for WhatsApp dispatch.
-                </p>
+                {/* Master Admin Sync Info Line (Libraries only) */}
+                {!isGym && (
+                  <p className="text-[11px] font-semibold text-slate-500 leading-snug">
+                    Confirming automatically sends a renewal confirmation alert to the Master Admin&apos;s Students Alerts queue for WhatsApp dispatch.
+                  </p>
+                )}
 
                 {/* Modal Footer */}
                 <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
@@ -8308,6 +9015,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
               {/* Manual WhatsApp Receipt Share */}
               {(() => {
+                const gymBreakdownOverrides = isGym
+                  ? {
+                      registrationFee: receiptSuccessPopup.registrationFee,
+                      planFee: receiptSuccessPopup.planFee,
+                      addonFee: receiptSuccessPopup.addonFee,
+                      bonusDays: receiptSuccessPopup.bonusDays,
+                      totalSessions: receiptSuccessPopup.totalSessions,
+                      planName: receiptSuccessPopup.planName,
+                    }
+                  : {};
                 const manualWaUrl = getInstantReceiptWhatsAppUrl(receiptSuccessPopup.student, {
                   receiptType: receiptSuccessPopup.receiptType,
                   monthKey: receiptSuccessPopup.monthKey,
@@ -8317,6 +9034,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     discount: receiptSuccessPopup.discount,
                     paidAmount: receiptSuccessPopup.paidAmount,
                     dueAmount: receiptSuccessPopup.dueAmount,
+                    ...gymBreakdownOverrides,
                   },
                 });
                 return manualWaUrl ? (
@@ -8332,6 +9050,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           discount: receiptSuccessPopup.discount,
                           paidAmount: receiptSuccessPopup.paidAmount,
                           dueAmount: receiptSuccessPopup.dueAmount,
+                          ...gymBreakdownOverrides,
                         },
                       });
                     }}
@@ -8386,6 +9105,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         discount: receiptSuccessPopup.discount,
                         paidAmount: receiptSuccessPopup.paidAmount,
                         dueAmount: receiptSuccessPopup.dueAmount,
+                        ...(isGym
+                          ? {
+                              registrationFee: receiptSuccessPopup.registrationFee,
+                              planFee: receiptSuccessPopup.planFee,
+                              addonFee: receiptSuccessPopup.addonFee,
+                              bonusDays: receiptSuccessPopup.bonusDays,
+                              totalSessions: receiptSuccessPopup.totalSessions,
+                              planName: receiptSuccessPopup.planName,
+                            }
+                          : {}),
                       },
                     });
                     void downloadReceiptPng(data);

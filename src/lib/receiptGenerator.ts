@@ -16,6 +16,7 @@ import {
   isValidWhatsAppPhone,
   openWhatsAppUrl,
   parseFeeBreakdownMeta,
+  parseGymFeeMeta,
 } from './utils';
 
 export type ReceiptKind = 'Admission Receipt' | 'Renewal Receipt';
@@ -41,6 +42,12 @@ export interface ReceiptData {
   discount: number;
   paidAmount: number;
   dueAmount: number;
+  registrationFee?: number;
+  planFee?: number;
+  addonFee?: number;
+  bonusDays?: number;
+  totalSessions?: number | null;
+  planName?: string;
   paymentMode: string;
   paymentDate: string; // YYYY-MM-DD
   nextDueDate: string; // YYYY-MM-DD
@@ -197,6 +204,58 @@ export function buildReceiptDataFromStudent(params: {
 
   const venueType = normalizeVenueType(overrides?.venueType ?? library?.venue_type);
   const isGym = venueType === 'gym';
+  const gymMeta = isGym ? parseGymFeeMeta(student.notes) : null;
+  const resolvedRegFee = isGym
+    ? Math.max(
+        0,
+        Math.round(
+          overrides?.registrationFee ??
+            activePayment?.registration_fee ??
+            gymMeta?.registrationFee ??
+            0
+        )
+      )
+    : undefined;
+  const resolvedAddonFee = isGym
+    ? Math.max(
+        0,
+        Math.round(
+          overrides?.addonFee ?? activePayment?.addon_fee ?? gymMeta?.addonFee ?? 0
+        )
+      )
+    : undefined;
+  const rawPlanFee = isGym
+    ? overrides?.planFee ?? activePayment?.plan_fee ?? gymMeta?.planFee
+    : undefined;
+  const resolvedPlanFee = isGym
+    ? Math.max(
+        0,
+        Math.round(
+          rawPlanFee !== undefined
+            ? Number(rawPlanFee) || 0
+            : Math.max(0, totalFees - (resolvedRegFee || 0) - (resolvedAddonFee || 0))
+        )
+      )
+    : undefined;
+  const resolvedBonusDays = isGym
+    ? Math.max(
+        0,
+        Math.round(
+          overrides?.bonusDays ?? activePayment?.bonus_days ?? gymMeta?.bonusDays ?? 0
+        )
+      )
+    : undefined;
+  const resolvedTotalSessions = isGym
+    ? overrides?.totalSessions ??
+      activePayment?.total_sessions ??
+      gymMeta?.totalSessions ??
+      null
+    : undefined;
+  const resolvedPlanName = isGym
+    ? (overrides?.planName ?? activePayment?.plan_name ?? gymMeta?.planName ?? '').trim() ||
+      undefined
+    : undefined;
+
   const rawSeat = isGym ? '' : overrides?.seatNo || student.seat_number;
   const seatDisplay = isGym ? '' : normalizeSeatDisplay(rawSeat);
   const receiptSeed = (student.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '001';
@@ -234,6 +293,16 @@ export function buildReceiptDataFromStudent(params: {
     discount,
     paidAmount,
     dueAmount,
+    ...(isGym
+      ? {
+          registrationFee: resolvedRegFee,
+          planFee: resolvedPlanFee,
+          addonFee: resolvedAddonFee,
+          bonusDays: resolvedBonusDays,
+          totalSessions: resolvedTotalSessions,
+          planName: resolvedPlanName,
+        }
+      : {}),
     paymentMode,
     paymentDate,
     nextDueDate: overrides?.nextDueDate || student.subscription_end || todayIso,
@@ -504,13 +573,24 @@ export function renderReceiptCanvas(
   ctx.fillText('FEE & PAYMENT SUMMARY', contentX, curY);
 
   curY += 18;
-  const tableH = 264;
+  const tableH = isGymReceipt ? 318 : 264;
   ctx.fillStyle = '#ffffff';
   drawRoundedRect(ctx, contentX, curY, contentW, tableH, 14);
   ctx.fill();
   ctx.lineWidth = 2;
   ctx.strokeStyle = '#cbd5e1';
   ctx.stroke();
+
+  const gymRegVal = Math.max(0, Math.round(data.registrationFee || 0));
+  const gymAddonVal = Math.max(0, Math.round(data.addonFee || 0));
+  const gymPlanVal = Math.max(
+    0,
+    Math.round(
+      data.planFee !== undefined
+        ? data.planFee
+        : Math.max(0, data.totalFees - gymRegVal - gymAddonVal)
+    )
+  );
 
   const feeRows: Array<{
     label: string;
@@ -519,43 +599,93 @@ export function renderReceiptCanvas(
     labelColor?: string;
     valueColor?: string;
     bold?: boolean;
-  }> = [
-    {
-      label: 'Total Fees',
-      value: `₹${data.totalFees.toLocaleString('en-IN')}`,
-      labelColor: '#334155',
-      valueColor: '#0f172a',
-    },
-    {
-      label: 'Discount',
-      value: data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0',
-      labelColor: '#475569',
-      valueColor: data.discount > 0 ? '#0284c7' : '#64748b',
-    },
-    {
-      label: 'Advance / Paid Amount',
-      value: `₹${data.paidAmount.toLocaleString('en-IN')}`,
-      bg: '#ecfdf5',
-      labelColor: '#065f46',
-      valueColor: '#047857',
-      bold: true,
-    },
-    {
-      label: 'Due Amount',
-      value: `₹${data.dueAmount.toLocaleString('en-IN')}`,
-      bg: data.dueAmount > 0 ? '#fef2f2' : '#f8fafc',
-      labelColor: data.dueAmount > 0 ? '#991b1b' : '#475569',
-      valueColor: data.dueAmount > 0 ? '#dc2626' : '#0f172a',
-      bold: true,
-    },
-  ];
+  }> = isGymReceipt
+    ? [
+        {
+          label: 'Registration Fee',
+          value: `₹${gymRegVal.toLocaleString('en-IN')}`,
+          labelColor: '#334155',
+          valueColor: '#0f172a',
+        },
+        {
+          label: 'Plan Fee',
+          value: `₹${gymPlanVal.toLocaleString('en-IN')}`,
+          labelColor: '#334155',
+          valueColor: '#0f172a',
+        },
+        {
+          label: 'PT / Add-on',
+          value: `₹${gymAddonVal.toLocaleString('en-IN')}`,
+          labelColor: '#334155',
+          valueColor: '#0f172a',
+        },
+        {
+          label: 'Discount',
+          value: data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0',
+          labelColor: '#475569',
+          valueColor: data.discount > 0 ? '#0284c7' : '#64748b',
+        },
+        {
+          label: 'Paid Amount',
+          value: `₹${data.paidAmount.toLocaleString('en-IN')}`,
+          bg: '#ecfdf5',
+          labelColor: '#065f46',
+          valueColor: '#047857',
+          bold: true,
+        },
+        {
+          label: 'Pending Due',
+          value: `₹${data.dueAmount.toLocaleString('en-IN')}`,
+          bg: data.dueAmount > 0 ? '#fef2f2' : '#f8fafc',
+          labelColor: data.dueAmount > 0 ? '#991b1b' : '#475569',
+          valueColor: data.dueAmount > 0 ? '#dc2626' : '#0f172a',
+          bold: true,
+        },
+      ]
+    : [
+        {
+          label: 'Total Fees',
+          value: `₹${data.totalFees.toLocaleString('en-IN')}`,
+          labelColor: '#334155',
+          valueColor: '#0f172a',
+        },
+        {
+          label: 'Discount',
+          value: data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0',
+          labelColor: '#475569',
+          valueColor: data.discount > 0 ? '#0284c7' : '#64748b',
+        },
+        {
+          label: 'Advance / Paid Amount',
+          value: `₹${data.paidAmount.toLocaleString('en-IN')}`,
+          bg: '#ecfdf5',
+          labelColor: '#065f46',
+          valueColor: '#047857',
+          bold: true,
+        },
+        {
+          label: 'Due Amount',
+          value: `₹${data.dueAmount.toLocaleString('en-IN')}`,
+          bg: data.dueAmount > 0 ? '#fef2f2' : '#f8fafc',
+          labelColor: data.dueAmount > 0 ? '#991b1b' : '#475569',
+          valueColor: data.dueAmount > 0 ? '#dc2626' : '#0f172a',
+          bold: true,
+        },
+      ];
 
   const rowH = tableH / feeRows.length;
   feeRows.forEach((row, idx) => {
     const ry = curY + idx * rowH;
     if (row.bg) {
       ctx.save();
-      drawRoundedRect(ctx, contentX + 2, ry + 1, contentW - 4, rowH - 2, idx === 3 ? 12 : 0);
+      drawRoundedRect(
+        ctx,
+        contentX + 2,
+        ry + 1,
+        contentW - 4,
+        rowH - 2,
+        idx === feeRows.length - 1 ? 12 : 0
+      );
       ctx.clip();
       ctx.fillStyle = row.bg;
       ctx.fillRect(contentX + 2, ry, contentW - 4, rowH);
@@ -963,6 +1093,11 @@ function getReceiptSnapshotSignature(data: ReceiptData): string {
     String(data.discount ?? 0),
     String(data.paidAmount ?? 0),
     String(data.dueAmount ?? 0),
+    String(data.registrationFee ?? 0),
+    String(data.planFee ?? 0),
+    String(data.addonFee ?? 0),
+    String(data.bonusDays ?? 0),
+    String(data.totalSessions ?? ''),
     data.libraryName || '',
   ].join('|');
 }

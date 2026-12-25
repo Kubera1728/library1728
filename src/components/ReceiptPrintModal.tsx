@@ -174,6 +174,16 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
                 {isGym ? 'Plan' : 'Shift'}
               </div>
               <div className="font-bold text-slate-800 truncate">{data.shift}</div>
+              {isGym && ((data.bonusDays || 0) > 0 || (data.totalSessions || 0) > 0) && (
+                <div className="text-[8px] font-bold text-emerald-700 truncate mt-0.5">
+                  {[
+                    (data.bonusDays || 0) > 0 ? `+${data.bonusDays} Free Days` : '',
+                    (data.totalSessions || 0) > 0 ? `${data.totalSessions} Sessions` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
             </div>
             <div className="min-w-0 text-right">
               <div className="text-[8px] font-bold uppercase text-slate-400">Membership Period</div>
@@ -186,48 +196,123 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
 
         {/* Fee Breakdown Table */}
         <div className="border border-slate-300 rounded-lg overflow-hidden">
-          <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
-            <span className="font-semibold text-slate-600">Total Fees</span>
-            <span className="font-mono font-bold text-slate-900">
-              ₹{data.totalFees.toLocaleString('en-IN')}
-            </span>
-          </div>
-          <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
-            <span className="font-semibold text-slate-600">Discount</span>
-            <span
-              className={`font-mono font-bold ${
-                data.discount > 0 ? 'text-sky-700' : 'text-slate-500'
-              }`}
-            >
-              {data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-emerald-50">
-            <span className="font-extrabold text-emerald-900">Advance / Paid Amount</span>
-            <span className="font-mono font-black text-emerald-700">
-              ₹{data.paidAmount.toLocaleString('en-IN')}
-            </span>
-          </div>
-          <div
-            className={`flex items-center justify-between px-2 py-1 ${
-              data.dueAmount > 0 ? 'bg-red-50' : 'bg-slate-50'
-            }`}
-          >
-            <span
-              className={`font-extrabold ${
-                data.dueAmount > 0 ? 'text-red-900' : 'text-slate-700'
-              }`}
-            >
-              Due Amount
-            </span>
-            <span
-              className={`font-mono font-black ${
-                data.dueAmount > 0 ? 'text-red-600' : 'text-slate-800'
-              }`}
-            >
-              ₹{data.dueAmount.toLocaleString('en-IN')}
-            </span>
-          </div>
+          {isGym ? (
+            (() => {
+              const regFee = Math.max(0, Math.round(data.registrationFee || 0));
+              const addonFee = Math.max(0, Math.round(data.addonFee || 0));
+              const planFee = Math.max(
+                0,
+                Math.round(
+                  data.planFee !== undefined
+                    ? data.planFee
+                    : Math.max(0, data.totalFees - regFee - addonFee)
+                )
+              );
+              return (
+                <>
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                    <span className="font-semibold text-slate-600">Registration Fee</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      ₹{regFee.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                    <span className="font-semibold text-slate-600">Plan Fee</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      ₹{planFee.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                    <span className="font-semibold text-slate-600">PT / Add-on</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      ₹{addonFee.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                    <span className="font-semibold text-slate-600">Discount</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        data.discount > 0 ? 'text-sky-700' : 'text-slate-500'
+                      }`}
+                    >
+                      {data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-emerald-50">
+                    <span className="font-extrabold text-emerald-900">Paid</span>
+                    <span className="font-mono font-black text-emerald-700">
+                      ₹{data.paidAmount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div
+                    className={`flex items-center justify-between px-2 py-1 ${
+                      data.dueAmount > 0 ? 'bg-red-50' : 'bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className={`font-extrabold ${
+                        data.dueAmount > 0 ? 'text-red-900' : 'text-slate-700'
+                      }`}
+                    >
+                      Pending Due
+                    </span>
+                    <span
+                      className={`font-mono font-black ${
+                        data.dueAmount > 0 ? 'text-red-600' : 'text-slate-800'
+                      }`}
+                    >
+                      ₹{data.dueAmount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                </>
+              );
+            })()
+          ) : (
+            <>
+              <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                <span className="font-semibold text-slate-600">Total Fees</span>
+                <span className="font-mono font-bold text-slate-900">
+                  ₹{data.totalFees.toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-white">
+                <span className="font-semibold text-slate-600">Discount</span>
+                <span
+                  className={`font-mono font-bold ${
+                    data.discount > 0 ? 'text-sky-700' : 'text-slate-500'
+                  }`}
+                >
+                  {data.discount > 0 ? `- ₹${data.discount.toLocaleString('en-IN')}` : '₹0'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 bg-emerald-50">
+                <span className="font-extrabold text-emerald-900">Advance / Paid Amount</span>
+                <span className="font-mono font-black text-emerald-700">
+                  ₹{data.paidAmount.toLocaleString('en-IN')}
+                </span>
+              </div>
+              <div
+                className={`flex items-center justify-between px-2 py-1 ${
+                  data.dueAmount > 0 ? 'bg-red-50' : 'bg-slate-50'
+                }`}
+              >
+                <span
+                  className={`font-extrabold ${
+                    data.dueAmount > 0 ? 'text-red-900' : 'text-slate-700'
+                  }`}
+                >
+                  Due Amount
+                </span>
+                <span
+                  className={`font-mono font-black ${
+                    data.dueAmount > 0 ? 'text-red-600' : 'text-slate-800'
+                  }`}
+                >
+                  ₹{data.dueAmount.toLocaleString('en-IN')}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Payment Mode & Next Due Date */}

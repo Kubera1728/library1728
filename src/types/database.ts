@@ -110,6 +110,38 @@ export interface Shift {
   created_at?: string;
 }
 
+export type GymPlanCategory =
+  | 'General Access'
+  | 'Personal Training (PT)'
+  | 'Combo (General + PT)'
+  | 'Strength Only'
+  | 'Cardio Only';
+
+export const GYM_PLAN_CATEGORIES: GymPlanCategory[] = [
+  'General Access',
+  'Personal Training (PT)',
+  'Combo (General + PT)',
+  'Strength Only',
+  'Cardio Only',
+];
+
+export interface GymPlan {
+  id: string;
+  venue_id: string;
+  name: string;
+  category: GymPlanCategory;
+  duration_days: number;
+  bonus_days: number;
+  total_sessions?: number | null;
+  registration_fee: number;
+  registration_new_only: boolean;
+  plan_fee: number;
+  addon_fee: number;
+  is_active: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface BroadcastRequest {
   id: string;
   library_id: string;
@@ -163,6 +195,12 @@ export interface FeePayment {
   discount?: number;
   paid_amount?: number;
   due_amount?: number;
+  registration_fee?: number;
+  plan_fee?: number;
+  addon_fee?: number;
+  bonus_days?: number;
+  total_sessions?: number | null;
+  plan_name?: string;
   payment_mode?: string;
   receipt_type?: 'Admission' | 'Renewal';
   status: 'paid' | 'due';

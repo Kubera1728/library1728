@@ -626,6 +626,67 @@ export function upsertFeeBreakdownMetaTag(
   return cleaned ? `${cleaned} ${tag}` : tag;
 }
 
+export interface GymFeeBreakdownMeta {
+  registrationFee: number;
+  planFee: number;
+  addonFee: number;
+  bonusDays: number;
+  totalSessions?: number | null;
+  planName?: string;
+}
+
+export function parseGymFeeMeta(notes?: string): GymFeeBreakdownMeta | null {
+  if (!notes) return null;
+  const matches = Array.from(
+    notes.matchAll(
+      /\[GYM_FEE_META:(\d+):(\d+):(\d+):(\d+):(\d*):([^\]]*)\]/gi
+    )
+  );
+  if (matches.length === 0) return null;
+  const last = matches[matches.length - 1];
+  const registrationFee = Math.max(0, Number(last[1]) || 0);
+  const planFee = Math.max(0, Number(last[2]) || 0);
+  const addonFee = Math.max(0, Number(last[3]) || 0);
+  const bonusDays = Math.max(0, Number(last[4]) || 0);
+  const totalSessions = last[5] ? Math.max(0, Number(last[5]) || 0) : null;
+  let planName = '';
+  try {
+    planName = decodeURIComponent(last[6] || '').trim();
+  } catch {
+    planName = (last[6] || '').trim();
+  }
+  return {
+    registrationFee,
+    planFee,
+    addonFee,
+    bonusDays,
+    totalSessions,
+    planName: planName || undefined,
+  };
+}
+
+export function upsertGymFeeMetaTag(
+  notes: string | undefined,
+  meta: GymFeeBreakdownMeta
+): string {
+  const cleaned = (notes || '')
+    .replace(/\s*\[GYM_FEE_META:[^\]]*\]/gi, '')
+    .trim();
+  const safePlanName = encodeURIComponent((meta.planName || '').trim().slice(0, 80));
+  const sessionsStr =
+    meta.totalSessions !== undefined && meta.totalSessions !== null && meta.totalSessions > 0
+      ? String(Math.round(meta.totalSessions))
+      : '';
+  const tag = `[GYM_FEE_META:${Math.max(0, Math.round(meta.registrationFee))}:${Math.max(
+    0,
+    Math.round(meta.planFee)
+  )}:${Math.max(0, Math.round(meta.addonFee))}:${Math.max(
+    0,
+    Math.round(meta.bonusDays)
+  )}:${sessionsStr}:${safePlanName}]`;
+  return cleaned ? `${cleaned} ${tag}` : tag;
+}
+
 export function stripSystemNoteTags(notes?: string): string {
   return (notes || '')
     .replace(/\s*\[EXITED(?::[^\]]*)?\]/gi, '')
@@ -642,6 +703,7 @@ export function stripSystemNoteTags(notes?: string): string {
     .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_PAID(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_META:[^\]]*\]/gi, '')
+    .replace(/\s*\[GYM_FEE_META:[^\]]*\]/gi, '')
     .replace(/\s*\[RCPT:[^\]]*\]/gi, '')
     .replace(/\s*·?\s*Fee:\s*₹\d+/gi, '')
     .trim();

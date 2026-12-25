@@ -234,7 +234,16 @@ function broadcastAttendanceEvent(payload: {
   }
 }
 
-const PRODUCTION_QR_BASE_ORIGIN = 'https://library1728.vercel.app';
+/**
+ * Canonical public domain for all generated/exported Ekā Library QR codes.
+ * Never emit *.vercel.app or preview URLs.
+ * If https://ekalibrary.xyz fails to load, verify in Vercel & DNS:
+ *  1. Assign ekalibrary.xyz & www.ekalibrary.xyz in Vercel -> Settings -> Domains.
+ *  2. Verify DNS A record (@ -> 76.76.21.21) and CNAME (www -> cname.vercel-dns.com).
+ *  3. Confirm active SSL certificate with no warnings.
+ *  4. Confirm the latest build is deployed to Production.
+ */
+const PRODUCTION_QR_BASE_ORIGIN = 'https://ekalibrary.xyz';
 
 function isPreviewOrLocalHost(urlOrHost: string): boolean {
   const lower = urlOrHost.toLowerCase();
@@ -242,25 +251,13 @@ function isPreviewOrLocalHost(urlOrHost: string): boolean {
     lower.includes('localhost') ||
     lower.includes('127.0.0.1') ||
     lower.includes('.run.app') ||
+    lower.includes('.vercel.app') ||
     lower.includes('0.0.0.0')
   );
 }
 
-function resolveRequestBaseOrigin(req: Request, explicitOrigin?: string): string {
-  if (
-    explicitOrigin &&
-    /^https?:\/\//i.test(explicitOrigin.trim()) &&
-    !isPreviewOrLocalHost(explicitOrigin)
-  ) {
-    return explicitOrigin.trim().replace(/\/+$/, '');
-  }
-  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-    .split(',')[0]
-    .trim();
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || '').trim();
-  if (hostHeader && !isPreviewOrLocalHost(hostHeader)) {
-    return `${protoHeader}://${hostHeader}`.replace(/\/+$/, '');
-  }
+function resolveRequestBaseOrigin(_req: Request, _explicitOrigin?: string): string {
+  // Always return the canonical production domain so QR stickers and PDFs never embed *.vercel.app
   return PRODUCTION_QR_BASE_ORIGIN;
 }
 
@@ -1048,7 +1045,7 @@ async function startServer() {
   // Single Library QR Attendance Portal (/attend) — Low-Egress & Guardrailed
   // =========================================================================
   const ATTEND_LIB_PUBLIC_COLUMNS =
-    'id, name, location, slug, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
+    'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
   const ATTEND_LIB_SAFE_FALLBACK_COLUMNS =
     'id, name, location, subscription_status, subscription_expiry';
   const ATTEND_STUDENT_COLUMNS =
@@ -1147,12 +1144,13 @@ async function startServer() {
       typeof lib.geofence_radius_m === 'number' && Number.isFinite(lib.geofence_radius_m)
         ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(lib.geofence_radius_m)))
         : null;
-    const key = sanitizeLibraryLookupKey(lib.slug || lib.id);
+    const key = sanitizeLibraryLookupKey(lib.qr_code || lib.slug || lib.id);
     return {
       id: String(lib.id),
       name: String(lib.name || 'Ekā Library'),
       location: String(lib.location || ''),
       slug: lib.slug ? String(lib.slug) : null,
+      qrCode: lib.qr_code ? String(lib.qr_code) : null,
       attendanceCode: lib.attendance_code ? String(lib.attendance_code) : null,
       hasLibraryPasscode: Boolean(lib.attendance_passcode_hash),
       hasGeofence: hasCoords && Boolean(radius),
@@ -1162,43 +1160,50 @@ async function startServer() {
   }
 
   async function resolveLibraryBySlugOrId(req: Request, rawLib: string): Promise<any | null> {
-    const key = sanitizeLibraryLookupKey(rawLib);
+    const key = sanitizeLibraryLookupKey(String(rawLib || '').trim());
     if (!key) return null;
     const keyLower = key.toLowerCase();
 
     const sb = getServerSupabaseClient(req);
     if (sb) {
       try {
-        // Attempt parameterized lookup with new columns first
-        const byId = await sb
-          .from('libraries')
-          .select(ATTEND_LIB_PUBLIC_COLUMNS)
-          .eq('id', key)
-          .maybeSingle();
-        if (!byId.error && byId.data) return byId.data;
+        const tryMatchColumn = async (
+          columns: string,
+          column: 'id' | 'slug' | 'qr_code' | 'attendance_code'
+        ): Promise<{ row: any | null; missingColumn: boolean }> => {
+          const query =
+            column === 'id'
+              ? sb.from('libraries').select(columns).ilike(column, key).maybeSingle()
+              : sb.from('libraries').select(columns).ilike(column, key).maybeSingle();
+          const res = await query;
+          if (!res.error) {
+            return { row: res.data || null, missingColumn: false };
+          }
+          const msg = String(res.error.message || '').toLowerCase();
+          return {
+            row: null,
+            missingColumn: msg.includes('column') && msg.includes('does not exist'),
+          };
+        };
 
-        if (!byId.error) {
-          const bySlug = await sb
-            .from('libraries')
-            .select(ATTEND_LIB_PUBLIC_COLUMNS)
-            .ilike('slug', key)
-            .maybeSingle();
-          if (!bySlug.error && bySlug.data) return bySlug.data;
+        // Try full schema columns first; if a column is missing in an unmigrated DB, fall back cleanly per column
+        let selectCols = ATTEND_LIB_PUBLIC_COLUMNS;
+        const probeId = await tryMatchColumn(selectCols, 'id');
+        if (probeId.row) return probeId.row;
+        if (probeId.missingColumn) {
+          selectCols = ATTEND_LIB_SAFE_FALLBACK_COLUMNS;
+          const fallbackId = await tryMatchColumn(selectCols, 'id');
+          if (fallbackId.row) return fallbackId.row;
+        }
 
-          const byCode = await sb
-            .from('libraries')
-            .select(ATTEND_LIB_PUBLIC_COLUMNS)
-            .ilike('attendance_code', key)
-            .maybeSingle();
-          if (!byCode.error && byCode.data) return byCode.data;
-        } else {
-          // Schema not migrated yet — fall back to safe existing columns
-          const fallback = await sb
-            .from('libraries')
-            .select(ATTEND_LIB_SAFE_FALLBACK_COLUMNS)
-            .eq('id', key)
-            .maybeSingle();
-          if (!fallback.error && fallback.data) return fallback.data;
+        const lookupColumns: Array<'slug' | 'qr_code' | 'attendance_code'> = [
+          'slug',
+          'qr_code',
+          'attendance_code',
+        ];
+        for (const col of lookupColumns) {
+          const res = await tryMatchColumn(selectCols, col);
+          if (res.row) return res.row;
         }
       } catch {
         // Fall back to central store below
@@ -1208,10 +1213,10 @@ async function startServer() {
     return (
       serverStore.libraries.find((l) => {
         if (!l) return false;
-        if (String(l.id || '').toLowerCase() === keyLower) return true;
-        if (l.slug && String(l.slug).toLowerCase() === keyLower) return true;
-        if (l.attendance_code && String(l.attendance_code).toLowerCase() === keyLower) return true;
-        return false;
+        const candidates = [l.id, l.slug, l.qr_code, l.attendance_code];
+        return candidates.some(
+          (val) => typeof val === 'string' && val.trim().toLowerCase() === keyLower
+        );
       }) || null
     );
   }
@@ -1722,6 +1727,13 @@ async function startServer() {
     if (typeof body.slug === 'string') {
       const cleaned = body.slug.trim() ? slugifyLibraryName(body.slug) : null;
       patch.slug = cleaned;
+    }
+
+    if (typeof body.qrCode === 'string') {
+      const cleanedQr = body.qrCode.trim()
+        ? body.qrCode.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)
+        : null;
+      patch.qr_code = cleanedQr;
     }
 
     if (typeof body.attendanceCode === 'string') {

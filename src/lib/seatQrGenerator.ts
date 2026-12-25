@@ -75,9 +75,17 @@ export function compareSeatCodesAsc(rawSeatA: string, rawSeatB: string): number 
   return (rawSeatA || '').localeCompare(rawSeatB || '', undefined, { numeric: true });
 }
 
-export const PRODUCTION_APP_ORIGIN = 'https://library1728.vercel.app';
+/**
+ * Canonical public domain for all Ekā QR codes. Never use *.vercel.app.
+ * If https://ekalibrary.xyz fails to load, check in Vercel & DNS:
+ *  1. Domain assignment (ekalibrary.xyz + www) in Vercel Project Settings -> Domains.
+ *  2. DNS A record (@ -> 76.76.21.21) and CNAME record (www -> cname.vercel-dns.com).
+ *  3. Valid SSL certificate issued and active.
+ *  4. Production deployment promoted and healthy.
+ */
+export const PRODUCTION_APP_ORIGIN = 'https://ekalibrary.xyz';
 export const EKA_DESK_QR_PREFIX = 'EKA-DESK-AUTH::';
-export const INVALID_DESK_QR_MESSAGE = 'Invalid QR. Please scan an official Ekā Desk QR sticker.';
+export const INVALID_DESK_QR_MESSAGE = 'Invalid QR. Please scan an official Ekā Library QR code.';
 
 const EKA_DESK_AUTH_SECRET = 'EKA_DESK_SIG_2026_V1_9F3A7C';
 
@@ -164,21 +172,20 @@ function isLocalOrPreviewHostname(hostname: string): boolean {
     lower === 'localhost' ||
     lower === '127.0.0.1' ||
     lower === '0.0.0.0' ||
-    lower.endsWith('.run.app')
+    lower.endsWith('.run.app') ||
+    lower.endsWith('.vercel.app')
   );
 }
 
 /**
- * Base origin for scannable public Desk QR & Owner Master QR URLs.
- * Uses the active production domain when deployed on a public host, and falls back
- * to PRODUCTION_APP_ORIGIN on localhost/SSR/AI Studio preview URLs so printed stickers
- * never embed temporary preview links.
+ * Base origin for all generated and exported public Ekā QR URLs.
+ * Always resolves to https://ekalibrary.xyz (never *.vercel.app or preview hosts).
  */
 export function getQrScanBaseOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
-    const { protocol, hostname, origin } = window.location;
-    if ((protocol === 'https:' || protocol === 'http:') && !isLocalOrPreviewHostname(hostname)) {
-      return origin.replace(/\/+$/, '');
+    const { hostname } = window.location;
+    if (!isLocalOrPreviewHostname(hostname) && /^(www\.)?ekalibrary\.xyz$/i.test(hostname)) {
+      return PRODUCTION_APP_ORIGIN;
     }
   }
   return PRODUCTION_APP_ORIGIN;
@@ -295,7 +302,7 @@ function decodeUrlDeskQrPayload(trimmed: string): {
   if (candidate.startsWith('/')) {
     candidate = `${PRODUCTION_APP_ORIGIN}${candidate}`;
   } else if (!/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(candidate)) {
-    // Support protocol-less scanner URLs like "library1728.vercel.app/scanner?lib=...&seat=..."
+    // Support protocol-less scanner URLs like "ekalibrary.xyz/scanner?lib=...&seat=..."
     if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d+)?\/(?:scanner|scan)(?:\/|\?)/i.test(candidate)) {
       candidate = `https://${candidate}`;
     } else {
@@ -399,7 +406,7 @@ export function decodeSeatQrPayload(raw: string): {
 
 /**
  * Public web-scannable Owner Master QR URL format mapped to a specific library ID
- * (e.g., https://library1728.vercel.app/owner?lib=...)
+ * (e.g., https://ekalibrary.xyz/owner?lib=...)
  */
 export function encodeOwnerMasterQrPayload(
   libraryId: string,

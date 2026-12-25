@@ -7,16 +7,21 @@
 
 ALTER TABLE public.libraries
   ADD COLUMN IF NOT EXISTS slug TEXT,
+  ADD COLUMN IF NOT EXISTS qr_code TEXT,
   ADD COLUMN IF NOT EXISTS attendance_code TEXT,
   ADD COLUMN IF NOT EXISTS attendance_passcode_hash TEXT,
   ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION,
   ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION,
   ADD COLUMN IF NOT EXISTS geofence_radius_m INTEGER;
 
--- Ensure optional URL slugs are unique case-insensitively when set
+-- Ensure optional URL slugs and qr_code values are unique case-insensitively when set
 CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_unique_slug
   ON public.libraries (lower(trim(slug)))
   WHERE slug IS NOT NULL AND length(trim(slug)) > 0;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_unique_qr_code
+  ON public.libraries (lower(trim(qr_code)))
+  WHERE qr_code IS NOT NULL AND length(trim(qr_code)) > 0;
 
 -- Low-egress lookup indexes for live daily IST attendance queries
 CREATE INDEX IF NOT EXISTS idx_attendance_logs_lib_date

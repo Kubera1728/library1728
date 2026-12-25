@@ -221,5 +221,30 @@
   }
 }
 
+/* 1-up A4 Portrait Single Library QR Print Sheet */
+.print-library-qr-sheet {
+  display: none;
+}
+
+@media print {
+  body.eka-printing-library-qr #root {
+    display: none !important;
+  }
+
+  body.eka-printing-library-qr .print-library-qr-sheet {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 100% !important;
+    min-height: 274mm !important;
+    background: #ffffff !important;
+    box-sizing: border-box;
+    page-break-inside: avoid;
+    break-inside: avoid;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+}
+
 
 

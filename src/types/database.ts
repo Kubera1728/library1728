@@ -25,6 +25,7 @@ export interface Library {
   subscription_status: 'active' | 'inactive' | 'expiring_soon' | 'expired' | string;
   subscription_expiry: string; // YYYY-MM-DD
   slug?: string | null;
+  qr_code?: string | null;
   attendance_code?: string | null;
   /** Server-side scrypt hash only; never returned to public /attend clients */
   attendance_passcode_hash?: string | null;
@@ -39,6 +40,7 @@ export interface PublicAttendLibraryInfo {
   name: string;
   location: string;
   slug: string | null;
+  qrCode: string | null;
   attendanceCode: string | null;
   hasLibraryPasscode: boolean;
   hasGeofence: boolean;

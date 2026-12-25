@@ -31,20 +31,34 @@ export function sanitizeLibraryLookupKey(raw: string): string {
 }
 
 /**
- * Builds the canonical single-Library QR URL pointing to /attend?lib=<slug_or_id>.
+ * Canonical public domain for all generated/exported Ekā Library QR codes.
+ * DNS/Vercel checklist if https://ekalibrary.xyz fails to load:
+ *  1. Assign ekalibrary.xyz & www.ekalibrary.xyz in Vercel Project -> Settings -> Domains.
+ *  2. Verify DNS A record (@ -> 76.76.21.21) and CNAME (www -> cname.vercel-dns.com).
+ *  3. Confirm active SSL/TLS certificate (no pending/invalid warning in Vercel).
+ *  4. Confirm the latest commit is deployed to the Production environment.
+ */
+export const CANONICAL_QR_ORIGIN = 'https://ekalibrary.xyz';
+
+/**
+ * Builds the canonical single-Library QR URL pointing to https://ekalibrary.xyz/attend?lib=<library_code>.
+ * Never emits *.vercel.app or temporary preview origins.
  */
 export function buildSingleLibraryAttendUrl(
-  baseOrigin: string,
+  baseOrigin: string | undefined,
   librarySlugOrId: string
 ): string {
-  const cleanOrigin = String(baseOrigin || '').trim().replace(/\/+$/, '');
+  const rawOrigin = String(baseOrigin || '').trim().replace(/\/+$/, '');
+  const isBlockedOrigin =
+    !rawOrigin ||
+    /vercel\.app/i.test(rawOrigin) ||
+    /\.run\.app/i.test(rawOrigin) ||
+    /localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(rawOrigin);
+  const safeOrigin = isBlockedOrigin ? CANONICAL_QR_ORIGIN : rawOrigin;
   const cleanLib = sanitizeLibraryLookupKey(librarySlugOrId);
-  if (!cleanOrigin) {
-    return cleanLib ? `/attend?lib=${encodeURIComponent(cleanLib)}` : '/attend';
-  }
   return cleanLib
-    ? `${cleanOrigin}/attend?lib=${encodeURIComponent(cleanLib)}`
-    : `${cleanOrigin}/attend`;
+    ? `${safeOrigin}/attend?lib=${encodeURIComponent(cleanLib)}`
+    : `${safeOrigin}/attend`;
 }
 
 /**

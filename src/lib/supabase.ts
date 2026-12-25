@@ -409,6 +409,7 @@ CREATE TABLE IF NOT EXISTS public.libraries (
   subscription_status TEXT DEFAULT 'active' NOT NULL,
   subscription_expiry DATE NOT NULL,
   slug TEXT,
+  qr_code TEXT,
   attendance_code TEXT,
   attendance_passcode_hash TEXT,
   latitude DOUBLE PRECISION,

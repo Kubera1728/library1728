@@ -3946,6 +3946,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       ? {
                           ...prev,
                           slug: updated.slug,
+                          qr_code: updated.qrCode,
                           attendance_code: updated.attendanceCode,
                           geofence_radius_m: updated.geofenceRadiusM,
                         }

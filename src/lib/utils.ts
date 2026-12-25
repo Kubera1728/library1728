@@ -151,6 +151,9 @@ export function formatFriendlyDate(dateStr: string): string {
 
 export function normalizeWhatsAppDigits(phone: string): string {
   let cleanPhone = (phone || '').replace(/[^0-9]/g, '');
+  if (cleanPhone.startsWith('0091') && cleanPhone.length === 14) {
+    cleanPhone = cleanPhone.slice(2);
+  }
   if (cleanPhone.length === 11 && cleanPhone.startsWith('0')) {
     cleanPhone = cleanPhone.slice(1);
   }

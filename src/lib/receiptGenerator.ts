@@ -828,7 +828,11 @@ export function getReceiptWhatsAppUrl(data: ReceiptData): string {
 export function getPublicAppOrigin(): string {
   const host = typeof window !== 'undefined' ? window.location?.hostname || '' : '';
   const useProductionOrigin =
-    !host || host.includes('run.app') || host === 'localhost' || host === '127.0.0.1';
+    !host ||
+    host.includes('run.app') ||
+    host.includes('vercel.app') ||
+    host === 'localhost' ||
+    host === '127.0.0.1';
   return useProductionOrigin
     ? getQrScanBaseOrigin().replace(/\/+$/, '')
     : window.location.origin.replace(/\/+$/, '');

@@ -4,9 +4,9 @@ import { createClient } from '@supabase/supabase-js';
 const CANONICAL_QR_ORIGIN = 'https://ekalibrary.xyz';
 
 const LOOKUP_COLUMNS_FULL =
-  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
 const LOOKUP_COLUMNS_NO_LIB_CODE =
-  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash';
 const LOOKUP_COLUMNS_MINIMAL = 'id, name, location';
 
 const LOOKUP_FIELDS = ['id', 'slug', 'library_code', 'qr_code', 'attendance_code'] as const;
@@ -43,25 +43,7 @@ function isMissingColumnError(err: { code?: string; message?: string } | null | 
   return msg.includes('column') && msg.includes('does not exist');
 }
 
-function isValidCoordPair(lat: unknown, lng: unknown): boolean {
-  return (
-    typeof lat === 'number' &&
-    typeof lng === 'number' &&
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180
-  );
-}
-
 function toPublicLibraryInfo(row: Record<string, any>) {
-  const hasCoords = isValidCoordPair(row.latitude, row.longitude);
-  const rawRadius =
-    typeof row.geofence_radius_m === 'number' && Number.isFinite(row.geofence_radius_m)
-      ? Math.min(2000, Math.max(30, Math.round(row.geofence_radius_m)))
-      : null;
   const code = sanitizeLibKey(
     row.qr_code || row.library_code || row.slug || row.id || ''
   );
@@ -69,10 +51,6 @@ function toPublicLibraryInfo(row: Record<string, any>) {
     typeof row.has_library_passcode === 'boolean'
       ? row.has_library_passcode
       : Boolean(row.attendance_passcode_hash);
-  const hasGeofence =
-    typeof row.has_geofence === 'boolean'
-      ? row.has_geofence
-      : hasCoords && Boolean(rawRadius);
 
   return {
     id: String(row.id),
@@ -82,8 +60,6 @@ function toPublicLibraryInfo(row: Record<string, any>) {
     qrCode: row.qr_code ? String(row.qr_code) : null,
     attendanceCode: row.attendance_code ? String(row.attendance_code) : null,
     hasLibraryPasscode,
-    hasGeofence,
-    geofenceRadiusM: hasGeofence && rawRadius ? rawRadius : null,
     attendUrl: code
       ? `${CANONICAL_QR_ORIGIN}/attend?lib=${encodeURIComponent(code)}`
       : `${CANONICAL_QR_ORIGIN}/attend`,

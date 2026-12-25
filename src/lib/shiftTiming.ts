@@ -370,17 +370,16 @@ function getCalendarDayDiff(earlierDateStr?: string, laterDateStr?: string): num
 }
 
 /**
- * Strictly validates student Check-In and Check-Out timing against their assigned shift in IST (Asia/Kolkata):
- * - Check-In: permitted from 15 minutes before shift start up to shift end time.
- * - Check-Out: permitted up to 10 minutes after shift end time (grace buffer); blocked thereafter
- *   or on stale previous-day sessions with "Shift Expired. Your shift ended at [Time]...".
+ * Validates student Check-In timing against their assigned shift in IST (Asia/Kolkata).
+ * - Check-In: permitted from 15 minutes before shift start until shift end time (strictly blocked outside).
+ * - Check-Out: NEVER restricted by shift end time — any student with an open session today can check out anytime.
  */
 export function validateStudentShiftTiming(
   shiftStr: string,
   now: Date = new Date(),
   isCheckOut: boolean = false,
   shifts?: Shift[],
-  activeSessionDate?: string
+  _activeSessionDate?: string
 ): ShiftTimingValidation {
   const cleanShift = (shiftStr || '').trim();
   const parsed = parseShiftTimeWindow(cleanShift, shifts);
@@ -393,6 +392,15 @@ export function validateStudentShiftTiming(
     };
   }
 
+  // Unrestricted Check-Out: never block a student closing an open session after shift end time.
+  if (isCheckOut) {
+    return {
+      valid: true,
+      reason: 'Check-out permitted anytime for an open session.',
+      shiftWindow: parsed.displayWindow,
+    };
+  }
+
   if (parsed.is24Hour) {
     return {
       valid: true,
@@ -401,66 +409,18 @@ export function validateStudentShiftTiming(
     };
   }
 
-  const { minutesOfDay: nowMin, dateKey: todayStr } = getIstDateTimeParts(now);
-  const endCutoffLabel = formatShiftCutoffTime(parsed.endMin);
-  const shiftExpiredMessage = `Shift Expired. Your shift ended at ${endCutoffLabel}. Please contact the library admin for assistance.`;
+  const { minutesOfDay: nowMin } = getIstDateTimeParts(now);
+  const currentTimeLabel = formatShiftCutoffTime(nowMin);
+  const shiftLabel = cleanShift.split('(')[0].trim() || 'assigned shift';
 
   if (!parsed.isOvernight) {
     const allowedCheckInStart = Math.max(0, parsed.startMin - CHECK_IN_EARLY_GRACE_MINUTES);
-    const allowedCheckOutEnd = parsed.endMin + CHECK_OUT_LATE_GRACE_MINUTES;
 
-    if (isCheckOut) {
-      const dayDiff = getCalendarDayDiff(activeSessionDate, todayStr);
-      if (dayDiff !== null) {
-        if (dayDiff > 1) {
-          return {
-            valid: false,
-            errorTitle: 'Shift Expired',
-            reason: shiftExpiredMessage,
-            shiftWindow: parsed.displayWindow,
-          };
-        }
-        if (dayDiff === 1) {
-          const withinMidnightGrace =
-            parsed.endMin === 1440 && nowMin <= CHECK_OUT_LATE_GRACE_MINUTES;
-          if (!withinMidnightGrace) {
-            return {
-              valid: false,
-              errorTitle: 'Shift Expired',
-              reason: shiftExpiredMessage,
-              shiftWindow: parsed.displayWindow,
-            };
-          }
-          return {
-            valid: true,
-            reason: `Active shift (${parsed.displayWindow}) verified.`,
-            shiftWindow: parsed.displayWindow,
-          };
-        }
-      }
-
-      if (nowMin > allowedCheckOutEnd) {
-        return {
-          valid: false,
-          errorTitle: 'Shift Expired',
-          reason: shiftExpiredMessage,
-          shiftWindow: parsed.displayWindow,
-        };
-      }
-
-      return {
-        valid: true,
-        reason: `Active shift (${parsed.displayWindow}) verified.`,
-        shiftWindow: parsed.displayWindow,
-      };
-    }
-
-    // Check-In validation for standard daytime/evening shifts
-    if (nowMin > parsed.endMin) {
+    if (nowMin >= parsed.endMin) {
       return {
         valid: false,
-        errorTitle: 'Shift Expired',
-        reason: shiftExpiredMessage,
+        errorTitle: 'Outside Assigned Shift',
+        reason: `Check-in is only allowed during your ${shiftLabel} (${parsed.displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
         shiftWindow: parsed.displayWindow,
       };
     }
@@ -468,8 +428,8 @@ export function validateStudentShiftTiming(
     if (nowMin < allowedCheckInStart) {
       return {
         valid: false,
-        errorTitle: 'Outside Assigned Shift Timing',
-        reason: `Check-in opens 15 minutes before your shift (${parsed.displayWindow}). Current time: ${formatShiftCutoffTime(nowMin)}.`,
+        errorTitle: 'Outside Assigned Shift',
+        reason: `Check-in opens 15 minutes before your ${shiftLabel} (${parsed.displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
         shiftWindow: parsed.displayWindow,
       };
     }
@@ -481,74 +441,15 @@ export function validateStudentShiftTiming(
     };
   }
 
-  // Overnight shift (e.g., 08:00 PM - 07:00 AM)
+  // Overnight shift (e.g., 08:00 PM - 07:00 AM) — Check-In only
   const allowedNightStart =
     (parsed.startMin - CHECK_IN_EARLY_GRACE_MINUTES + 1440) % 1440;
-  const allowedMorningEnd = parsed.endMin + CHECK_OUT_LATE_GRACE_MINUTES;
-
-  if (isCheckOut) {
-    const dayDiff = getCalendarDayDiff(activeSessionDate, todayStr);
-    if (dayDiff !== null) {
-      if (dayDiff === 0) {
-        const sameDayOk = nowMin >= allowedNightStart || nowMin <= allowedMorningEnd;
-        if (!sameDayOk) {
-          return {
-            valid: false,
-            errorTitle: 'Shift Expired',
-            reason: shiftExpiredMessage,
-            shiftWindow: parsed.displayWindow,
-          };
-        }
-        return {
-          valid: true,
-          reason: `Active overnight shift (${parsed.displayWindow}) verified.`,
-          shiftWindow: parsed.displayWindow,
-        };
-      }
-
-      if (dayDiff === 1 && nowMin <= allowedMorningEnd) {
-        return {
-          valid: true,
-          reason: `Active overnight shift (${parsed.displayWindow}) verified.`,
-          shiftWindow: parsed.displayWindow,
-        };
-      }
-
-      return {
-        valid: false,
-        errorTitle: 'Shift Expired',
-        reason: shiftExpiredMessage,
-        shiftWindow: parsed.displayWindow,
-      };
-    }
-
-    const overnightCheckoutOk = nowMin >= allowedNightStart || nowMin <= allowedMorningEnd;
-    if (!overnightCheckoutOk) {
-      return {
-        valid: false,
-        errorTitle: 'Shift Expired',
-        reason: shiftExpiredMessage,
-        shiftWindow: parsed.displayWindow,
-      };
-    }
-
-    return {
-      valid: true,
-      reason: `Active overnight shift (${parsed.displayWindow}) verified.`,
-      shiftWindow: parsed.displayWindow,
-    };
-  }
-
-  // Check-In validation for overnight shifts
-  const overnightCheckInOk = nowMin >= allowedNightStart || nowMin <= parsed.endMin;
+  const overnightCheckInOk = nowMin >= allowedNightStart || nowMin < parsed.endMin;
   if (!overnightCheckInOk) {
-    const shortlyAfterMorningEnd = nowMin > parsed.endMin && nowMin <= parsed.endMin + 180;
     return {
       valid: false,
-      errorTitle: shortlyAfterMorningEnd ? 'Shift Expired' : 'Outside Assigned Shift Timing',
-      reason: shortlyAfterMorningEnd
-        ? shiftExpiredMessage
-        : `Check-in is only allowed during your shift (${parsed.displayWindow}, 15m early grace). Current time: ${formatShiftCutoffTime(nowMin)}.`,
+      errorTitle: 'Outside Assigned Shift',
+      reason: `Check-in is only allowed during your ${shiftLabel} (${parsed.displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
       shiftWindow: parsed.displayWindow,
     };
   }

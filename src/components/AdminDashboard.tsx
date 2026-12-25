@@ -1879,8 +1879,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
                       Alerts &amp; Renewals ({totalAlertsCount})
                     </h2>
-                    <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate">
-                      Manual WhatsApp outreach from 12:00 AM IST &amp; license expiry tracking
+                    <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500">
+                      Manual <span className="font-mono">wa.me</span> outreach from 12:00 AM IST · If Android opens WhatsApp Business instead of WhatsApp, update your phone&apos;s default link handler (not Ekā).
                     </p>
                   </div>
                 </div>
@@ -2925,6 +2925,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 placeholder="Edit manual renewal WhatsApp message..."
                 className="w-full p-3.5 rounded-2xl bg-[#efeae2]/50 border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:bg-white focus:outline-hidden text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed resize-none"
               />
+              <p className="text-[10px] font-semibold text-slate-500 leading-snug">
+                Opens via <span className="font-mono">wa.me</span> using your own WhatsApp. If Android opens WhatsApp Business instead of normal WhatsApp, that is controlled by your device&apos;s default link handler.
+              </p>
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-1">

@@ -1077,13 +1077,14 @@ async function startServer() {
   // Single Library QR Attendance Portal (/attend) — Low-Egress & Guardrailed
   // =========================================================================
   const ATTEND_LIB_PUBLIC_COLUMNS =
-    'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
+    'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, subscription_status, subscription_expiry';
   const ATTEND_LIB_NO_LIB_CODE_COLUMNS =
-    'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
+    'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, subscription_status, subscription_expiry';
   const ATTEND_LIB_SAFE_FALLBACK_COLUMNS =
     'id, name, location, subscription_status, subscription_expiry';
   const ATTEND_STUDENT_COLUMNS =
     'id, library_id, name, phone, seat_number, shift, subscription_start, subscription_end, is_active, student_pin, notes';
+  const ATTEND_SHIFT_COLUMNS = 'id, library_id, name, timing, is_active';
   const ATTEND_LOG_COLUMNS =
     'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
 
@@ -1170,23 +1171,11 @@ async function startServer() {
   }
 
   function toPublicLibraryInfo(lib: any, baseOrigin: string) {
-    const hasCoords = isValidCoordinatePair(
-      typeof lib.latitude === 'number' ? lib.latitude : null,
-      typeof lib.longitude === 'number' ? lib.longitude : null
-    );
-    const radius =
-      typeof lib.geofence_radius_m === 'number' && Number.isFinite(lib.geofence_radius_m)
-        ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(lib.geofence_radius_m)))
-        : null;
     const key = sanitizeLibraryLookupKey(lib.qr_code || lib.library_code || lib.slug || lib.id);
     const hasLibraryPasscode =
       typeof lib.has_library_passcode === 'boolean'
         ? lib.has_library_passcode
         : Boolean(lib.attendance_passcode_hash);
-    const hasGeofence =
-      typeof lib.has_geofence === 'boolean'
-        ? lib.has_geofence
-        : hasCoords && Boolean(radius);
     return {
       id: String(lib.id),
       name: String(lib.name || 'Ekā Library'),
@@ -1195,8 +1184,6 @@ async function startServer() {
       qrCode: lib.qr_code ? String(lib.qr_code) : null,
       attendanceCode: lib.attendance_code ? String(lib.attendance_code) : null,
       hasLibraryPasscode,
-      hasGeofence,
-      geofenceRadiusM: hasGeofence && radius ? radius : null,
       attendUrl: buildSingleLibraryAttendUrl(baseOrigin, key),
     };
   }
@@ -1628,8 +1615,6 @@ async function startServer() {
     const rawLib = String(body.lib || body.libraryId || '').trim();
     const pin = String(body.pin || '').trim();
     const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
-    const rawLat = body.lat;
-    const rawLng = body.lng;
 
     if (!rawLib || !/^\d{4}$/.test(pin)) {
       res.status(400).json({
@@ -1700,14 +1685,6 @@ async function startServer() {
 
       const { openSession, preview } = buildPreviewFromLogs(student, todayLogs, todayIst);
 
-      if (preview.subscriptionExpired) {
-        res.status(403).json({
-          code: 'SUBSCRIPTION_EXPIRED',
-          error: `Your membership expired on ${preview.subscriptionEnd}. Please renew at the library desk.`,
-        });
-        return;
-      }
-
       if (preview.cooldownSeconds > 0) {
         res.status(429).json({
           code: 'COOLDOWN_ACTIVE',
@@ -1715,42 +1692,6 @@ async function startServer() {
           error: `Please wait ${preview.cooldownSeconds}s before tapping again.`,
         });
         return;
-      }
-
-      // Optional library radius check — gracefully falls back if client location is denied/omitted
-      let locationStatus: 'verified' | 'skipped_unavailable' | 'not_configured' = 'not_configured';
-      let distanceMeters: number | null = null;
-      const libHasCoords = isValidCoordinatePair(
-        typeof library.latitude === 'number' ? library.latitude : null,
-        typeof library.longitude === 'number' ? library.longitude : null
-      );
-      const radiusM =
-        typeof library.geofence_radius_m === 'number' && Number.isFinite(library.geofence_radius_m)
-          ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(library.geofence_radius_m)))
-          : DEFAULT_GEOFENCE_RADIUS_M;
-
-      if (libHasCoords) {
-        if (isValidCoordinatePair(rawLat, rawLng)) {
-          distanceMeters = haversineDistanceMeters(
-            Number(rawLat),
-            Number(rawLng),
-            Number(library.latitude),
-            Number(library.longitude)
-          );
-          if (distanceMeters > radiusM) {
-            res.status(403).json({
-              code: 'OUTSIDE_RADIUS',
-              distanceMeters,
-              allowedRadiusM: radiusM,
-              error: `You appear to be ${distanceMeters}m away from ${library.name}. Move within ${radiusM}m to check in.`,
-            });
-            return;
-          }
-          locationStatus = 'verified';
-        } else {
-          // Graceful fallback when location permission is denied or unavailable
-          locationStatus = 'skipped_unavailable';
-        }
       }
 
       const baseOrigin = resolveRequestBaseOrigin(req);
@@ -1761,8 +1702,10 @@ async function startServer() {
 
       let updatedRecord: ServerAttendanceRecord;
       let action: 'check_in' | 'check_out';
+      let shiftWindow: string | null = null;
 
       if (openSession) {
+        // Unrestricted Check-Out: never block closing an open session today after shift end time.
         action = 'check_out';
         const checkInMs = openSession.check_in_time
           ? new Date(openSession.check_in_time).getTime()
@@ -1776,6 +1719,52 @@ async function startServer() {
           qr_payload: openSession.qr_payload || singleQrPayload,
         };
       } else {
+        // Check-In: enforce membership expiry + IST shift-time window strictly.
+        if (preview.subscriptionExpired) {
+          res.status(403).json({
+            code: 'SUBSCRIPTION_EXPIRED',
+            error: `Your membership expired on ${preview.subscriptionEnd}. Please renew at the library desk.`,
+          });
+          return;
+        }
+
+        let libShifts: any[] = [];
+        const { client: adminSb } = getServerAdminSupabaseClient(req);
+        if (adminSb) {
+          try {
+            const shRes = await (adminSb as any)
+              .from('shifts')
+              .select(ATTEND_SHIFT_COLUMNS)
+              .eq('library_id', library.id);
+            if (!shRes.error && Array.isArray(shRes.data)) {
+              libShifts = shRes.data;
+            }
+          } catch {
+            // Fallback to serverStore shifts
+          }
+        }
+        if (libShifts.length === 0) {
+          libShifts = serverStore.shifts.filter((s) => s.library_id === library.id);
+        }
+
+        const shiftValidation = validateStudentShiftTiming(
+          String(student.shift || ''),
+          now,
+          false,
+          libShifts,
+          todayIst
+        );
+        shiftWindow = shiftValidation.shiftWindow || null;
+        if (!shiftValidation.valid) {
+          res.status(403).json({
+            code: 'OUTSIDE_SHIFT',
+            shiftName: String(student.shift || 'Assigned Shift'),
+            shiftWindow: shiftValidation.shiftWindow,
+            error: shiftValidation.reason,
+          });
+          return;
+        }
+
         action = 'check_in';
         updatedRecord = {
           id: `att_${library.id}_${student.id}_${todayIst}_${Date.now().toString(36)}`,
@@ -1841,14 +1830,13 @@ async function startServer() {
         studentName: updatedRecord.student_name,
         seatNumber: updatedRecord.seat_number,
         shift: updatedRecord.shift,
+        shiftWindow,
         date: updatedRecord.date,
         checkInTime: updatedRecord.check_in_time,
         checkOutTime: updatedRecord.check_out_time,
         checkInLabel: formatIstTimeLabel(updatedRecord.check_in_time),
         checkOutLabel: formatIstTimeLabel(updatedRecord.check_out_time),
         durationMinutes: updatedRecord.duration_minutes,
-        locationStatus,
-        distanceMeters,
         cooldownSeconds: ATTEND_COOLDOWN_SECONDS,
       });
     } catch (err: any) {
@@ -1906,34 +1894,6 @@ async function startServer() {
       patch.attendance_passcode_hash = hashAttendancePasscode(plain);
     }
 
-    if (body.clearLocation === true) {
-      patch.latitude = null;
-      patch.longitude = null;
-      patch.geofence_radius_m = null;
-    } else if (body.latitude !== undefined || body.longitude !== undefined) {
-      const lat = Number(body.latitude);
-      const lng = Number(body.longitude);
-      if (!isValidCoordinatePair(lat, lng)) {
-        res.status(400).json({ error: 'Invalid latitude/longitude coordinates.' });
-        return;
-      }
-      const radiusRaw = Number(body.geofenceRadiusM);
-      const radius = Number.isFinite(radiusRaw)
-        ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(radiusRaw)))
-        : DEFAULT_GEOFENCE_RADIUS_M;
-      patch.latitude = Number(lat.toFixed(6));
-      patch.longitude = Number(lng.toFixed(6));
-      patch.geofence_radius_m = radius;
-    } else if (body.geofenceRadiusM !== undefined) {
-      const radiusRaw = Number(body.geofenceRadiusM);
-      if (Number.isFinite(radiusRaw)) {
-        patch.geofence_radius_m = Math.min(
-          MAX_GEOFENCE_RADIUS_M,
-          Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(radiusRaw))
-        );
-      }
-    }
-
     // Update local store fallback
     const localIdx = serverStore.libraries.findIndex((l) => l.id === libraryId);
     if (localIdx >= 0) {
@@ -1955,7 +1915,7 @@ async function startServer() {
           .maybeSingle();
         if (error) {
           dbWarning =
-            'Saved locally. Run the latest SQL migration to persist slug, passcode, and radius in Supabase.';
+            'Saved locally. Run the latest SQL migration to persist slug and entry passcode in Supabase.';
         } else if (data) {
           updatedLib = data;
         }

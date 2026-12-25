@@ -43,8 +43,6 @@ export interface PublicAttendLibraryInfo {
   qrCode: string | null;
   attendanceCode: string | null;
   hasLibraryPasscode: boolean;
-  hasGeofence: boolean;
-  geofenceRadiusM: number | null;
   attendUrl: string;
 }
 
@@ -70,14 +68,13 @@ export interface AttendCheckResponse {
   studentName: string;
   seatNumber: string;
   shift: string;
+  shiftWindow?: string | null;
   date: string;
   checkInTime: string | null;
   checkOutTime: string | null;
   checkInLabel: string | null;
   checkOutLabel: string | null;
   durationMinutes: number | null;
-  locationStatus: 'verified' | 'skipped_unavailable' | 'not_configured';
-  distanceMeters: number | null;
   cooldownSeconds: number;
 }
 

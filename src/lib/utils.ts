@@ -187,8 +187,10 @@ export function isMobileDevice(): boolean {
 }
 
 /**
- * Generates a universal WhatsApp Direct API link using `https://wa.me/` with proper URL encoding.
- * Works reliably across iframes, mobile App Links / Universal Links (native WhatsApp app), and desktop WhatsApp Web.
+ * Generates a universal manual WhatsApp Direct API link (`https://wa.me/91XXXXXXXXXX?text=...`).
+ * Never locks to a platform/business number; always opens the user's own WhatsApp account.
+ * Note: If Android opens WhatsApp Business instead of standard WhatsApp, that is controlled
+ * by the device's default link handler settings (not a bug in Ekā).
  */
 export function generateDirectWhatsAppUrl(phone?: string, message?: string): string {
   const cleanPhone = phone ? normalizeWhatsAppDigits(phone) : '';
@@ -338,7 +340,7 @@ export function generateWhatsAppWelcomeUrl(
 }
 
 /**
- * Builds a direct WhatsApp URL with NO pre-filled text (whatsapp:// on mobile, https://wa.me/ on desktop)
+ * Builds a direct manual WhatsApp URL (`https://wa.me/<phone>`) with NO pre-filled text.
  */
 export function generateWhatsAppBlankChatUrl(phone: string): string {
   return generateDirectWhatsAppUrl(phone);

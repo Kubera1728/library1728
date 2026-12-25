@@ -7,15 +7,18 @@ const ATTEND_COOLDOWN_SECONDS = 60;
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 8;
 
+const CHECK_IN_EARLY_GRACE_MINUTES = 15;
+
 const LIB_COLS_FULL =
-  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_NO_LIB_CODE =
-  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_MINIMAL = 'id, name, location';
 const LIB_FIELDS = ['id', 'slug', 'library_code', 'qr_code', 'attendance_code'] as const;
 
 const STUDENT_COLS =
   'id, library_id, name, phone, seat_number, shift, subscription_start, subscription_end, is_active, student_pin, notes';
+const SHIFT_COLS = 'id, library_id, name, timing, is_active';
 const LOG_COLS =
   'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
 
@@ -148,28 +151,236 @@ function formatIstTimeLabel(iso: string | null | undefined): string | null {
   }
 }
 
-function haversineDistanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371000;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+function getIstMinutesOfDay(date: Date = new Date()): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    let h = parseInt(parts.find((p) => p.type === 'hour')?.value || '0', 10);
+    if (!Number.isFinite(h) || h === 24) h = 0;
+    const m = parseInt(parts.find((p) => p.type === 'minute')?.value || '0', 10) || 0;
+    return h * 60 + m;
+  } catch {
+    const ist = new Date(date.getTime() + 330 * 60 * 1000);
+    return ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  }
 }
 
-function isValidCoordPair(lat: unknown, lng: unknown): boolean {
-  return (
-    typeof lat === 'number' &&
-    typeof lng === 'number' &&
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180
-  );
+function formatClockLabel(totalMinutes: number, padHour = true): string {
+  const norm = ((totalMinutes % 1440) + 1440) % 1440;
+  const h24 = Math.floor(norm / 60);
+  const m = norm % 60;
+  const suffix = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  const hStr = padHour ? String(h12).padStart(2, '0') : String(h12);
+  return `${hStr}:${String(m).padStart(2, '0')} ${suffix}`;
+}
+
+interface ShiftToken {
+  hour: number;
+  min: number;
+  meridiem: string;
+}
+
+function extractShiftTokens(str: string): ShiftToken[] {
+  const normalized = (str || '')
+    .replace(/[\u2012-\u2015\u2212]/g, '-')
+    .replace(/\b([ap])\s*\.\s*m\.?\b/gi, (_, ap: string) => `${ap.toUpperCase()}M`);
+  const regex = /(?:\b(\d{1,2})[:.](\d{2})\s*(AM|PM)?\b|\b(\d{1,2})\s*(AM|PM)\b)/gi;
+  const tokens: ShiftToken[] = [];
+  for (const m of normalized.matchAll(regex)) {
+    if (m[1] !== undefined) {
+      tokens.push({
+        hour: parseInt(m[1], 10),
+        min: parseInt(m[2], 10),
+        meridiem: (m[3] || '').toUpperCase(),
+      });
+    } else if (m[4] !== undefined) {
+      tokens.push({
+        hour: parseInt(m[4], 10),
+        min: 0,
+        meridiem: (m[5] || '').toUpperCase(),
+      });
+    }
+  }
+  if (tokens.length < 2) {
+    const compact = normalized.match(
+      /\b(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?\s*(?:-|to)\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM)\b/i
+    );
+    if (compact) {
+      return [
+        {
+          hour: parseInt(compact[1], 10),
+          min: compact[2] ? parseInt(compact[2], 10) : 0,
+          meridiem: (compact[3] || '').toUpperCase(),
+        },
+        {
+          hour: parseInt(compact[4], 10),
+          min: compact[5] ? parseInt(compact[5], 10) : 0,
+          meridiem: (compact[6] || '').toUpperCase(),
+        },
+      ];
+    }
+  }
+  return tokens;
+}
+
+function normalizeShiftCore(str: string): string {
+  return (str || '')
+    .split('(')[0]
+    .toLowerCase()
+    .replace(/\b(shift|batch|slot|hours|hour|access)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolveEffectiveShift(
+  shiftStr: string,
+  shifts: Array<{ name?: string; timing?: string; is_active?: boolean }>
+): string {
+  const cleanShift = (shiftStr || '').trim();
+  if (extractShiftTokens(cleanShift).length >= 2 || shifts.length === 0) return cleanShift;
+  const lowerShift = cleanShift.toLowerCase();
+  const coreShift = normalizeShiftCore(cleanShift);
+  const candidates = [
+    ...shifts.filter((s) => s.is_active !== false),
+    ...shifts.filter((s) => s.is_active === false),
+  ];
+  const matched = candidates.find((sh) => {
+    const shName = String(sh.name || '').trim().toLowerCase();
+    const shFull = `${shName} (${String(sh.timing || '').trim().toLowerCase()})`;
+    const shCore = normalizeShiftCore(String(sh.name || ''));
+    if (lowerShift === shFull || lowerShift === shName) return true;
+    return Boolean(
+      coreShift &&
+        shCore &&
+        (coreShift === shCore || coreShift.includes(shCore) || shCore.includes(coreShift))
+    );
+  });
+  if (matched?.timing && extractShiftTokens(matched.timing).length >= 2) {
+    return `${matched.name} (${matched.timing})`;
+  }
+  return cleanShift;
+}
+
+function validateCheckInShiftWindow(
+  shiftStr: string,
+  now: Date,
+  shifts: Array<{ name?: string; timing?: string; is_active?: boolean }>
+): { valid: boolean; shiftWindow: string | null; currentTimeLabel: string; reason: string } {
+  const cleanShift = (shiftStr || '').trim();
+  const effective = resolveEffectiveShift(cleanShift, shifts);
+  const lower = effective.toLowerCase();
+  const tokens = extractShiftTokens(effective);
+  const nowMin = getIstMinutesOfDay(now);
+  const currentTimeLabel = formatClockLabel(nowMin, false);
+  const shiftLabel = cleanShift.split('(')[0].trim() || 'assigned shift';
+
+  let startMin = 0;
+  let endMin = 1440;
+  let is24Hour = false;
+  let isOvernight = false;
+  let displayWindow: string | null = null;
+
+  if (tokens.length >= 2) {
+    const toMin = (tok: ShiftToken, inferred?: string) => {
+      let hour = tok.hour;
+      const min = Math.min(59, Math.max(0, tok.min));
+      const mer = tok.meridiem || inferred || '';
+      if (mer === 'PM' && hour < 12) hour += 12;
+      if (mer === 'AM' && hour === 12) hour = 0;
+      return Math.max(0, Math.min(1440, hour * 60 + min));
+    };
+    const [sTok, eTok] = tokens;
+    let sMer = sTok.meridiem;
+    let eMer = eTok.meridiem;
+    if (!sMer && eMer === 'PM' && sTok.hour >= 1 && sTok.hour <= 11) {
+      sMer = sTok.hour < eTok.hour && sTok.hour <= 6 && !lower.includes('morning') ? 'PM' : 'AM';
+    }
+    if (!sMer && !eMer && eTok.hour < sTok.hour && eTok.hour >= 1 && eTok.hour <= 11 && !lower.includes('night')) {
+      eMer = 'PM';
+    }
+    startMin = toMin(sTok, sMer);
+    endMin = toMin(eTok, eMer);
+    if (startMin > 0 && endMin === 0 && (eMer === 'AM' || eTok.meridiem === 'AM')) endMin = 1440;
+    if (startMin === endMin) {
+      is24Hour = true;
+      displayWindow = `${formatClockLabel(startMin)} - ${formatClockLabel(endMin)}`;
+    } else {
+      isOvernight = endMin < startMin;
+      displayWindow = `${formatClockLabel(startMin)} - ${endMin === 1440 ? '12:00 AM' : formatClockLabel(endMin)}`;
+    }
+  } else if (
+    /\b24\s*(?:hr|hrs|hour|hours|\/\s*7|x\s*7)\b/i.test(effective) ||
+    lower.includes('24-hour') ||
+    lower.includes('24/7') ||
+    lower.includes('24x7')
+  ) {
+    is24Hour = true;
+    displayWindow = '24 Hours Open Access';
+  } else if (lower.includes('full day') || lower.includes('all day') || /\bday\b/i.test(lower)) {
+    startMin = 7 * 60;
+    endMin = 19 * 60;
+    displayWindow = '07:00 AM - 07:00 PM';
+  } else if (lower.includes('morning')) {
+    startMin = 6 * 60;
+    endMin = 14 * 60;
+    displayWindow = '06:00 AM - 02:00 PM';
+  } else if (lower.includes('afternoon')) {
+    startMin = 12 * 60;
+    endMin = 19 * 60;
+    displayWindow = '12:00 PM - 07:00 PM';
+  } else if (lower.includes('evening')) {
+    startMin = 13 * 60;
+    endMin = 22 * 60 + 30;
+    displayWindow = '01:00 PM - 10:30 PM';
+  } else if (lower.includes('night')) {
+    startMin = 20 * 60;
+    endMin = 7 * 60;
+    isOvernight = true;
+    displayWindow = '08:00 PM - 07:00 AM';
+  } else {
+    return { valid: true, shiftWindow: null, currentTimeLabel, reason: 'Shift schedule verified.' };
+  }
+
+  if (is24Hour) {
+    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: '24-hour shift active.' };
+  }
+
+  if (!isOvernight) {
+    const allowedStart = Math.max(0, startMin - CHECK_IN_EARLY_GRACE_MINUTES);
+    if (nowMin >= endMin) {
+      return {
+        valid: false,
+        shiftWindow: displayWindow,
+        currentTimeLabel,
+        reason: `Check-in is only allowed during your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
+      };
+    }
+    if (nowMin < allowedStart) {
+      return {
+        valid: false,
+        shiftWindow: displayWindow,
+        currentTimeLabel,
+        reason: `Check-in opens 15 minutes before your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
+      };
+    }
+    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: 'Shift verified.' };
+  }
+
+  const allowedNightStart = (startMin - CHECK_IN_EARLY_GRACE_MINUTES + 1440) % 1440;
+  if (nowMin >= allowedNightStart || nowMin < endMin) {
+    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: 'Overnight shift verified.' };
+  }
+  return {
+    valid: false,
+    shiftWindow: displayWindow,
+    currentTimeLabel,
+    reason: `Check-in is only allowed during your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
+  };
 }
 
 function isExitedStudent(stu: Record<string, any>): boolean {
@@ -246,8 +457,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const libKey = sanitizeLibKey(rawLib);
   const pin = String(body.pin || '').trim();
   const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
-  const rawLat = body.lat;
-  const rawLng = body.lng;
 
   if (!libKey || !/^\d{4}$/.test(pin)) {
     sendJson(res, 400, { error: 'Enter your valid 4-digit passcode (PIN).' });
@@ -402,13 +611,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const todayIst = getIstDateKey(now);
 
     const subEnd = String(student.subscription_end || '').trim();
-    if (subEnd && subEnd < todayIst) {
-      sendJson(res, 403, {
-        code: 'SUBSCRIPTION_EXPIRED',
-        error: `Your membership expired on ${subEnd}. Please renew at the library desk.`,
-      });
-      return;
-    }
 
     const logRes = await sb
       .from('attendance_logs')
@@ -446,43 +648,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    // Optional library-radius check (gracefully falls back if location permission is denied)
-    let locationStatus: 'verified' | 'skipped_unavailable' | 'not_configured' = 'not_configured';
-    let distanceMeters: number | null = null;
-    if (isValidCoordPair(library.latitude, library.longitude)) {
-      const radiusM =
-        typeof library.geofence_radius_m === 'number' && Number.isFinite(library.geofence_radius_m)
-          ? Math.min(2000, Math.max(30, Math.round(library.geofence_radius_m)))
-          : 150;
-      if (isValidCoordPair(rawLat, rawLng)) {
-        distanceMeters = haversineDistanceMeters(
-          Number(rawLat),
-          Number(rawLng),
-          Number(library.latitude),
-          Number(library.longitude)
-        );
-        if (distanceMeters > radiusM) {
-          sendJson(res, 403, {
-            code: 'OUTSIDE_RADIUS',
-            distanceMeters,
-            allowedRadiusM: radiusM,
-            error: `You appear to be ${distanceMeters}m away from ${library.name}. Move within ${radiusM}m to check in.`,
-          });
-          return;
-        }
-        locationStatus = 'verified';
-      } else {
-        locationStatus = 'skipped_unavailable';
-      }
-    }
-
     const code = sanitizeLibKey(library.qr_code || library.library_code || library.slug || library.id);
     const qrPayload = `${CANONICAL_QR_ORIGIN}/attend?lib=${encodeURIComponent(code)}`;
 
     let action: 'check_in' | 'check_out';
     let updated: Record<string, any>;
+    let shiftWindow: string | null = null;
 
     if (openSession) {
+      // Unrestricted Check-Out: allow closing an open session today even after shift end time.
       action = 'check_out';
       const checkInMs = openSession.check_in_time
         ? new Date(openSession.check_in_time).getTime()
@@ -508,6 +682,38 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return;
       }
     } else {
+      // Check-In: enforce membership expiry + IST shift-time window strictly.
+      if (subEnd && subEnd < todayIst) {
+        sendJson(res, 403, {
+          code: 'SUBSCRIPTION_EXPIRED',
+          error: `Your membership expired on ${subEnd}. Please renew at the library desk.`,
+        });
+        return;
+      }
+
+      const shiftsRes = await sb
+        .from('shifts')
+        .select(SHIFT_COLS)
+        .eq('library_id', library.id);
+      const libShifts = !shiftsRes.error && Array.isArray(shiftsRes.data) ? shiftsRes.data : [];
+      const shiftCheck = validateCheckInShiftWindow(
+        String(student.shift || ''),
+        now,
+        libShifts
+      );
+      shiftWindow = shiftCheck.shiftWindow;
+
+      if (!shiftCheck.valid) {
+        sendJson(res, 403, {
+          code: 'OUTSIDE_SHIFT',
+          shiftName: String(student.shift || 'Assigned Shift'),
+          shiftWindow: shiftCheck.shiftWindow,
+          currentTimeLabel: shiftCheck.currentTimeLabel,
+          error: shiftCheck.reason,
+        });
+        return;
+      }
+
       action = 'check_in';
       updated = {
         id: `att_${library.id}_${student.id}_${todayIst}_${Date.now().toString(36)}`,
@@ -537,14 +743,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       studentName: updated.student_name,
       seatNumber: updated.seat_number,
       shift: updated.shift,
+      shiftWindow,
       date: updated.date,
       checkInTime: updated.check_in_time,
       checkOutTime: updated.check_out_time,
       checkInLabel: formatIstTimeLabel(updated.check_in_time),
       checkOutLabel: formatIstTimeLabel(updated.check_out_time),
       durationMinutes: updated.duration_minutes,
-      locationStatus,
-      distanceMeters,
       cooldownSeconds: ATTEND_COOLDOWN_SECONDS,
     });
   } catch (err: any) {

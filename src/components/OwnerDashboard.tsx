@@ -3948,7 +3948,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           slug: updated.slug,
                           qr_code: updated.qrCode,
                           attendance_code: updated.attendanceCode,
-                          geofence_radius_m: updated.geofenceRadiusM,
                         }
                       : prev
                   );
@@ -4793,6 +4792,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </p>
                 </div>
               </div>
+
+              <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 px-1 shrink-0">
+                WhatsApp buttons open <span className="font-mono">wa.me</span> in your own account. If Android opens WhatsApp Business instead of regular WhatsApp, that is controlled by your phone&apos;s default link handler (not Ekā).
+              </p>
 
               {/* View Tabs: Dues & Renewals (Default) vs History */}
               <div className="flex items-center justify-between gap-2 shrink-0 flex-wrap">

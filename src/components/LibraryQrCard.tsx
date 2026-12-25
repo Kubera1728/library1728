@@ -14,7 +14,6 @@ import {
   ExternalLink,
   Loader2,
   Lock,
-  MapPin,
   Printer,
   ShieldCheck,
   SlidersHorizontal,
@@ -22,9 +21,6 @@ import {
 import { Library, PublicAttendLibraryInfo } from '../types/database';
 import {
   CANONICAL_QR_ORIGIN,
-  DEFAULT_GEOFENCE_RADIUS_M,
-  MAX_GEOFENCE_RADIUS_M,
-  MIN_GEOFENCE_RADIUS_M,
   buildSingleLibraryAttendUrl,
   slugifyLibraryName,
 } from '../lib/attendanceHelpers';
@@ -53,7 +49,7 @@ const PRINT_NOTICE_LINE = 'All students are requested to check in and check out.
 const PRINT_STEPS = [
   'Scan this QR code with any phone camera or Google Lens.',
   'Enter your 4-digit passcode (PIN).',
-  'Tap Check In when you arrive and Check Out when you leave.',
+  'Attendance automatically marks Check-In or Check-Out.',
 ];
 
 export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
@@ -70,10 +66,6 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
   // Settings form state
   const [slugInput, setSlugInput] = useState(library.qr_code || library.slug || '');
   const [passcodeInput, setPasscodeInput] = useState('');
-  const [radiusInput, setRadiusInput] = useState(
-    String(library.geofence_radius_m || DEFAULT_GEOFENCE_RADIUS_M)
-  );
-  const [capturingGps, setCapturingGps] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsMsg, setSettingsMsg] = useState<{ type: 'ok' | 'err' | 'warn'; text: string } | null>(
     null
@@ -93,9 +85,6 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
           const loaded = data.library as PublicAttendLibraryInfo;
           setInfo(loaded);
           setSlugInput(loaded.qrCode || loaded.slug || '');
-          if (loaded.geofenceRadiusM) {
-            setRadiusInput(String(loaded.geofenceRadiusM));
-          }
         }
       })
       .catch(() => null);
@@ -346,10 +335,6 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
         authCode: ownerCode,
         slug: slugInput.trim(),
         qrCode: slugInput.trim(),
-        geofenceRadiusM: Math.min(
-          MAX_GEOFENCE_RADIUS_M,
-          Math.max(MIN_GEOFENCE_RADIUS_M, Number(radiusInput) || DEFAULT_GEOFENCE_RADIUS_M)
-        ),
         ...extraPatch,
       };
       if (passcodeInput.trim()) {
@@ -383,33 +368,6 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
     } finally {
       setSavingSettings(false);
     }
-  };
-
-  const handleCaptureGps = () => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setSettingsMsg({ type: 'err', text: 'Geolocation is not supported in this browser.' });
-      return;
-    }
-    setCapturingGps(true);
-    setSettingsMsg(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setCapturingGps(false);
-        void handleSaveSettings({
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          geofenceRadiusM: Number(radiusInput) || DEFAULT_GEOFENCE_RADIUS_M,
-        });
-      },
-      () => {
-        setCapturingGps(false);
-        setSettingsMsg({
-          type: 'err',
-          text: 'Location permission denied. Allow location access to set an optional library radius.',
-        });
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
   };
 
   // Dedicated 1-up A4 Portrait Print Portal (hidden on screen, sole content during Print)
@@ -629,9 +587,9 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
                   </span>
                 </div>
                 <div className="flex items-start justify-between gap-3 py-1.5">
-                  <span className="font-semibold text-slate-700">Optional Radius Check</span>
-                  <span className="font-bold text-slate-700 tabular-nums">
-                    {info?.hasGeofence ? `${info.geofenceRadiusM}m` : 'Off'}
+                  <span className="font-semibold text-slate-700">Shift Check-In Rule (IST)</span>
+                  <span className="font-bold text-emerald-700 text-right">
+                    Check-In only · Out anytime
                   </span>
                 </div>
               </div>
@@ -681,49 +639,6 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
                         </button>
                       )}
                     </div>
-                  </div>
-
-                  <div className="space-y-2">
-                    <label className="block text-xs font-bold text-slate-700 flex items-center gap-1">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                      <span>Optional Library Radius (meters)</span>
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="number"
-                        min={MIN_GEOFENCE_RADIUS_M}
-                        max={MAX_GEOFENCE_RADIUS_M}
-                        value={radiusInput}
-                        onChange={(e) => setRadiusInput(e.target.value)}
-                        className="w-24 min-h-[42px] px-3 rounded-xl border border-slate-300 text-xs font-bold text-slate-900 tabular-nums focus:border-indigo-500 focus:outline-hidden"
-                      />
-                      <button
-                        type="button"
-                        disabled={capturingGps || savingSettings}
-                        onClick={handleCaptureGps}
-                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5"
-                      >
-                        {capturingGps ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <MapPin className="w-3.5 h-3.5" />
-                        )}
-                        <span>Use Current Location</span>
-                      </button>
-                    </div>
-                    {info?.hasGeofence && (
-                      <button
-                        type="button"
-                        disabled={savingSettings}
-                        onClick={() => void handleSaveSettings({ clearLocation: true })}
-                        className="text-[11px] font-bold text-rose-600 hover:text-rose-800 cursor-pointer"
-                      >
-                        Remove location check
-                      </button>
-                    )}
-                    <p className="text-[10px] text-slate-500">
-                      If a student denies browser location permission, check-in still succeeds gracefully.
-                    </p>
                   </div>
 
                   {settingsMsg && (

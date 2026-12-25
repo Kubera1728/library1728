@@ -8,9 +8,9 @@ const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 8;
 
 const LIB_COLS_FULL =
-  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_NO_LIB_CODE =
-  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m';
+  'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_MINIMAL = 'id, name, location';
 const LIB_FIELDS = ['id', 'slug', 'library_code', 'qr_code', 'attendance_code'] as const;
 
@@ -154,32 +154,12 @@ function isExitedStudent(stu: Record<string, any>): boolean {
   return /\[EXITED(?::[^\]]*)?\]/i.test(String(stu.notes || ''));
 }
 
-function isValidCoordPair(lat: unknown, lng: unknown): boolean {
-  return (
-    typeof lat === 'number' &&
-    typeof lng === 'number' &&
-    Number.isFinite(lat) &&
-    Number.isFinite(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180
-  );
-}
-
 function toPublicLibraryInfo(row: Record<string, any>) {
-  const hasCoords = isValidCoordPair(row.latitude, row.longitude);
-  const rawRadius =
-    typeof row.geofence_radius_m === 'number' && Number.isFinite(row.geofence_radius_m)
-      ? Math.min(2000, Math.max(30, Math.round(row.geofence_radius_m)))
-      : null;
   const code = sanitizeLibKey(row.qr_code || row.library_code || row.slug || row.id || '');
   const hasLibraryPasscode =
     typeof row.has_library_passcode === 'boolean'
       ? row.has_library_passcode
       : Boolean(row.attendance_passcode_hash);
-  const hasGeofence =
-    typeof row.has_geofence === 'boolean' ? row.has_geofence : hasCoords && Boolean(rawRadius);
   return {
     id: String(row.id),
     name: String(row.name || 'Ekā Library'),
@@ -188,8 +168,6 @@ function toPublicLibraryInfo(row: Record<string, any>) {
     qrCode: row.qr_code ? String(row.qr_code) : null,
     attendanceCode: row.attendance_code ? String(row.attendance_code) : null,
     hasLibraryPasscode,
-    hasGeofence,
-    geofenceRadiusM: hasGeofence && rawRadius ? rawRadius : null,
     attendUrl: code
       ? `${CANONICAL_QR_ORIGIN}/attend?lib=${encodeURIComponent(code)}`
       : `${CANONICAL_QR_ORIGIN}/attend`,

@@ -12,17 +12,9 @@ import {
   Clock,
   KeyRound,
   Loader2,
-  LogIn,
-  LogOut,
-  MapPin,
   ShieldCheck,
-  UserCheck,
 } from 'lucide-react';
-import {
-  AttendCheckResponse,
-  AttendStudentPreview,
-  PublicAttendLibraryInfo,
-} from '../types/database';
+import { AttendCheckResponse, PublicAttendLibraryInfo } from '../types/database';
 import { getStoredSupabaseConfig } from '../lib/supabase';
 import { playSound } from '../lib/utils';
 import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
@@ -40,39 +32,6 @@ function getSupabaseHeaders(): Record<string, string> {
     headers['x-supabase-key'] = cfg.anonKey;
   }
   return headers;
-}
-
-async function getOptionalCoordinates(): Promise<{ lat: number; lng: number } | null> {
-  if (typeof navigator === 'undefined' || !navigator.geolocation) {
-    return null;
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value: { lat: number; lng: number } | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(value);
-    };
-    const timer = window.setTimeout(() => finish(null), 3500);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        window.clearTimeout(timer);
-        if (
-          Number.isFinite(pos.coords.latitude) &&
-          Number.isFinite(pos.coords.longitude)
-        ) {
-          finish({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        } else {
-          finish(null);
-        }
-      },
-      () => {
-        window.clearTimeout(timer);
-        finish(null);
-      },
-      { enableHighAccuracy: true, timeout: 3000, maximumAge: 60000 }
-    );
-  });
 }
 
 function formatDurationLabel(minutes: number | null): string {
@@ -95,12 +54,12 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   const [pin, setPin] = useState('');
   const [libraryPasscode, setLibraryPasscode] = useState('');
 
-  const [lookingUp, setLookingUp] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [errorCode, setErrorCode] = useState('');
+  const [errorShiftWindow, setErrorShiftWindow] = useState('');
   const [cooldownLeft, setCooldownLeft] = useState(0);
 
-  const [preview, setPreview] = useState<AttendStudentPreview | null>(null);
   const [confirmation, setConfirmation] = useState<AttendCheckResponse | null>(null);
 
   const pinRef = useRef<HTMLInputElement | null>(null);
@@ -157,15 +116,23 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
 
   // Auto-focus the 4-digit passcode input once the library metadata loads
   useEffect(() => {
-    if (!loadingLib && !libError && !preview && !confirmation) {
+    if (!loadingLib && !libError && !confirmation) {
       const timer = window.setTimeout(() => pinRef.current?.focus(), 80);
       return () => window.clearTimeout(timer);
     }
-  }, [loadingLib, libError, preview, confirmation]);
+  }, [loadingLib, libError, confirmation]);
 
-  const handleLookup = async (e: React.FormEvent) => {
+  /**
+   * Automatic Check-In / Check-Out immediately after PIN verification:
+   * - Open session today (IST) -> Check-Out (never restricted by shift end time)
+   * - Otherwise -> validate shift window (IST) & expiry -> Check-In
+   */
+  const handleVerifyAndMark = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || cooldownLeft > 0) return;
     setErrorMsg('');
+    setErrorCode('');
+    setErrorShiftWindow('');
 
     const cleanPin = pin.trim();
     if (!/^\d{4}$/.test(cleanPin)) {
@@ -173,13 +140,13 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
       return;
     }
     if (library?.hasLibraryPasscode && !libraryPasscode.trim()) {
-      setErrorMsg('Enter the Library Attendance Passcode posted at the entrance.');
+      setErrorMsg('Enter the Library Entry Passcode posted at the entrance.');
       return;
     }
 
-    setLookingUp(true);
+    setSubmitting(true);
     try {
-      const res = await fetch('/api/attend/lookup', {
+      const res = await fetch('/api/attend/check', {
         method: 'POST',
         headers: getSupabaseHeaders(),
         body: JSON.stringify({
@@ -193,56 +160,14 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         if (payload?.retryAfterSeconds) {
           setCooldownLeft(Number(payload.retryAfterSeconds) || 0);
         }
-        playSound('click');
-        setErrorMsg(payload?.error || 'Could not verify your details. Please try again.');
-        return;
-      }
-
-      if (payload?.library) {
-        setLibrary(payload.library as PublicAttendLibraryInfo);
-      }
-      const nextPreview = payload?.student as AttendStudentPreview;
-      setPreview(nextPreview);
-      if (nextPreview?.cooldownSeconds > 0) {
-        setCooldownLeft(nextPreview.cooldownSeconds);
-      } else {
-        setCooldownLeft(0);
-      }
-      playSound('pop');
-    } catch {
-      playSound('click');
-      setErrorMsg('Network issue. Please check your connection and try again.');
-    } finally {
-      setLookingUp(false);
-    }
-  };
-
-  const handleConfirmCheck = async () => {
-    if (!preview || submitting || cooldownLeft > 0 || preview.subscriptionExpired) return;
-    setErrorMsg('');
-    setSubmitting(true);
-
-    try {
-      // Optional library-radius check (gracefully falls back to null if permission denied)
-      const coords = library?.hasGeofence ? await getOptionalCoordinates() : null;
-
-      const res = await fetch('/api/attend/check', {
-        method: 'POST',
-        headers: getSupabaseHeaders(),
-        body: JSON.stringify({
-          lib: library?.id || libraryKey.trim(),
-          pin: pin.trim(),
-          libraryPasscode: libraryPasscode.trim(),
-          ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
-        }),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (payload?.retryAfterSeconds) {
-          setCooldownLeft(Number(payload.retryAfterSeconds) || 0);
+        if (payload?.code) {
+          setErrorCode(String(payload.code));
+        }
+        if (payload?.shiftWindow) {
+          setErrorShiftWindow(String(payload.shiftWindow));
         }
         playSound('click');
-        setErrorMsg(payload?.error || 'Unable to mark attendance. Please try again.');
+        setErrorMsg(payload?.error || 'Could not verify your passcode. Please try again.');
         return;
       }
 
@@ -252,7 +177,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
       playSound('success');
     } catch {
       playSound('click');
-      setErrorMsg('Network error while recording attendance. Please try again.');
+      setErrorMsg('Network issue. Please check your connection and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -260,20 +185,16 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
 
   const handleReset = () => {
     setConfirmation(null);
-    setPreview(null);
     setPin('');
     setErrorMsg('');
+    setErrorCode('');
+    setErrorShiftWindow('');
     window.setTimeout(() => pinRef.current?.focus(), 60);
-  };
-
-  const handleEditDetails = () => {
-    setPreview(null);
-    setErrorMsg('');
   };
 
   return (
     <div className="min-h-[100dvh] w-full bg-slate-50 text-slate-900 flex flex-col">
-      {/* Minimal clean header */}
+      {/* Minimal clean header with Sigma (Σ) mark */}
       <header className="w-full px-4 pt-4 pb-3 flex items-center justify-between max-w-md mx-auto">
         <button
           type="button"
@@ -327,22 +248,13 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
               <h1 className="font-display text-2xl font-extrabold text-slate-900 leading-tight mt-0.5">
                 {library?.name || 'Ekā Library'}
               </h1>
-              {(library?.location || library?.hasGeofence) && (
-                <p className="text-xs font-medium text-slate-500 mt-1.5 flex items-center gap-1.5 flex-wrap">
-                  {library?.location && <span>{library.location}</span>}
-                  {library?.location && library?.hasGeofence && <span>·</span>}
-                  {library?.hasGeofence && (
-                    <span className="inline-flex items-center gap-1 text-slate-500">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                      Optional location check ({library.geofenceRadiusM}m)
-                    </span>
-                  )}
-                </p>
+              {library?.location && (
+                <p className="text-xs font-medium text-slate-500 mt-1">{library.location}</p>
               )}
             </div>
 
-            {/* STEP 3: Confirmation Screen */}
             {confirmation ? (
+              /* Automatic Confirmation Receipt Screen */
               <div className="p-6 space-y-5">
                 <div className="flex flex-col items-center text-center gap-3">
                   <div
@@ -392,18 +304,6 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                   )}
                 </div>
 
-                {confirmation.locationStatus === 'verified' && confirmation.distanceMeters !== null && (
-                  <p className="text-xs text-center text-emerald-700 font-medium flex items-center justify-center gap-1">
-                    <MapPin className="w-3.5 h-3.5" />
-                    Verified inside library ({confirmation.distanceMeters}m away)
-                  </p>
-                )}
-                {confirmation.locationStatus === 'skipped_unavailable' && (
-                  <p className="text-xs text-center text-slate-500 font-medium">
-                    Location permission unavailable · Attendance recorded safely.
-                  </p>
-                )}
-
                 <button
                   type="button"
                   onClick={handleReset}
@@ -412,112 +312,9 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                   Done / Next Student
                 </button>
               </div>
-            ) : preview ? (
-              /* STEP 2: Preview Current State BEFORE Submitting */
-              <div className="p-6 space-y-5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-slate-500 flex items-center gap-1">
-                      <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
-                      Verified Student
-                    </p>
-                    <h2 className="font-display text-xl font-extrabold text-slate-900 truncate mt-0.5">
-                      {preview.name}
-                    </h2>
-                    <p className="text-xs font-semibold text-slate-500 mt-0.5 tabular-nums">
-                      Seat {preview.seatNumber || '—'} · {preview.shift}
-                      {preview.phoneLast4 ? ` · ••••${preview.phoneLast4}` : ''}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleEditDetails}
-                    className="text-xs font-bold text-slate-500 hover:text-slate-900 min-h-[44px] px-2 cursor-pointer shrink-0"
-                  >
-                    Change
-                  </button>
-                </div>
-
-                {/* Live status banner */}
-                <div
-                  className={`rounded-2xl p-4 border ${
-                    preview.subscriptionExpired
-                      ? 'bg-rose-50 border-rose-200 text-rose-800'
-                      : preview.isCheckedInToday
-                      ? 'bg-amber-50 border-amber-200 text-amber-900'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Clock className="w-5 h-5 shrink-0" />
-                    <div>
-                      <p className="text-sm font-extrabold">
-                        {preview.subscriptionExpired
-                          ? 'Membership Expired'
-                          : preview.isCheckedInToday
-                          ? `Checked-In since ${preview.checkInLabel || 'today'}`
-                          : 'Not checked in today'}
-                      </p>
-                      <p className="text-xs opacity-85 mt-0.5">
-                        {preview.subscriptionExpired
-                          ? `Expired on ${preview.subscriptionEnd}. Please renew at the desk.`
-                          : preview.isCheckedInToday
-                          ? 'Tap below to record your Check-Out time.'
-                          : 'Tap below to start today’s study session.'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                {errorMsg && (
-                  <div
-                    role="alert"
-                    className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2"
-                  >
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{errorMsg}</span>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  disabled={submitting || cooldownLeft > 0 || preview.subscriptionExpired}
-                  onClick={() => void handleConfirmCheck()}
-                  className={`w-full min-h-[54px] rounded-2xl text-white text-base font-extrabold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                    preview.nextAction === 'check_out'
-                      ? 'bg-indigo-600 hover:bg-indigo-700'
-                      : 'bg-emerald-600 hover:bg-emerald-700'
-                  }`}
-                >
-                  {submitting ? (
-                    <>
-                      <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>Recording...</span>
-                    </>
-                  ) : cooldownLeft > 0 ? (
-                    <span className="tabular-nums">Please wait {cooldownLeft}s</span>
-                  ) : preview.nextAction === 'check_out' ? (
-                    <>
-                      <LogOut className="w-5 h-5" />
-                      <span>Check Out Now</span>
-                    </>
-                  ) : (
-                    <>
-                      <LogIn className="w-5 h-5" />
-                      <span>Check In Now</span>
-                    </>
-                  )}
-                </button>
-
-                {library?.hasGeofence && (
-                  <p className="text-[11px] text-center text-slate-500">
-                    Checks your approximate library distance if permission is granted.
-                  </p>
-                )}
-              </div>
             ) : (
-              /* STEP 1: Enter 4-Digit Passcode (PIN) Only */
-              <form onSubmit={(e) => void handleLookup(e)} className="p-6 space-y-4">
+              /* Single-Step Passcode-Only Auto Check-In / Check-Out Form */
+              <form onSubmit={(e) => void handleVerifyAndMark(e)} className="p-6 space-y-4">
                 <div>
                   <label
                     htmlFor="attend-pin"
@@ -539,13 +336,17 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                       value={pin}
                       onChange={(e) => {
                         setPin(e.target.value.replace(/\D/g, '').slice(0, 4));
-                        if (errorMsg) setErrorMsg('');
+                        if (errorMsg) {
+                          setErrorMsg('');
+                          setErrorCode('');
+                          setErrorShiftWindow('');
+                        }
                       }}
                       className="w-full min-h-[58px] pl-12 pr-12 rounded-2xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 focus:outline-hidden text-2xl text-center font-extrabold tracking-[0.45em] text-slate-900 bg-white tabular-nums placeholder:tracking-[0.28em] placeholder:text-slate-400"
                     />
                   </div>
                   <p className="text-[11px] text-center text-slate-500 mt-2 font-medium">
-                    Enter your 4-digit passcode to Check In or Check Out.
+                    Automatically records your Check-In or Check-Out (IST).
                   </p>
                 </div>
 
@@ -565,7 +366,11 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                       value={libraryPasscode}
                       onChange={(e) => {
                         setLibraryPasscode(e.target.value);
-                        if (errorMsg) setErrorMsg('');
+                        if (errorMsg) {
+                          setErrorMsg('');
+                          setErrorCode('');
+                          setErrorShiftWindow('');
+                        }
                       }}
                       className="w-full min-h-[48px] px-4 rounded-2xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 focus:outline-hidden text-sm font-bold text-slate-900 bg-white"
                     />
@@ -575,28 +380,46 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                 {errorMsg && (
                   <div
                     role="alert"
-                    className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-semibold text-rose-700 flex items-start gap-2"
+                    className={`rounded-2xl px-4 py-3 text-xs font-semibold flex items-start gap-2.5 border ${
+                      errorCode === 'OUTSIDE_SHIFT'
+                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
                   >
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{errorMsg}</span>
+                    {errorCode === 'OUTSIDE_SHIFT' ? (
+                      <Clock className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <div className="space-y-0.5">
+                      {errorCode === 'OUTSIDE_SHIFT' && (
+                        <p className="font-extrabold">Outside Your Shift Window</p>
+                      )}
+                      <p className="leading-relaxed">{errorMsg}</p>
+                      {errorCode === 'OUTSIDE_SHIFT' && errorShiftWindow && (
+                        <p className="text-[11px] opacity-80">
+                          Assigned window: {errorShiftWindow} IST
+                        </p>
+                      )}
+                    </div>
                   </div>
                 )}
 
                 <button
                   type="submit"
-                  disabled={lookingUp || cooldownLeft > 0}
+                  disabled={submitting || cooldownLeft > 0}
                   className="w-full min-h-[52px] rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-extrabold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed mt-2"
                 >
-                  {lookingUp ? (
+                  {submitting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Checking status...</span>
+                      <span>Marking attendance...</span>
                     </>
                   ) : cooldownLeft > 0 ? (
                     <span className="tabular-nums">Try again in {cooldownLeft}s</span>
                   ) : (
                     <>
-                      <span>Check Status &amp; Continue</span>
+                      <span>Mark Attendance</span>
                       <ArrowRight className="w-4 h-4" />
                     </>
                   )}
@@ -607,7 +430,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         )}
 
         <p className="text-[11px] text-center text-slate-400 font-medium mt-5">
-          Single Library QR · Check-In &amp; Check-Out with your 4-digit passcode
+          Single Library QR · Auto Check-In &amp; Check-Out with your 4-digit passcode
         </p>
       </main>
     </div>

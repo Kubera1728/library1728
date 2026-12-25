@@ -517,6 +517,41 @@ async function startServer() {
     return false;
   };
 
+  const verifyMasterAdminOnlyCode = async (
+    req: Request,
+    codeRaw: unknown
+  ): Promise<boolean> => {
+    const code = String(codeRaw || '').trim().toUpperCase();
+    if (!code || isValidStudentPin(code)) return false;
+
+    const matchingLocal = serverStore.logins.find(
+      (l) =>
+        l?.is_active !== false &&
+        l.role === 'admin' &&
+        String(l.code || '').trim().toUpperCase() === code
+    );
+    if (matchingLocal) return true;
+
+    const sb = getServerSupabaseClient(req);
+    if (sb) {
+      try {
+        const { data } = await sb
+          .from('all_logins')
+          .select('code, role, is_active')
+          .ilike('code', code)
+          .eq('role', 'admin')
+          .eq('is_active', true)
+          .limit(1);
+        const matchRow = Array.isArray(data) ? data[0] : data;
+        if (matchRow?.role === 'admin') return true;
+      } catch {
+        // Ignore transient Supabase query failures
+      }
+    }
+
+    return false;
+  };
+
   app.post('/api/attendance/record', async (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, any>;
     const adminOverride = Boolean(body.adminOverride);
@@ -1854,9 +1889,11 @@ async function startServer() {
       return;
     }
 
-    const authorized = await verifyAdminOverrideCode(req, libraryId, authCode);
+    const authorized = await verifyMasterAdminOnlyCode(req, authCode);
     if (!authorized) {
-      res.status(403).json({ error: 'Owner or Admin authorization required.' });
+      res.status(403).json({
+        error: 'Admin authorization required. Library owners have read-only QR access.',
+      });
       return;
     }
 

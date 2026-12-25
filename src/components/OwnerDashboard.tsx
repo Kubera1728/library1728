@@ -3937,22 +3937,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             </div>
 
             {library ? (
-              <LibraryQrCard
-                library={library}
-                ownerCode={ownerCode}
-                onLibrarySettingsUpdated={(updated) => {
-                  setLibrary((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          slug: updated.slug,
-                          qr_code: updated.qrCode,
-                          attendance_code: updated.attendanceCode,
-                        }
-                      : prev
-                  );
-                }}
-              />
+              <LibraryQrCard library={library} />
             ) : (
               <div className="flex-1 bg-white duo-card flex items-center justify-center p-6 text-xs font-bold text-slate-500">
                 Loading library QR settings...

@@ -229,16 +229,6 @@ export default function App() {
     setOwnerRouteLibId(null);
   };
 
-  const navigateToScanner = () => {
-    if (typeof window !== 'undefined' && window.location.pathname !== '/scanner') {
-      window.history.pushState({}, '', '/scanner');
-    }
-    setAttendRouteLib(null);
-    setReceiptRoute(null);
-    setOwnerRouteLibId(null);
-    setScanRoute({ seat: '', lib: '' });
-  };
-
   // If scanning Owner Master QR while already signed in as Owner for that exact library, land cleanly on OwnerDashboard
   const isOwnerQrAlreadySignedIn = Boolean(
     ownerRouteLibId &&
@@ -328,7 +318,6 @@ export default function App() {
             onLoginSuccess={handleLoginSuccess}
             targetOwnerLibraryId={needsOwnerQrLogin ? ownerRouteLibId : null}
             onClearTargetLibrary={navigateToHome}
-            onOpenScanner={navigateToScanner}
           />
         ) : session.role === 'admin' ? (
           <AdminDashboard

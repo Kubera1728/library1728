@@ -1112,7 +1112,7 @@ async function startServer() {
   // Single Library QR Attendance Portal (/attend) — Low-Egress & Guardrailed
   // =========================================================================
   const ATTEND_LIB_PUBLIC_COLUMNS =
-    'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, subscription_status, subscription_expiry';
+    'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, subscription_status, subscription_expiry, venue_type';
   const ATTEND_LIB_NO_LIB_CODE_COLUMNS =
     'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, subscription_status, subscription_expiry';
   const ATTEND_LIB_SAFE_FALLBACK_COLUMNS =
@@ -1215,6 +1215,7 @@ async function startServer() {
       id: String(lib.id),
       name: String(lib.name || 'Ekā Library'),
       location: String(lib.location || ''),
+      venueType: String(lib.venue_type || 'library').trim().toLowerCase() === 'gym' ? 'gym' : 'library',
       slug: lib.slug ? String(lib.slug) : null,
       qrCode: lib.qr_code ? String(lib.qr_code) : null,
       attendanceCode: lib.attendance_code ? String(lib.attendance_code) : null,
@@ -1553,6 +1554,13 @@ async function startServer() {
         res.status(404).json({ error: 'Library not found for this QR code.' });
         return;
       }
+      if (String(library.venue_type || 'library').trim().toLowerCase() === 'gym') {
+        res.status(403).json({
+          code: 'ATTENDANCE_DISABLED_FOR_GYM',
+          error: 'Attendance QR check-in is disabled for gym venues.',
+        });
+        return;
+      }
       const baseOrigin = resolveRequestBaseOrigin(
         req,
         typeof req.query.origin === 'string' ? req.query.origin : undefined
@@ -1592,6 +1600,13 @@ async function startServer() {
       const library = await resolveLibraryBySlugOrId(req, rawLib);
       if (!library) {
         res.status(404).json({ error: 'Library not found for this QR link.' });
+        return;
+      }
+      if (String(library.venue_type || 'library').trim().toLowerCase() === 'gym') {
+        res.status(403).json({
+          code: 'ATTENDANCE_DISABLED_FOR_GYM',
+          error: 'Attendance QR check-in is disabled for gym venues.',
+        });
         return;
       }
 
@@ -1673,6 +1688,13 @@ async function startServer() {
       const library = await resolveLibraryBySlugOrId(req, rawLib);
       if (!library) {
         res.status(404).json({ error: 'Library not found for this QR link.' });
+        return;
+      }
+      if (String(library.venue_type || 'library').trim().toLowerCase() === 'gym') {
+        res.status(403).json({
+          code: 'ATTENDANCE_DISABLED_FOR_GYM',
+          error: 'Attendance QR check-in is disabled for gym venues.',
+        });
         return;
       }
 

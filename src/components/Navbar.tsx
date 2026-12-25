@@ -4,8 +4,8 @@
  */
 
 import React from 'react';
-import { Database, LogOut, ShieldCheck, Building2, Lock } from 'lucide-react';
-import { AuthSession } from '../types/database';
+import { Database, LogOut, ShieldCheck, Building2, Dumbbell, Lock } from 'lucide-react';
+import { AuthSession, normalizeVenueType } from '../types/database';
 import { isSupabaseConfigured } from '../lib/supabase';
 import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
 
@@ -57,8 +57,12 @@ export const Navbar: React.FC<NavbarProps> = ({
               )}
               {session.role === 'owner' && (
                 <div className="flex items-center gap-2">
-                  <Building2 className="w-4 h-4 text-[#1899d6]" />
-                  <span className="font-black text-[#1899d6]">{session.library?.name || 'Owner Portal'}</span>
+                  {normalizeVenueType(session.library?.venue_type) === 'gym' ? (
+                    <Dumbbell className="w-4 h-4 text-[#1899d6]" />
+                  ) : (
+                    <Building2 className="w-4 h-4 text-[#1899d6]" />
+                  )}
+                  <span className="font-black text-[#1899d6]">{session.library?.name || 'Ekā'}</span>
                   <span aria-hidden="true" className="text-slate-300">·</span>
                   <span className="font-mono text-slate-600">{session.code}</span>
                 </div>
@@ -67,7 +71,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           ) : (
             <div className="flex items-center gap-2 text-xs font-bold text-slate-500">
               <Lock className="w-3.5 h-3.5 text-slate-400" />
-              <span>Ekā Admin &amp; Owner Portal</span>
+              <span>Ekā</span>
             </div>
           )}
         </nav>

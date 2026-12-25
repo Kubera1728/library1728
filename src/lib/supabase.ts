@@ -1162,7 +1162,10 @@ export const dataService = {
         });
         throw new Error(error.message);
       }
-      return (data || []) as Library[];
+      return ((data || []) as Library[]).map((row) => ({
+        ...row,
+        venue_type: String(row.venue_type || '').toLowerCase() === 'gym' ? 'gym' : 'library',
+      }));
     }
 
     console.warn('[Supabase] getAllLibraries called without active Supabase client; falling back to local bootstrap.');
@@ -1183,7 +1186,12 @@ export const dataService = {
         console.error('Error fetching library by id:', error);
         throw new Error(error.message);
       }
-      return data as Library | null;
+      if (!data) return null;
+      return {
+        ...(data as Library),
+        venue_type:
+          String((data as Library).venue_type || '').toLowerCase() === 'gym' ? 'gym' : 'library',
+      };
     }
 
     const remoteRes = await apiGetJson<{ library: Library | null }>(
@@ -1211,7 +1219,27 @@ export const dataService = {
       void apiPostJson('/api/store/sync', {
         attendanceActivationDates: { [library.id]: todayStr },
       });
-      const { error: libError } = await client.from('libraries').insert(library);
+      const normalizedVenueType =
+        String(library.venue_type || '').toLowerCase() === 'gym' ? 'gym' : 'library';
+      const insertPayload: Record<string, any> = {
+        ...library,
+        venue_type: normalizedVenueType,
+      };
+      let { error: libError } = await client.from('libraries').insert(insertPayload);
+      if (
+        libError &&
+        (libError.code === '42703' ||
+          String(libError.message || '').toLowerCase().includes('venue_type'))
+      ) {
+        if (normalizedVenueType === 'gym') {
+          throw new Error(
+            'Please run the Supabase SQL migration (20261226_multi_venue_libraries_and_gyms.sql) in the SQL Editor before creating a Gym.'
+          );
+        }
+        const { venue_type: _omit, ...legacyPayload } = insertPayload;
+        const retry = await client.from('libraries').insert(legacyPayload);
+        libError = retry.error;
+      }
       if (libError) throw new Error(libError.message);
 
       if (ownerCode) {

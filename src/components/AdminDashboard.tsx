@@ -36,8 +36,9 @@ import {
   Layers,
   Clock,
   UserX,
+  Dumbbell,
 } from 'lucide-react';
-import { Library, LoginRecord, Student } from '../types/database';
+import { Library, LoginRecord, Student, VenueType, normalizeVenueType } from '../types/database';
 import {
   dataService,
   getSupabaseClient,
@@ -260,10 +261,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (generatingBulkQr) return;
     const selectedLibs = bulkQrSelectedLibIds
       .map((id) => libraries.find((l) => l.id === id))
-      .filter((l): l is Library => Boolean(l));
+      .filter((l): l is Library => l !== undefined && normalizeVenueType(l.venue_type) !== 'gym');
 
     if (selectedLibs.length === 0) {
-      setBulkQrError('Please select at least one library to generate the combined PDF.');
+      setBulkQrError('Please select at least one library (gyms do not use QR codes).');
       return;
     }
 
@@ -303,6 +304,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [libForm, setLibForm] = useState({
     id: '',
+    venue_type: 'library' as VenueType,
     name: '',
     location: '',
     total_seats: 50,
@@ -472,9 +474,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const openAddLibraryModal = () => {
+  const openAddLibraryModal = (venueType: VenueType = 'library') => {
     setAddLibraryError(null);
     setActionError(null);
+    setLibForm((prev) => ({ ...prev, venue_type: venueType }));
     setShowAddLibraryModal(true);
   };
 
@@ -512,8 +515,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleCreateLibrary = async (e: React.FormEvent) => {
     e.preventDefault();
     if (creatingLibrary) return;
+    const isGym = libForm.venue_type === 'gym';
+    const venueLabel = isGym ? 'Gym' : 'Library';
     if (!libForm.name.trim() || !libForm.location.trim()) {
-      setAddLibraryError('Please enter both Library Name and Location.');
+      setAddLibraryError(`Please enter both ${venueLabel} Name and Location.`);
       return;
     }
     setAddLibraryError(null);
@@ -521,27 +526,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setCreatingLibrary(true);
 
     const slugId =
-      'lib_' +
+      (isGym ? 'gym_' : 'lib_') +
       (libForm.name
         .toLowerCase()
         .replace(/[^a-z0-9]/g, '_')
         .replace(/_+/g, '_')
         .replace(/^_|_$/g, '')
-        .slice(0, 20) || 'library') +
+        .slice(0, 20) || (isGym ? 'gym' : 'library')) +
       '_' +
       Math.floor(Math.random() * 1000);
     const codePrefix =
-      libForm.name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase() || 'LIB';
+      libForm.name.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toUpperCase() || (isGym ? 'GYM' : 'LIB');
     const generatedOwnerCode =
       libForm.owner_code.trim().toUpperCase() ||
-      `OWNER-${codePrefix}${Math.floor(Math.random() * 900 + 100)}`;
+      `${isGym ? 'GYM' : 'OWNER'}-${codePrefix}${Math.floor(Math.random() * 900 + 100)}`;
 
     const newLib: Library = {
       id: slugId,
+      venue_type: libForm.venue_type,
       name: libForm.name.trim(),
       location: libForm.location.trim(),
       total_seats: Math.max(1, Number(libForm.total_seats) || 50),
-      owner_name: libForm.owner_name.trim() || 'Library Manager',
+      owner_name: libForm.owner_name.trim() || (isGym ? 'Gym Manager' : 'Library Manager'),
       contact_phone: libForm.contact_phone.trim() || '+919876543210',
       subscription_status: 'active',
       subscription_expiry: libForm.subscription_expiry,
@@ -554,6 +560,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setShowAddLibraryModal(false);
       setLibForm({
         id: '',
+        venue_type: 'library',
         name: '',
         location: '',
         total_seats: 50,
@@ -564,7 +571,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       await loadData();
     } catch (err: any) {
-      setAddLibraryError(err?.message || 'Error creating library.');
+      setAddLibraryError(err?.message || `Error creating ${venueLabel.toLowerCase()}.`);
     } finally {
       setCreatingLibrary(false);
     }
@@ -979,7 +986,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const navTabs: { id: AdminTab; label: string; icon: React.ComponentType<any>; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'libraries', label: 'Libraries', icon: Building2 },
+    { id: 'libraries', label: 'Venues', icon: Building2 },
     { id: 'alerts', label: 'Alerts', icon: Bell, badge: totalAlertsCount },
     { id: 'codes', label: 'Pins', icon: KeyRound },
     { id: 'settings', label: 'Settings', icon: Settings },
@@ -1049,7 +1056,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={openAddLibraryModal}
+                  onClick={() => openAddLibraryModal('gym')}
+                  className="px-3 py-2 rounded-xl text-xs font-black duo-btn-orange flex items-center gap-1.5 cursor-pointer uppercase min-h-[40px] whitespace-nowrap"
+                >
+                  <Dumbbell className="w-3.5 h-3.5" />
+                  <span>Gym</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAddLibraryModal('library')}
                   className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-green flex items-center gap-1.5 cursor-pointer uppercase min-h-[40px] whitespace-nowrap"
                 >
                   <Plus className="w-4 h-4 stroke-[3]" />
@@ -1181,19 +1196,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     Quick Network Actions
                   </h2>
                   <p className="text-[11px] sm:text-xs font-medium text-slate-500 line-clamp-2">
-                    Register study libraries, issue Student Pins &amp; owner codes, send exit thank-you notes, or monitor license renewals.
+                    Register study libraries or gyms, issue access codes, send exit thank-you notes, or monitor license renewals.
                   </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <button
                   type="button"
-                  onClick={openAddLibraryModal}
+                  onClick={() => openAddLibraryModal('library')}
                   className="py-3 px-3 rounded-2xl text-xs font-black duo-btn-green flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[44px]"
                 >
                   <Plus className="w-4 h-4 stroke-[3]" />
                   <span>Add Library</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAddLibraryModal('gym')}
+                  className="py-3 px-3 rounded-2xl text-xs font-black duo-btn-orange flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[44px]"
+                >
+                  <Dumbbell className="w-4 h-4" />
+                  <span>Add Gym</span>
                 </button>
                 <button
                   type="button"
@@ -1206,7 +1229,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={openBulkQrModal}
-                  className="col-span-2 sm:col-span-1 py-3 px-3 rounded-2xl text-xs font-black duo-btn-purple flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[44px]"
+                  className="py-3 px-3 rounded-2xl text-xs font-black duo-btn-purple flex items-center justify-center gap-1.5 cursor-pointer uppercase min-h-[44px]"
                 >
                   <Layers className="w-4 h-4" />
                   <span>Bulk QR PDF</span>
@@ -1236,11 +1259,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <span>Back</span>
                   </button>
                   <div className="min-w-0">
-                    <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate leading-tight">
-                      {selectedLibrary.name}
-                    </h2>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate leading-tight">
+                        {selectedLibrary.name}
+                      </h2>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md text-[9px] font-black uppercase shrink-0 ${
+                          normalizeVenueType(selectedLibrary.venue_type) === 'gym'
+                            ? 'bg-orange-100 text-orange-700'
+                            : 'bg-sky-100 text-[#1899d6]'
+                        }`}
+                      >
+                        {normalizeVenueType(selectedLibrary.venue_type) === 'gym' ? 'Gym' : 'Library'}
+                      </span>
+                    </div>
                     <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
                       {(() => {
+                        const isGymVenue = normalizeVenueType(selectedLibrary.venue_type) === 'gym';
+                        if (isGymVenue) {
+                          return `${selectedLibrary.location} · ${selectedLibStudents.length}/${selectedLibrary.total_seats} members`;
+                        }
                         const occupiedDeskCount = new Set(
                           selectedLibStudents
                             .filter((s) => !isStudentExited(s))
@@ -1271,33 +1309,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {/* Clean Two-Row Responsive Action Controls Bar (zero horizontal overflow on mobile) */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 pt-1.5 border-t border-slate-100">
-                <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playSound('pop');
-                      setQrSheetPreviewPage(0);
-                      setQrSheetLibrary(selectedLibrary);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-[10px] font-black duo-btn-white text-[#1899d6] flex items-center justify-center gap-1 cursor-pointer min-h-[32px] whitespace-nowrap"
-                  >
-                    <QrCode className="w-3 h-3 shrink-0" />
-                    <span>View QRs</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDownloadLibraryMasterQrPdf(selectedLibrary)}
-                    disabled={downloadingMasterQrLibId === selectedLibrary.id}
-                    className="px-2.5 py-1.5 rounded-xl text-[10px] font-black duo-btn-blue flex items-center justify-center gap-1 cursor-pointer min-h-[32px] whitespace-nowrap disabled:opacity-60"
-                  >
-                    {downloadingMasterQrLibId === selectedLibrary.id ? (
-                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                    ) : (
-                      <Download className="w-3 h-3 shrink-0" />
-                    )}
-                    <span>Master QR PDF</span>
-                  </button>
-                </div>
+                {normalizeVenueType(selectedLibrary.venue_type) !== 'gym' ? (
+                  <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setQrSheetPreviewPage(0);
+                        setQrSheetLibrary(selectedLibrary);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl text-[10px] font-black duo-btn-white text-[#1899d6] flex items-center justify-center gap-1 cursor-pointer min-h-[32px] whitespace-nowrap"
+                    >
+                      <QrCode className="w-3 h-3 shrink-0" />
+                      <span>View QRs</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadLibraryMasterQrPdf(selectedLibrary)}
+                      disabled={downloadingMasterQrLibId === selectedLibrary.id}
+                      className="px-2.5 py-1.5 rounded-xl text-[10px] font-black duo-btn-blue flex items-center justify-center gap-1 cursor-pointer min-h-[32px] whitespace-nowrap disabled:opacity-60"
+                    >
+                      {downloadingMasterQrLibId === selectedLibrary.id ? (
+                        <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      ) : (
+                        <Download className="w-3 h-3 shrink-0" />
+                      )}
+                      <span>Master QR PDF</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-[10px] font-bold text-slate-400">
+                    Attendance &amp; QR disabled for Gym venues
+                  </div>
+                )}
 
                 <div className="grid grid-cols-3 sm:flex sm:items-center gap-1.5">
                   <button
@@ -1396,11 +1440,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex-1 bg-white p-6 duo-card flex flex-col items-center justify-center text-center">
                   <Users className="w-10 h-10 text-slate-300 mb-2" />
                   <h3 className="font-display text-sm font-black text-[#3c3c3c]">
-                    {selectedLibStudents.length === 0 ? 'No Students Assigned Yet' : 'No Matching Students'}
+                    {normalizeVenueType(selectedLibrary.venue_type) === 'gym'
+                      ? selectedLibStudents.length === 0 ? 'No Members Assigned Yet' : 'No Matching Members'
+                      : selectedLibStudents.length === 0 ? 'No Students Assigned Yet' : 'No Matching Students'}
                   </h3>
                   <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
                     {selectedLibStudents.length === 0
-                      ? 'Students enrolled in this library will appear here with 4-digit Student Pins and WhatsApp actions.'
+                      ? normalizeVenueType(selectedLibrary.venue_type) === 'gym'
+                        ? 'Members enrolled in this gym will appear here with plan details and manual WhatsApp actions.'
+                        : 'Students enrolled in this library will appear here with 4-digit Student Pins and WhatsApp actions.'
                       : 'Try clearing your search or switching the filter tab.'}
                   </p>
                 </div>
@@ -1408,7 +1456,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
                   {/* Slim Table Column Header */}
                   <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-                    <span>Student · Seat · Shift ({filteredLibStudents.length})</span>
+                    <span>
+                      {normalizeVenueType(selectedLibrary.venue_type) === 'gym'
+                        ? `Member · Plan (${filteredLibStudents.length})`
+                        : `Student · Seat · Shift (${filteredLibStudents.length})`}
+                    </span>
                     <span>Status</span>
                   </div>
 
@@ -1443,15 +1495,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#1899d6] truncate">
                               {st.name}
                             </span>
-                            <span
-                              className={`font-mono text-[10px] font-black px-1.5 py-0.5 rounded-md shrink-0 whitespace-nowrap ${
-                                exited
-                                  ? 'bg-slate-100 text-slate-500'
-                                  : 'bg-sky-50 text-[#1899d6]'
-                              }`}
-                            >
-                              #{st.seat_number}
-                            </span>
+                            {normalizeVenueType(selectedLibrary.venue_type) !== 'gym' && st.seat_number && (
+                              <span
+                                className={`font-mono text-[10px] font-black px-1.5 py-0.5 rounded-md shrink-0 whitespace-nowrap ${
+                                  exited
+                                    ? 'bg-slate-100 text-slate-500'
+                                    : 'bg-sky-50 text-[#1899d6]'
+                                }`}
+                              >
+                                #{st.seat_number}
+                              </span>
+                            )}
                             <span className="text-[10px] sm:text-[11px] font-semibold text-slate-400 truncate max-w-[74px] sm:max-w-[140px] shrink-0">
                               {shortShift}
                             </span>
@@ -1550,11 +1604,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={openAddLibraryModal}
+                  onClick={() => openAddLibraryModal('gym')}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-black duo-btn-orange flex items-center gap-1 cursor-pointer uppercase shrink-0 min-h-[36px]"
+                  title="Add a new Gym venue"
+                >
+                  <Dumbbell className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Gym</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAddLibraryModal('library')}
                   className="px-3 py-1.5 rounded-xl text-xs font-black duo-btn-green flex items-center gap-1 cursor-pointer uppercase shrink-0 min-h-[36px]"
+                  title="Add a new Library venue"
                 >
                   <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                  <span>Add</span>
+                  <span className="hidden sm:inline">Library</span>
                 </button>
               </div>
 
@@ -1576,7 +1640,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {/* High-Density Library Table/List (5-6+ rows fit comfortably on 1 screen) */}
+            {/* High-Density Venue Table/List (5-6+ rows fit comfortably on 1 screen) */}
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               {filteredLibraries.length === 0 ? (
                 <div className="flex-1 bg-white p-6 duo-card flex flex-col items-center justify-center text-center">
@@ -1584,34 +1648,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <EkaSigmaIcon className="w-9 h-9" />
                   </div>
                   <h3 className="font-display text-base font-black text-[#3c3c3c]">
-                    {libraries.length === 0 ? 'No Libraries Registered' : 'No Matching Libraries'}
+                    {libraries.length === 0 ? 'No Venues Registered' : 'No Matching Venues'}
                   </h3>
                   <p className="text-xs font-medium text-slate-500 mt-1 mb-4 max-w-xs">
                     {libraries.length === 0
-                      ? 'Add your first study library to generate an owner code.'
+                      ? 'Add your first study library or gym to generate an owner code.'
                       : 'Try clearing your search or status filter.'}
                   </p>
                   {libraries.length === 0 && (
-                    <button
-                      type="button"
-                      onClick={openAddLibraryModal}
-                      className="px-5 py-2.5 rounded-xl text-xs font-black duo-btn-green cursor-pointer uppercase"
-                    >
-                      Add First Library
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openAddLibraryModal('library')}
+                        className="px-4 py-2.5 rounded-xl text-xs font-black duo-btn-green cursor-pointer uppercase"
+                      >
+                        Add Library
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openAddLibraryModal('gym')}
+                        className="px-4 py-2.5 rounded-xl text-xs font-black duo-btn-orange cursor-pointer uppercase"
+                      >
+                        Add Gym
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
                 <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
                   {/* Slim Table Column Header */}
                   <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-400 shrink-0">
-                    <span>Library ({filteredLibraries.length})</span>
+                    <span>Venues ({filteredLibraries.length})</span>
                     <span>Actions</span>
                   </div>
 
                   {/* Compact Streamlined Rows */}
                   <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-hidden">
                     {visibleLibraries.map((lib) => {
+                      const isGymVenue = normalizeVenueType(lib.venue_type) === 'gym';
                       const isInactive = (lib.subscription_status || '').toLowerCase() !== 'active';
                       const daysLeft = calculateDaysRemaining(lib.subscription_expiry);
                       const isExpired = daysLeft < 0;
@@ -1627,13 +1701,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             onClick={() => handleOpenLibraryDetails(lib)}
                             className="min-w-0 flex-1 text-left cursor-pointer group"
                           >
-                            <div className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#1899d6] truncate leading-tight">
-                              {lib.name}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {isGymVenue ? (
+                                <Dumbbell className="w-3.5 h-3.5 text-orange-500 shrink-0" />
+                              ) : (
+                                <Building2 className="w-3.5 h-3.5 text-[#1899d6] shrink-0" />
+                              )}
+                              <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] group-hover:text-[#1899d6] truncate leading-tight">
+                                {lib.name}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded-md text-[9px] font-black uppercase shrink-0 ${
+                                  isGymVenue
+                                    ? 'bg-orange-100 text-orange-700'
+                                    : 'bg-sky-100 text-[#1899d6]'
+                                }`}
+                              >
+                                {isGymVenue ? 'Gym' : 'Library'}
+                              </span>
                             </div>
                             <div className="text-[10px] font-semibold text-slate-400 truncate leading-tight mt-0.5 tabular-nums">
                               <span>{lib.location}</span>
                               <span aria-hidden="true"> · </span>
-                              <span>{lib.total_seats} seats</span>
+                              <span>
+                                {lib.total_seats} {isGymVenue ? 'cap.' : 'seats'}
+                              </span>
                               <span aria-hidden="true"> · </span>
                               <span
                                 className={`font-black ${
@@ -1650,19 +1742,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </button>
 
                           <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                playSound('pop');
-                                setQrSheetPreviewPage(0);
-                                setQrSheetLibrary(lib);
-                              }}
-                              className="px-2 py-1.5 rounded-xl text-[11px] font-black duo-btn-white text-[#1899d6] flex items-center gap-1 cursor-pointer min-h-[34px]"
-                              title={`View & Download Master QR PDF for ${lib.name}`}
-                            >
-                              <QrCode className="w-3.5 h-3.5" />
-                              <span className="hidden sm:inline">QR</span>
-                            </button>
+                            {!isGymVenue && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  playSound('pop');
+                                  setQrSheetPreviewPage(0);
+                                  setQrSheetLibrary(lib);
+                                }}
+                                className="px-2 py-1.5 rounded-xl text-[11px] font-black duo-btn-white text-[#1899d6] flex items-center gap-1 cursor-pointer min-h-[34px]"
+                                title={`View & Download Master QR PDF for ${lib.name}`}
+                              >
+                                <QrCode className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">QR</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleOpenLibraryDetails(lib)}
@@ -2504,7 +2598,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-lg w-full p-6 duo-card shadow-2xl">
             <div className="flex items-center justify-between pb-3 border-b-2 border-slate-100">
               <h3 className="font-display text-lg font-black text-[#3c3c3c]">
-                Register New Library
+                {libForm.venue_type === 'gym' ? 'Register New Gym' : 'Register New Library'}
               </h3>
               <button
                 type="button"
@@ -2527,15 +2621,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
 
             <form onSubmit={handleCreateLibrary} className="mt-4 space-y-3">
+              {/* Venue Type Toggle: Library vs Gym */}
+              <div>
+                <label className="block text-xs font-black uppercase text-slate-600 mb-1.5">
+                  Venue Type *
+                </label>
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-100 border border-slate-200">
+                  <button
+                    type="button"
+                    disabled={creatingLibrary}
+                    onClick={() => setLibForm({ ...libForm, venue_type: 'library' })}
+                    className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                      libForm.venue_type === 'library'
+                        ? 'bg-white text-[#1899d6] shadow-xs border border-sky-200'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Building2 className="w-3.5 h-3.5" />
+                    <span>Library</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatingLibrary}
+                    onClick={() => setLibForm({ ...libForm, venue_type: 'gym' })}
+                    className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                      libForm.venue_type === 'gym'
+                        ? 'bg-white text-orange-600 shadow-xs border border-orange-200'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <Dumbbell className="w-3.5 h-3.5" />
+                    <span>Gym</span>
+                  </button>
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-black uppercase text-slate-600 mb-1">
-                  Library Name *
+                  {libForm.venue_type === 'gym' ? 'Gym Name *' : 'Library Name *'}
                 </label>
                 <input
                   type="text"
                   required
                   disabled={creatingLibrary}
-                  placeholder="e.g. Vidya Study Hub"
+                  placeholder={libForm.venue_type === 'gym' ? 'e.g. IronCore Fitness Gym' : 'e.g. Vidya Study Hub'}
                   value={libForm.name}
                   onChange={(e) => setLibForm({ ...libForm, name: e.target.value })}
                   className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold"
@@ -2560,12 +2689,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-black uppercase text-slate-600 mb-1">
-                    Total Seats
+                    {libForm.venue_type === 'gym' ? 'Member Capacity' : 'Total Seats'}
                   </label>
                   <input
                     type="number"
                     min="1"
-                    max="500"
+                    max="2000"
                     disabled={creatingLibrary}
                     value={libForm.total_seats}
                     onChange={(e) => setLibForm({ ...libForm, total_seats: parseInt(e.target.value, 10) || 1 })}
@@ -2622,7 +2751,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <input
                   type="text"
                   disabled={creatingLibrary}
-                  placeholder="e.g. OWNER-VIDYA"
+                  placeholder={libForm.venue_type === 'gym' ? 'e.g. GYM-IRON' : 'e.g. OWNER-VIDYA'}
                   value={libForm.owner_code}
                   onChange={(e) => setLibForm({ ...libForm, owner_code: e.target.value.toUpperCase() })}
                   className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold uppercase font-mono"
@@ -2729,7 +2858,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   }}
                   className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold bg-white"
                 >
-                  <option value="owner">Library Owner</option>
+                  <option value="owner">Venue Owner (Library / Gym)</option>
                   <option value="admin">Administrator</option>
                   <option value="student">Student</option>
                 </select>
@@ -3388,11 +3517,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* MODAL: Multi-Library Bulk QR PDF Generator (Super Admin Exclusive) */}
       {showBulkQrModal && (() => {
-        const activeLibs = libraries.filter(
+        const qrEligibleLibs = libraries.filter(
+          (l) => normalizeVenueType(l.venue_type) !== 'gym'
+        );
+        const activeLibs = qrEligibleLibs.filter(
           (l) => (l.subscription_status || '').toLowerCase() === 'active'
         );
         const q = bulkQrSearch.trim().toLowerCase();
-        const visibleBulkLibs = libraries.filter((lib) => {
+        const visibleBulkLibs = qrEligibleLibs.filter((lib) => {
           if (bulkQrFilter === 'active' && (lib.subscription_status || '').toLowerCase() !== 'active') {
             return false;
           }
@@ -3405,7 +3537,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
 
         const selectedLibsOrdered = bulkQrSelectedLibIds
-          .map((id) => libraries.find((l) => l.id === id))
+          .map((id) => qrEligibleLibs.find((l) => l.id === id))
           .filter((l): l is Library => Boolean(l));
 
         let totalSelectedSeats = 0;

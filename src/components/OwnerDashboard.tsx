@@ -48,8 +48,9 @@ import {
   Copy,
   ShieldCheck,
   Printer,
+  Dumbbell,
 } from 'lucide-react';
-import { AttendanceRecord, FeePayment, Library, Shift, Student } from '../types/database';
+import { AttendanceRecord, FeePayment, Library, Shift, Student, normalizeVenueType } from '../types/database';
 import {
   dataService,
   isValidStudentPin,
@@ -141,8 +142,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
   // Single-Screen Navigation & Pagination States
   const [ownerSection, setOwnerSection] = useState<OwnerNavSection>('overview');
+  const isGym = normalizeVenueType(library?.venue_type) === 'gym';
   const [studentPage, setStudentPage] = useState(0);
   const [seatPage, setSeatPage] = useState(0);
+
+  useEffect(() => {
+    if (
+      isGym &&
+      (ownerSection === 'seatmap' || ownerSection === 'attendance' || ownerSection === 'qrcodes')
+    ) {
+      setOwnerSection('overview');
+    }
+  }, [isGym, ownerSection]);
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false
   );
@@ -826,28 +837,35 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setSyncError(null);
     try {
       const todayIst = getLocalDateKey(new Date());
-      const [libRes, studsRes, shiftsRes, attRes, loginsRes, feesRes] = await Promise.allSettled([
+      const [libRes, studsRes, shiftsRes, loginsRes, feesRes] = await Promise.allSettled([
         dataService.getLibraryById(libraryId),
         dataService.getStudentsByLibrary(libraryId),
         dataService.getShiftsByLibrary(libraryId),
-        dataService.getAttendanceByLibrary(
-          libraryId,
-          ownerSection === 'overview' ? { date: todayIst } : undefined
-        ),
         dataService.getAllLogins(),
         dataService.getFeePaymentsByLibrary(libraryId),
       ]);
 
       const lib = libRes.status === 'fulfilled' ? libRes.value : null;
+      const libIsGym = normalizeVenueType(lib?.venue_type) === 'gym';
+      const attLogs = libIsGym
+        ? null
+        : await dataService
+            .getAttendanceByLibrary(
+              libraryId,
+              ownerSection === 'overview' ? { date: todayIst } : undefined
+            )
+            .catch(() => null);
+
       const studs = studsRes.status === 'fulfilled' ? studsRes.value : null;
       const customShifts = shiftsRes.status === 'fulfilled' ? shiftsRes.value : null;
-      const attLogs = attRes.status === 'fulfilled' ? attRes.value : null;
       const allLogins = loginsRes.status === 'fulfilled' ? loginsRes.value : [];
       const fetchedFees = feesRes.status === 'fulfilled' ? feesRes.value : null;
 
       const safeAttLogs = attLogs ?? [];
-      const activationDate = dataService.getLibraryActivationDate(libraryId, safeAttLogs);
-      if (attLogs) {
+      const activationDate = libIsGym
+        ? todayIst
+        : dataService.getLibraryActivationDate(libraryId, safeAttLogs);
+      if (!libIsGym && attLogs) {
         await dataService.purgePreActivationAbsentLogs(libraryId, activationDate).catch(() => {});
       }
       setLibraryActivationDate(activationDate);
@@ -974,6 +992,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   }, [ownerSection, feeMonth, feeTab, libraryId]);
 
   const syncAttendanceAndAbsentLogs = async (showSpinner = false) => {
+    if (isGym) return;
     if (showSpinner) setRefreshingAttendance(true);
     const now = new Date();
     const currentToday = getLocalDateKey(now);
@@ -1336,6 +1355,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
   // Low-egress live attendance refresh: SSE/Realtime + visibilitychange only (no aggressive 1–15s polling)
   useEffect(() => {
+    if (isGym) return;
     const triggerSync = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
         return;
@@ -1377,7 +1397,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       window.removeEventListener('storage', triggerSync);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [ownerSection, libraryId, students, shifts]);
+  }, [isGym, ownerSection, libraryId, students, shifts]);
 
   // Single Library QR is rendered on-demand client-side inside LibraryQrCard (zero per-seat roster egress)
 
@@ -1789,18 +1809,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       return;
     }
     if (!studentForm.shift.trim()) {
-      setStudentFormError('Please select an assigned shift.');
+      setStudentFormError(isGym ? 'Please select a membership plan.' : 'Please select an assigned shift.');
       return;
     }
-    if (!studentForm.seat_number.trim()) {
+    if (!isGym && !studentForm.seat_number.trim()) {
       setStudentFormError('Please choose an available seat for this shift.');
       return;
     }
 
-    const cleanSeat = normalizeSeatLabel(studentForm.seat_number);
+    const cleanSeat = isGym
+      ? normalizeSeatLabel(studentForm.seat_number) || 'GYM'
+      : normalizeSeatLabel(studentForm.seat_number);
     const cleanPhone = studentForm.phone.trim().replace(/[^0-9]/g, '');
 
-    // Query latest students from DB and strictly prevent double-booking on the chosen shift
+    // Query latest students from DB and strictly prevent double-booking on the chosen shift (libraries only)
     let latestStudents = students;
     try {
       latestStudents = await dataService.getStudentsByLibrary(libraryId);
@@ -1809,10 +1831,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       // fallback to local state
     }
 
-    const occupancy = getSeatOccupancyInShift(cleanSeat, studentForm.shift, editingStudent?.id, latestStudents);
-    if (occupancy.isOccupied) {
-      setStudentFormError(`Seat ${cleanSeat} is already occupied by ${occupancy.occupantName} in ${occupancy.occupantShift}. Please select another vacant seat.`);
-      return;
+    if (!isGym) {
+      const occupancy = getSeatOccupancyInShift(cleanSeat, studentForm.shift, editingStudent?.id, latestStudents);
+      if (occupancy.isOccupied) {
+        setStudentFormError(`Seat ${cleanSeat} is already occupied by ${occupancy.occupantName} in ${occupancy.occupantShift}. Please select another vacant seat.`);
+        return;
+      }
     }
 
     const nowLocal = new Date();
@@ -2284,10 +2308,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setRenewFormError(null);
 
     if (!renewForm.shift.trim()) {
-      setRenewFormError('Please select a shift for this renewal.');
+      setRenewFormError(isGym ? 'Please select a plan for this renewal.' : 'Please select a shift for this renewal.');
       return;
     }
-    if (!renewForm.seat_number.trim()) {
+    if (!isGym && !renewForm.seat_number.trim()) {
       setRenewFormError('Please select an available seat for the chosen shift.');
       return;
     }
@@ -2296,7 +2320,9 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       return;
     }
 
-    const cleanSeat = normalizeSeatLabel(renewForm.seat_number);
+    const cleanSeat = isGym
+      ? normalizeSeatLabel(renewForm.seat_number) || 'GYM'
+      : normalizeSeatLabel(renewForm.seat_number);
     setRenewingStudent(true);
 
     try {
@@ -2308,18 +2334,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         // fallback to local list
       }
 
-      const occupancy = getSeatOccupancyInShift(
-        cleanSeat,
-        renewForm.shift,
-        renewStudentTarget.id,
-        latestStudents
-      );
-      if (occupancy.isOccupied) {
-        setRenewFormError(
-          `Seat ${cleanSeat} is already occupied by ${occupancy.occupantName} in ${occupancy.occupantShift}. Please pick another vacant seat.`
+      if (!isGym) {
+        const occupancy = getSeatOccupancyInShift(
+          cleanSeat,
+          renewForm.shift,
+          renewStudentTarget.id,
+          latestStudents
         );
-        setRenewingStudent(false);
-        return;
+        if (occupancy.isOccupied) {
+          setRenewFormError(
+            `Seat ${cleanSeat} is already occupied by ${occupancy.occupantName} in ${occupancy.occupantShift}. Please pick another vacant seat.`
+          );
+          setRenewingStudent(false);
+          return;
+        }
       }
 
       const today = new Date();
@@ -2703,13 +2731,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
   const seatStartIndex = safeSeatPage * SEATS_PER_PAGE;
   const seatSliceCount = Math.min(SEATS_PER_PAGE, Math.max(0, totalSeats - seatStartIndex));
 
-  const navTabs: { id: OwnerNavSection; label: string; icon: React.ComponentType<any>; badge?: number }[] = [
-    { id: 'overview', label: 'Overview', icon: Building2 },
-    { id: 'students', label: 'Students', icon: Users },
-    { id: 'seatmap', label: 'Seat Map', icon: Grid3X3 },
-    { id: 'shifts', label: 'Shifts', icon: Clock },
-    { id: 'fees', label: 'Fees', icon: IndianRupee },
-  ];
+  const navTabs: { id: OwnerNavSection; label: string; icon: React.ComponentType<any>; badge?: number }[] = isGym
+    ? [
+        { id: 'overview', label: 'Overview', icon: Dumbbell },
+        { id: 'students', label: 'Members', icon: Users },
+        { id: 'shifts', label: 'Plans', icon: Clock },
+        { id: 'fees', label: 'Revenue', icon: IndianRupee },
+      ]
+    : [
+        { id: 'overview', label: 'Overview', icon: Building2 },
+        { id: 'students', label: 'Students', icon: Users },
+        { id: 'seatmap', label: 'Seat Map', icon: Grid3X3 },
+        { id: 'shifts', label: 'Shifts', icon: Clock },
+        { id: 'fees', label: 'Fees', icon: IndianRupee },
+      ];
 
   const isLibraryInactive = library && (library.subscription_status || '').toLowerCase() !== 'active';
 
@@ -2723,7 +2758,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         <div className="space-y-4">
           <div className="px-3 py-2.5 rounded-2xl bg-slate-50 border-2 border-slate-100">
             <div className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-              Library Portal
+              {isGym ? 'Gym Portal' : 'Library Portal'}
             </div>
             <div className="font-display text-sm font-black text-[#3c3c3c] truncate mt-0.5">
               {library?.name || 'Owner Dashboard'}
@@ -2731,17 +2766,28 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             <div
               className="text-[11px] font-bold text-slate-500 mt-0.5 flex items-center justify-between gap-2 tabular-nums"
               title={
-                seatOccupancy.isMultiShiftEnabled
+                isGym
+                  ? `${activeStudents.length} active members · ${totalSeats} capacity`
+                  : seatOccupancy.isMultiShiftEnabled
                   ? `${seatOccupancy.fullyOccupiedDesks} full · ${seatOccupancy.partiallyOccupiedDesks} partial · ${seatOccupancy.emptyDesks} empty desks`
                   : `${occupiedSeats} occupied of ${totalSeats} desks`
               }
             >
-              <span>
-                {seatOccupancy.isMultiShiftEnabled
-                  ? `${seatOccupancy.usedShiftSlots}/${seatOccupancy.totalShiftCapacity} slots`
-                  : `${occupiedSeats}/${totalSeats} desks`}
-              </span>
-              <span className="text-[#1899d6] font-black">{occupancyPercent}%</span>
+              {isGym ? (
+                <>
+                  <span>{activeStudents.length} active members</span>
+                  <span className="text-orange-600 font-black">{shifts.length} plans</span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    {seatOccupancy.isMultiShiftEnabled
+                      ? `${seatOccupancy.usedShiftSlots}/${seatOccupancy.totalShiftCapacity} slots`
+                      : `${occupiedSeats}/${totalSeats} desks`}
+                  </span>
+                  <span className="text-[#1899d6] font-black">{occupancyPercent}%</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -2780,18 +2826,20 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         </div>
 
         <div className="space-y-2.5 pt-3 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={() => handleOpenManualAttendanceModal('all')}
-            className="w-full py-2.5 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border-2 border-emerald-200 text-[#46a302] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <UserCheck className="w-4 h-4 shrink-0" />
-            <span>Mark Attendance</span>
-          </button>
+          {!isGym && (
+            <button
+              type="button"
+              onClick={() => handleOpenManualAttendanceModal('all')}
+              className="w-full py-2.5 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border-2 border-emerald-200 text-[#46a302] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <UserCheck className="w-4 h-4 shrink-0" />
+              <span>Mark Attendance</span>
+            </button>
+          )}
           <div className="px-2 flex items-center justify-between text-[10px] font-bold text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <EkaSigmaIcon className="w-3.5 h-3.5" />
-              <span>Ekā Study Halls</span>
+              <span>{isGym ? 'Ekā Gyms' : 'Ekā Study Halls'}</span>
             </span>
             <span className="font-mono">{ownerCode}</span>
           </div>
@@ -2814,8 +2862,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               {/* 1. Compact Single-Line Header */}
               <div className="bg-white px-3 py-2 sm:px-4 sm:py-2.5 duo-card flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[#1cb0f6] text-white flex items-center justify-center border-b-2 border-[#1899d6] shrink-0">
-                    <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <div
+                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl text-white flex items-center justify-center border-b-2 shrink-0 ${
+                      isGym
+                        ? 'bg-orange-500 border-orange-600'
+                        : 'bg-[#1cb0f6] border-[#1899d6]'
+                    }`}
+                  >
+                    {isGym ? (
+                      <Dumbbell className="w-4 h-4 sm:w-5 sm:h-5" />
+                    ) : (
+                      <Building2 className="w-4 h-4 sm:w-5 sm:h-5" />
+                    )}
                   </div>
                   <div className="min-w-0">
                     <h1 className="font-display text-sm sm:text-lg font-black text-[#3c3c3c] truncate leading-tight">
@@ -2829,16 +2887,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenOwnerMasterQrModal()}
-                    className="px-2.5 py-1.5 rounded-xl duo-btn-white text-slate-700 cursor-pointer min-h-[34px] flex items-center gap-1 text-[11px] font-black whitespace-nowrap"
-                    title="Owner Master QR for Desk Access"
-                    aria-label="Open Owner Master QR"
-                  >
-                    <QrCode className="w-3.5 h-3.5 text-[#58cc02]" />
-                    <span className="hidden sm:inline">Owner QR</span>
-                  </button>
+                  {!isGym && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOwnerMasterQrModal()}
+                      className="px-2.5 py-1.5 rounded-xl duo-btn-white text-slate-700 cursor-pointer min-h-[34px] flex items-center gap-1 text-[11px] font-black whitespace-nowrap"
+                      title="Owner Master QR for Desk Access"
+                      aria-label="Open Owner Master QR"
+                    >
+                      <QrCode className="w-3.5 h-3.5 text-[#58cc02]" />
+                      <span className="hidden sm:inline">Owner QR</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2846,10 +2906,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       setShowSeatModal(true);
                     }}
                     className="px-2.5 py-1.5 rounded-xl duo-btn-white text-slate-700 cursor-pointer min-h-[34px] flex items-center gap-1 text-[11px] font-black whitespace-nowrap"
-                    title="Edit Seat Capacity"
+                    title={isGym ? 'Edit Member Capacity' : 'Edit Seat Capacity'}
                   >
                     <Pencil className="w-3 h-3 text-[#1cb0f6]" />
-                    <span className="tabular-nums">{totalSeats} Seats</span>
+                    <span className="tabular-nums">
+                      {totalSeats} {isGym ? 'Cap.' : 'Seats'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2859,7 +2921,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     }}
                     className="w-[34px] h-[34px] rounded-xl duo-btn-white text-slate-700 cursor-pointer flex items-center justify-center shrink-0"
                     title="Sync Data"
-                    aria-label="Sync library data"
+                    aria-label="Sync venue data"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                   </button>
@@ -2890,106 +2952,175 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
               )}
 
               {/* 2. Sleek Space-Saving 4-Metric Summary Card */}
-              <div className="bg-white px-2.5 py-2.5 sm:px-4 sm:py-3 duo-card shrink-0 space-y-2">
-                <div className="grid grid-cols-4 divide-x divide-slate-100 text-center sm:text-left">
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchSection('seatmap')}
-                    className="px-1 sm:pr-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
-                  >
-                    <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
-                      Occupancy
-                    </span>
-                    <span className="font-display text-base sm:text-2xl font-black text-[#1899d6] tabular-nums leading-tight">
-                      {occupancyPercent}%
-                    </span>
-                  </button>
+              {isGym ? (
+                <div className="bg-white px-2.5 py-2.5 sm:px-4 sm:py-3 duo-card shrink-0">
+                  <div className="grid grid-cols-4 divide-x divide-slate-100 text-center sm:text-left">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudentViewFilter('all');
+                        setStudentPage(0);
+                        handleSwitchSection('students');
+                      }}
+                      className="px-1 sm:pr-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Members
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#3c3c3c] tabular-nums leading-tight">
+                        {activeStudents.length}
+                      </span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStudentViewFilter('all');
-                      setStudentPage(0);
-                      handleSwitchSection('students');
-                    }}
-                    className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
-                  >
-                    <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
-                      Students
-                    </span>
-                    <span className="font-display text-base sm:text-2xl font-black text-[#3c3c3c] tabular-nums leading-tight">
-                      {activeStudents.length}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchSection('shifts')}
+                      className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Plans
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#a855f7] tabular-nums leading-tight">
+                        {shifts.length}
+                      </span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchSection('seatmap')}
-                    className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
-                  >
-                    <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
-                      Open Seats
-                    </span>
-                    <span className="font-display text-base sm:text-2xl font-black text-[#46a302] tabular-nums leading-tight">
-                      {availableSeats}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudentViewFilter('renewals');
+                        setStudentPage(0);
+                        handleSwitchSection('students');
+                      }}
+                      className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Expiring
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#dc2626] tabular-nums leading-tight">
+                        {renewalsDueCount}
+                      </span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playSound('pop');
-                      setShowShiftSliderModal(true);
-                    }}
-                    className="px-1 sm:pl-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
-                  >
-                    <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
-                      Shifts
-                    </span>
-                    <span className="font-display text-base sm:text-2xl font-black text-[#a855f7] tabular-nums leading-tight">
-                      {shifts.length}
-                    </span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-[#1cb0f6] rounded-full transition-all duration-500"
-                      style={{ width: `${occupancyPercent}%` }}
-                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeeMonth(overviewCurrentMonthKey);
+                        handleSwitchSection('fees');
+                      }}
+                      className="px-1 sm:pl-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Revenue
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#46a302] tabular-nums leading-tight truncate max-w-full">
+                        ₹{overviewMonthRevenue.toLocaleString('en-IN')}
+                      </span>
+                    </button>
                   </div>
-                  <span className="text-[10px] font-bold text-slate-500 tabular-nums shrink-0">
-                    {seatOccupancy.isMultiShiftEnabled ? (
-                      <>
-                        {seatOccupancy.usedShiftSlots}/{seatOccupancy.totalShiftCapacity} slots
-                        <span className="hidden sm:inline">
-                          {' '}· {seatOccupancy.fullyOccupiedDesks} full · {seatOccupancy.partiallyOccupiedDesks} partial · {seatOccupancy.emptyDesks} free
-                        </span>
-                      </>
-                    ) : (
-                      `${occupiedSeats}/${totalSeats} desks`
-                    )}
-                  </span>
                 </div>
+              ) : (
+                <div className="bg-white px-2.5 py-2.5 sm:px-4 sm:py-3 duo-card shrink-0 space-y-2">
+                  <div className="grid grid-cols-4 divide-x divide-slate-100 text-center sm:text-left">
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchSection('seatmap')}
+                      className="px-1 sm:pr-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Occupancy
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#1899d6] tabular-nums leading-tight">
+                        {occupancyPercent}%
+                      </span>
+                    </button>
 
-                <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold text-slate-500 min-w-0 truncate">
-                    <UserCheck className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
-                    <span className="truncate">
-                      Student without phone? Log manual check-in or check-out
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStudentViewFilter('all');
+                        setStudentPage(0);
+                        handleSwitchSection('students');
+                      }}
+                      className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Students
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#3c3c3c] tabular-nums leading-tight">
+                        {activeStudents.length}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchSection('seatmap')}
+                      className="px-1 sm:px-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Open Seats
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#46a302] tabular-nums leading-tight">
+                        {availableSeats}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setShowShiftSliderModal(true);
+                      }}
+                      className="px-1 sm:pl-3 cursor-pointer flex flex-col justify-center items-center sm:items-start"
+                    >
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-400 truncate max-w-full">
+                        Shifts
+                      </span>
+                      <span className="font-display text-base sm:text-2xl font-black text-[#a855f7] tabular-nums leading-tight">
+                        {shifts.length}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#1cb0f6] rounded-full transition-all duration-500"
+                        style={{ width: `${occupancyPercent}%` }}
+                      />
+                    </div>
+                    <span className="text-[10px] font-bold text-slate-500 tabular-nums shrink-0">
+                      {seatOccupancy.isMultiShiftEnabled ? (
+                        <>
+                          {seatOccupancy.usedShiftSlots}/{seatOccupancy.totalShiftCapacity} slots
+                          <span className="hidden sm:inline">
+                            {' '}· {seatOccupancy.fullyOccupiedDesks} full · {seatOccupancy.partiallyOccupiedDesks} partial · {seatOccupancy.emptyDesks} free
+                          </span>
+                        </>
+                      ) : (
+                        `${occupiedSeats}/${totalSeats} desks`
+                      )}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenManualAttendanceModal('all')}
-                    className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#46a302] text-[10.5px] font-black cursor-pointer shrink-0 flex items-center gap-1 whitespace-nowrap transition-colors"
-                  >
-                    <UserCheck className="w-3 h-3" />
-                    <span>Mark Attendance</span>
-                  </button>
+
+                  <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold text-slate-500 min-w-0 truncate">
+                      <UserCheck className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
+                      <span className="truncate">
+                        Student without phone? Log manual check-in or check-out
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenManualAttendanceModal('all')}
+                      className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-[#46a302] text-[10.5px] font-black cursor-pointer shrink-0 flex items-center gap-1 whitespace-nowrap transition-colors"
+                    >
+                      <UserCheck className="w-3 h-3" />
+                      <span>Mark Attendance</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* 3. Zero-Scroll 2x2 Color-Coded Core Action Buttons */}
               <div className="flex-1 min-h-0 grid grid-cols-2 grid-rows-2 gap-2.5 sm:gap-3.5 max-h-[420px] my-auto">
@@ -3004,47 +3135,76 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       <Plus className="w-5 h-5 sm:w-6 sm:h-6 stroke-[3]" />
                     </div>
                     <span className="px-2 py-0.5 rounded-full bg-white/20 text-white text-[10px] sm:text-xs font-black tabular-nums whitespace-nowrap">
-                      {availableSeats} free
+                      {isGym ? `${activeStudents.length} active` : `${availableSeats} free`}
                     </span>
                   </div>
 
                   <div className="min-w-0 w-full mt-1">
                     <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
-                      + Add
+                      {isGym ? '+ Add Member' : '+ Add'}
                     </div>
                     <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5">
-                      Assign seat &amp; student
+                      {isGym ? 'Enroll member & plan' : 'Assign seat & student'}
                     </p>
                   </div>
                 </button>
 
-                {/* BUTTON 2: ATTENDANCE (GREEN THEME + LIVE CHECK-IN BADGE) */}
-                <button
-                  type="button"
-                  onClick={() => handleSwitchSection('attendance')}
-                  className="relative p-3 sm:p-5 rounded-2xl bg-[#58cc02] hover:bg-[#61e002] border-2 border-[#46a302] border-b-4 text-white flex flex-col justify-between text-left cursor-pointer transition-all active:translate-y-[2px] min-h-0 overflow-hidden"
-                >
-                  <div className="flex items-start justify-between gap-2 w-full">
-                    <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
-                      <QrCode className="w-5 h-5 sm:w-6 sm:h-6" />
+                {/* BUTTON 2: ATTENDANCE (LIBRARY) / PLANS (GYM) */}
+                {isGym ? (
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchSection('shifts')}
+                    className="relative p-3 sm:p-5 rounded-2xl bg-orange-500 hover:bg-orange-400 border-2 border-orange-600 border-b-4 text-white flex flex-col justify-between text-left cursor-pointer transition-all active:translate-y-[2px] min-h-0 overflow-hidden"
+                  >
+                    <div className="flex items-start justify-between gap-2 w-full">
+                      <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
+                        <Clock className="w-5 h-5 sm:w-6 sm:h-6" />
+                      </div>
+                      <span
+                        aria-label={`${shifts.length} membership plans`}
+                        className="min-w-[28px] h-7 px-2 rounded-full bg-white text-orange-600 text-xs sm:text-sm font-black flex items-center justify-center tabular-nums shadow-xs shrink-0"
+                      >
+                        {shifts.length}
+                      </span>
                     </div>
-                    <span
-                      aria-label={`${seatedNowCount} live check-ins`}
-                      className="min-w-[28px] h-7 px-2 rounded-full bg-white text-[#46a302] text-xs sm:text-sm font-black flex items-center justify-center tabular-nums shadow-xs shrink-0"
-                    >
-                      {seatedNowCount}
-                    </span>
-                  </div>
 
-                  <div className="min-w-0 w-full mt-1">
-                    <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
-                      Attendance
+                    <div className="min-w-0 w-full mt-1">
+                      <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
+                        Plans
+                      </div>
+                      <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5 tabular-nums">
+                        Membership pricing
+                      </p>
                     </div>
-                    <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5 tabular-nums">
-                      {checkedInTodayTotal} today · 1 Library QR
-                    </p>
-                  </div>
-                </button>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchSection('attendance')}
+                    className="relative p-3 sm:p-5 rounded-2xl bg-[#58cc02] hover:bg-[#61e002] border-2 border-[#46a302] border-b-4 text-white flex flex-col justify-between text-left cursor-pointer transition-all active:translate-y-[2px] min-h-0 overflow-hidden"
+                  >
+                    <div className="flex items-start justify-between gap-2 w-full">
+                      <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-white/20 border border-white/30 flex items-center justify-center shrink-0">
+                        <QrCode className="w-5 h-5 sm:w-6 sm:h-6" />
+                      </div>
+                      <span
+                        aria-label={`${seatedNowCount} live check-ins`}
+                        className="min-w-[28px] h-7 px-2 rounded-full bg-white text-[#46a302] text-xs sm:text-sm font-black flex items-center justify-center tabular-nums shadow-xs shrink-0"
+                      >
+                        {seatedNowCount}
+                      </span>
+                    </div>
+
+                    <div className="min-w-0 w-full mt-1">
+                      <div className="font-display text-base sm:text-xl font-black text-white leading-tight truncate">
+                        Attendance
+                      </div>
+                      <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5 tabular-nums">
+                        {checkedInTodayTotal} today · 1 Library QR
+                      </p>
+                    </div>
+                  </button>
+                )}
 
                 {/* BUTTON 3: STANDOUT REVENUE CARD */}
                 <button
@@ -3192,8 +3352,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     type="text"
                     placeholder={
                       studentViewFilter === 'renewals'
-                        ? 'Search expiring or expired student...'
-                        : 'Search student, seat, phone, pin...'
+                        ? isGym ? 'Search expiring or expired member...' : 'Search expiring or expired student...'
+                        : isGym ? 'Search member, plan, phone...' : 'Search student, seat, phone, pin...'
                     }
                     value={searchQuery}
                     onChange={(e) => {
@@ -3203,16 +3363,18 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     className="w-full pl-8 pr-3 py-1.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#1cb0f6] focus:outline-hidden text-xs font-bold bg-white"
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleOpenManualAttendanceModal('all')}
-                  className="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-black duo-btn-blue flex items-center gap-1 cursor-pointer shrink-0 min-h-[36px] whitespace-nowrap"
-                  title="Manually check in or check out active students for today"
-                >
-                  <UserCheck className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Mark Attendance</span>
-                  <span className="sm:hidden">Check-In</span>
-                </button>
+                {!isGym && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenManualAttendanceModal('all')}
+                    className="px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-black duo-btn-blue flex items-center gap-1 cursor-pointer shrink-0 min-h-[36px] whitespace-nowrap"
+                    title="Manually check in or check out active students for today"
+                  >
+                    <UserCheck className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Mark Attendance</span>
+                    <span className="sm:hidden">Check-In</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleOpenAddModal()}
@@ -3287,7 +3449,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         }}
                         className="px-4 py-2 rounded-xl text-xs font-black duo-btn-white text-[#3c3c3c] cursor-pointer uppercase"
                       >
-                        View All Students
+                        {isGym ? 'View All Members' : 'View All Students'}
                       </button>
                     </>
                   ) : (
@@ -3296,12 +3458,14 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         <EkaSigmaIcon className="w-9 h-9" />
                       </div>
                       <h3 className="font-display text-base font-black text-[#3c3c3c]">
-                        {activeStudents.length === 0 ? 'No Students Enrolled' : 'No Matching Students'}
+                        {activeStudents.length === 0
+                          ? isGym ? 'No Members Enrolled' : 'No Students Enrolled'
+                          : isGym ? 'No Matching Members' : 'No Matching Students'}
                       </h3>
                       <p className="text-xs font-medium text-slate-500 mt-1 mb-4 max-w-xs">
                         {activeStudents.length === 0
-                          ? 'Assign your first seat to get started.'
-                          : 'Adjust your search or shift filter.'}
+                          ? isGym ? 'Add your first gym member to get started.' : 'Assign your first seat to get started.'
+                          : isGym ? 'Adjust your search or plan filter.' : 'Adjust your search or shift filter.'}
                       </p>
                       {activeStudents.length === 0 && (
                         <button
@@ -3309,7 +3473,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                           onClick={() => handleOpenAddModal()}
                           className="px-5 py-2.5 rounded-xl text-xs font-black duo-btn-green cursor-pointer uppercase"
                         >
-                          Assign First Seat
+                          {isGym ? 'Add First Member' : 'Assign First Seat'}
                         </button>
                       )}
                     </>
@@ -3322,7 +3486,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     <span>
                       {studentViewFilter === 'renewals'
                         ? `Renewals Due (${filteredStudents.length})`
-                        : `Student (${filteredStudents.length})`}
+                        : isGym ? `Member (${filteredStudents.length})` : `Student (${filteredStudents.length})`}
                     </span>
                     <span>Actions</span>
                   </div>
@@ -3380,9 +3544,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                               )}
                             </div>
                             <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
-                              <span className="font-mono font-black text-[#1899d6]">
-                                Seat {st.seat_number}
-                              </span>
+                              {isGym ? (
+                                <span className="font-bold text-orange-600">
+                                  {(st.shift || 'Plan').split('(')[0].trim()}
+                                </span>
+                              ) : (
+                                <span className="font-mono font-black text-[#1899d6]">
+                                  Seat {st.seat_number}
+                                </span>
+                              )}
                               <span aria-hidden="true"> · </span>
                               <span
                                 className={`font-black ${
@@ -3536,8 +3706,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 3: INTERACTIVE SEAT MAP (Paginated 20-seat grid, Zero Scroll) */}
-        {ownerSection === 'seatmap' && (
+        {/* TAB 3: INTERACTIVE SEAT MAP (Paginated 20-seat grid, Zero Scroll — Libraries Only) */}
+        {!isGym && ownerSection === 'seatmap' && (
           <div className="flex-1 min-h-0 flex flex-col justify-between gap-2.5">
             {/* Compact Legend & Capacity Control */}
             <div className="bg-white p-3 duo-card flex items-center justify-between gap-2 shrink-0">
@@ -3696,10 +3866,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             <div className="bg-white p-3 duo-card flex items-center justify-between gap-2 shrink-0">
               <div className="min-w-0">
                 <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
-                  Shifts & Pricing ({shifts.length})
+                  {isGym ? `Membership Plans (${shifts.length})` : `Shifts & Pricing (${shifts.length})`}
                 </h2>
                 <p className="text-[11px] font-semibold text-slate-500 truncate">
-                  Swipe or use arrows to edit batches
+                  {isGym ? 'Swipe or use arrows to edit plans' : 'Swipe or use arrows to edit batches'}
                 </p>
               </div>
 
@@ -3878,8 +4048,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 5: SINGLE LIBRARY QR CODE (Entrance Gate & Study Hall) */}
-        {ownerSection === 'qrcodes' && (
+        {/* TAB 5: SINGLE LIBRARY QR CODE (Entrance Gate & Study Hall — Libraries Only) */}
+        {!isGym && ownerSection === 'qrcodes' && (
           <div className="flex-1 min-h-0 flex flex-col gap-3">
             {/* Top Bar with In-Page Switcher */}
             <div className="bg-white p-2.5 sm:p-3.5 duo-card flex flex-col gap-2 shrink-0 print:hidden">
@@ -3946,8 +4116,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 6: ATTENDANCE & REPORTS SECTION (Structured 7-Column Data Table) */}
-        {ownerSection === 'attendance' && (() => {
+        {/* TAB 6: ATTENDANCE & REPORTS SECTION (Structured 7-Column Data Table — Libraries Only) */}
+        {!isGym && ownerSection === 'attendance' && (() => {
           let startDate = attendanceDailyDate;
           let endDate = attendanceDailyDate;
 
@@ -5141,7 +5311,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         aria-label="Owner Navigation Tabs"
         className="md:hidden shrink-0 bg-white/95 backdrop-blur-md border-t-2 border-[#e5e5e5] px-1.5 pt-1 pb-[max(0.375rem,env(safe-area-inset-bottom))] z-30"
       >
-        <div className="max-w-xl mx-auto grid grid-cols-5 gap-1">
+        <div className={`max-w-xl mx-auto grid ${isGym ? 'grid-cols-4' : 'grid-cols-5'} gap-1`}>
           {navTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive =
@@ -6011,13 +6181,13 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 )}
 
-                {/* Row 1: Collapsible Shift Selector + Hidden-by-Default Seat Input */}
-                <div className="grid grid-cols-2 gap-2.5 relative">
-                  {/* Shift Selector Box */}
+                {/* Row 1: Collapsible Shift/Plan Selector + Hidden-by-Default Seat Input (Libraries only) */}
+                <div className={`grid ${isGym ? 'grid-cols-1' : 'grid-cols-2'} gap-2.5 relative`}>
+                  {/* Shift / Plan Selector Box */}
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[10px] font-black uppercase text-slate-500">
-                        Shift *
+                        {isGym ? 'Plan *' : 'Shift *'}
                       </label>
                       <button
                         type="button"
@@ -6027,7 +6197,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         }}
                         className="text-[10px] font-black text-[#8957ff] hover:underline cursor-pointer"
                       >
-                        + Shifts
+                        {isGym ? '+ Plans' : '+ Shifts'}
                       </button>
                     </div>
                     <button
@@ -6048,7 +6218,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     </button>
                   </div>
 
-                  {/* Seat Number Selector Box */}
+                  {/* Seat Number Selector Box (Libraries only) */}
+                  {!isGym && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[10px] font-black uppercase text-slate-500">
@@ -6079,6 +6250,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       <Grid3X3 className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
                     </button>
                   </div>
+                  )}
                 </div>
 
                 {/* Collapsible Shift Dropdown (Only visible when Shift box is tapped) */}
@@ -7488,11 +7660,11 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Editable Shift & Seat Details */}
-                <div className="grid grid-cols-2 gap-2.5">
+                {/* Editable Shift / Plan (& Seat for Libraries) Details */}
+                <div className={`grid ${isGym ? 'grid-cols-1' : 'grid-cols-2'} gap-2.5`}>
                   <div>
                     <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
-                      Shift (Editable)
+                      {isGym ? 'Plan (Editable)' : 'Shift (Editable)'}
                     </label>
                     <button
                       type="button"
@@ -7516,6 +7688,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     </button>
                   </div>
 
+                  {!isGym && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-[10px] font-black uppercase tracking-wider text-slate-500">
@@ -7546,6 +7719,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       <Grid3X3 className="w-3.5 h-3.5 text-[#58cc02] shrink-0" />
                     </button>
                   </div>
+                  )}
                 </div>
 
                 {/* Collapsible Shift Switcher */}

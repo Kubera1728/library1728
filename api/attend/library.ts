@@ -4,7 +4,7 @@ import { createClient } from '@supabase/supabase-js';
 const CANONICAL_QR_ORIGIN = 'https://ekalibrary.xyz';
 
 const LOOKUP_COLUMNS_FULL =
-  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
+  'id, name, location, venue_type, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
 const LOOKUP_COLUMNS_NO_LIB_CODE =
   'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash';
 const LOOKUP_COLUMNS_MINIMAL = 'id, name, location';
@@ -56,6 +56,7 @@ function toPublicLibraryInfo(row: Record<string, any>) {
     id: String(row.id),
     name: String(row.name || 'Ekā Library'),
     location: String(row.location || ''),
+    venueType: String(row.venue_type || '').trim().toLowerCase() === 'gym' ? 'gym' : 'library',
     slug: row.slug ? String(row.slug) : null,
     qrCode: row.qr_code ? String(row.qr_code) : null,
     attendanceCode: row.attendance_code ? String(row.attendance_code) : null,
@@ -141,6 +142,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     if (!rpcRes.error) {
       const rpcRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
       if (rpcRow?.id) {
+        if (String(rpcRow.venue_type || '').trim().toLowerCase() === 'gym') {
+          sendJson(res, 403, {
+            code: 'ATTENDANCE_DISABLED_FOR_GYM',
+            error: 'Attendance QR check-in is disabled for gym venues.',
+          });
+          return;
+        }
         sendJson(res, 200, { library: toPublicLibraryInfo(rpcRow) });
         return;
       }
@@ -204,8 +212,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         continue;
       }
 
-      const row = Array.isArray(queryRes.data) ? queryRes.data[0] : null;
+      const row = (Array.isArray(queryRes.data) ? queryRes.data[0] : null) as Record<string, any> | null;
       if (row) {
+        if (String(row.venue_type || '').trim().toLowerCase() === 'gym') {
+          sendJson(res, 403, {
+            code: 'ATTENDANCE_DISABLED_FOR_GYM',
+            error: 'Attendance QR check-in is disabled for gym venues.',
+          });
+          return;
+        }
         sendJson(res, 200, { library: toPublicLibraryInfo(row) });
         return;
       }

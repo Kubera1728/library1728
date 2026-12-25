@@ -4,6 +4,11 @@
  */
 
 export type UserRole = 'admin' | 'owner' | 'student';
+export type VenueType = 'library' | 'gym';
+
+export function normalizeVenueType(raw?: string | null): VenueType {
+  return String(raw || '').trim().toLowerCase() === 'gym' ? 'gym' : 'library';
+}
 
 export interface LoginRecord {
   id?: string;
@@ -22,6 +27,7 @@ export interface Library {
   total_seats: number;
   owner_name: string;
   contact_phone: string;
+  venue_type?: VenueType;
   subscription_status: 'active' | 'inactive' | 'expiring_soon' | 'expired' | string;
   subscription_expiry: string; // YYYY-MM-DD
   slug?: string | null;
@@ -39,6 +45,7 @@ export interface PublicAttendLibraryInfo {
   id: string;
   name: string;
   location: string;
+  venueType?: VenueType;
   slug: string | null;
   qrCode: string | null;
   attendanceCode: string | null;

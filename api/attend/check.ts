@@ -10,7 +10,7 @@ const RATE_LIMIT_MAX_FAILURES = 8;
 const CHECK_IN_EARLY_GRACE_MINUTES = 15;
 
 const LIB_COLS_FULL =
-  'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
+  'id, name, location, venue_type, slug, library_code, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_NO_LIB_CODE =
   'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash';
 const LIB_COLS_MINIMAL = 'id, name, location';
@@ -507,6 +507,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const library = await resolveLibrary(sb, libKey);
     if (!library) {
       sendJson(res, 404, { error: 'Library not found for this QR code.' });
+      return;
+    }
+    if (String(library.venue_type || '').trim().toLowerCase() === 'gym') {
+      sendJson(res, 403, {
+        code: 'ATTENDANCE_DISABLED_FOR_GYM',
+        error: 'Attendance QR check-in is disabled for gym venues.',
+      });
       return;
     }
 

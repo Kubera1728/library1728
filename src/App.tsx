@@ -114,9 +114,13 @@ function parseReceiptRouteFromLocation(): ReceiptRouteParams | null {
     return Number.isFinite(n) ? n : undefined;
   };
 
+  const rawVenue = (params.get('venue') || params.get('venueType') || '').trim().toLowerCase();
+  const venueType = rawVenue === 'gym' ? 'gym' : rawVenue === 'library' ? 'library' : undefined;
+
   return {
     imgUrl: (params.get('img') || params.get('url') || '').trim(),
     receiptId: (params.get('id') || '').trim(),
+    venueType,
     studentName: (params.get('name') || params.get('student') || '').trim(),
     seatNo: (params.get('seat') || '').trim(),
     receiptType: (params.get('type') || '').trim(),

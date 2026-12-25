@@ -30,10 +30,12 @@ import {
 } from '../lib/receiptGenerator';
 import { dataService, isValidStudentPin } from '../lib/supabase';
 import { playSound } from '../lib/utils';
+import { VenueType, normalizeVenueType } from '../types/database';
 
 export interface ReceiptRouteParams {
   imgUrl: string;
   receiptId: string;
+  venueType?: VenueType;
   studentName: string;
   seatNo: string;
   receiptType: string;
@@ -87,17 +89,21 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     const receiptType: ReceiptKind =
       route.receiptType === 'Renewal Receipt' ? 'Renewal Receipt' : 'Admission Receipt';
 
+    const inlineVenueType = route.venueType ? normalizeVenueType(route.venueType) : undefined;
+    const isGymInline = inlineVenueType === 'gym';
+
     return {
       receiptNo: route.receiptNo || 'EKA-RCP',
       receiptType,
-      libraryName: route.libraryName || 'Ekā Study Library',
+      venueType: inlineVenueType,
+      libraryName: route.libraryName || (isGymInline ? 'Fitness Gym' : 'Ekā Study Library'),
       libraryLocation: route.libraryLocation || undefined,
       libraryPhone: route.libraryPhone || undefined,
       studentId: 'public',
-      studentName: route.studentName || 'Student',
+      studentName: route.studentName || (isGymInline ? 'Member' : 'Student'),
       whatsappNo: route.whatsappNo || '',
-      seatNo: route.seatNo || '-',
-      shift: route.shift || 'Regular Shift',
+      seatNo: isGymInline ? '' : route.seatNo || '-',
+      shift: route.shift || (isGymInline ? 'Membership Plan' : 'Regular Shift'),
       admissionDate: route.admissionDate || route.startDate || route.paymentDate || todayIso,
       startDate: route.startDate || route.admissionDate || route.paymentDate || todayIso,
       validTill: route.validTill || todayIso,
@@ -116,7 +122,9 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
   const initialLocalShortReceipt = useMemo(() => {
     if (!route.receiptId || hasInlineParams || route.imgUrl) return null;
     const localData = dataService.getShortReceiptLocal(route.receiptId);
-    if (!localData || !isValidStudentPin(localData.studentPin)) return null;
+    if (!localData) return null;
+    const isGymLocal = normalizeVenueType((localData as ReceiptData).venueType) === 'gym';
+    if (!isGymLocal && !isValidStudentPin(localData.studentPin)) return null;
     return localData as ReceiptData;
   }, [route.receiptId, hasInlineParams, route.imgUrl]);
 
@@ -157,10 +165,25 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
   );
   const [imgError, setImgError] = useState<string | null>(null);
 
-  // Passcode Lock Screen State
+  const isGymReceipt =
+    normalizeVenueType(activeReceiptData?.venueType ?? route.venueType) === 'gym' ||
+    (!activeReceiptData && route.receiptId.toUpperCase().startsWith('RCPT_GYM_'));
+
+  // Passcode Lock Screen State (Library receipts only; Gym receipts open directly)
   const [pinDigits, setPinDigits] = useState<string[]>(['', '', '', '']);
   const [pinError, setPinError] = useState<string | null>(null);
-  const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
+  const [isUnlocked, setIsUnlocked] = useState<boolean>(() => {
+    if (inlineReceiptData && normalizeVenueType(inlineReceiptData.venueType) === 'gym') {
+      return true;
+    }
+    if (
+      initialLocalShortReceipt &&
+      normalizeVenueType(initialLocalShortReceipt.venueType) === 'gym'
+    ) {
+      return true;
+    }
+    return false;
+  });
   const [pendingUnlockCheck, setPendingUnlockCheck] = useState<boolean>(false);
 
   // Download State
@@ -172,9 +195,14 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     return (activeReceiptData?.studentPin || resolvedPin || '').trim();
   }, [activeReceiptData?.studentPin, resolvedPin]);
 
-  // Background fetch of receipt record + student PIN from Supabase
+  // Background fetch of receipt record (+ student PIN for library receipts only) from Supabase
   useEffect(() => {
-    setIsUnlocked(false);
+    const initialIsGym =
+      (inlineReceiptData && normalizeVenueType(inlineReceiptData.venueType) === 'gym') ||
+      (initialLocalShortReceipt &&
+        normalizeVenueType(initialLocalShortReceipt.venueType) === 'gym');
+
+    setIsUnlocked(Boolean(initialIsGym));
     setPinDigits(['', '', '', '']);
     setPinError(null);
     setPendingUnlockCheck(false);
@@ -198,15 +226,19 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     }
 
     if (initialLocalShortReceipt) {
+      const localIsGym = normalizeVenueType(initialLocalShortReceipt.venueType) === 'gym';
       setResolvedShortReceipt(initialLocalShortReceipt);
-      setResolvedPin((initialLocalShortReceipt.studentPin || '').trim());
+      setResolvedPin(localIsGym ? '' : (initialLocalShortReceipt.studentPin || '').trim());
       setMeta({
         studentName: initialLocalShortReceipt.studentName || route.studentName,
-        seatNo: initialLocalShortReceipt.seatNo || route.seatNo,
+        seatNo: localIsGym ? '' : initialLocalShortReceipt.seatNo || route.seatNo,
         receiptType: initialLocalShortReceipt.receiptType || route.receiptType,
         receiptNo: initialLocalShortReceipt.receiptNo || route.receiptNo,
         libraryName: initialLocalShortReceipt.libraryName || route.libraryName,
       });
+      if (localIsGym) {
+        setIsUnlocked(true);
+      }
       setLoading(false);
       setImgLoading(false);
       setImgError(null);
@@ -223,38 +255,51 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
         if (cancelled) return;
         if (shortData) {
           const parsed = shortData as ReceiptData;
-          let pin = (parsed.studentPin || '').trim();
-          if (!isValidStudentPin(pin)) {
-            pin =
-              (await dataService.resolveStudentPin({
-                studentId: parsed.studentId,
-                libraryId: parsed.libraryId,
-                seatNo: parsed.seatNo,
-                studentName: parsed.studentName,
-              })) || '';
-            if (cancelled) return;
-            if (pin) {
-              parsed.studentPin = pin;
+          const recordIsGym = normalizeVenueType(parsed.venueType) === 'gym';
+          let pin = '';
+          if (!recordIsGym) {
+            pin = (parsed.studentPin || '').trim();
+            if (!isValidStudentPin(pin)) {
+              pin =
+                (await dataService.resolveStudentPin({
+                  studentId: parsed.studentId,
+                  libraryId: parsed.libraryId,
+                  seatNo: parsed.seatNo,
+                  studentName: parsed.studentName,
+                })) || '';
+              if (cancelled) return;
+              if (pin) {
+                parsed.studentPin = pin;
+              }
             }
+          } else {
+            parsed.studentPin = undefined;
+            parsed.seatNo = '';
           }
           setResolvedShortReceipt(parsed);
           setResolvedPin(pin);
           setMeta({
             studentName: parsed.studentName || route.studentName,
-            seatNo: parsed.seatNo || route.seatNo,
+            seatNo: recordIsGym ? '' : parsed.seatNo || route.seatNo,
             receiptType: parsed.receiptType || route.receiptType,
             receiptNo: parsed.receiptNo || route.receiptNo,
             libraryName: parsed.libraryName || route.libraryName,
           });
+          if (recordIsGym) {
+            setIsUnlocked(true);
+          }
           setImgLoading(false);
           setLoading(false);
           return;
         }
 
         if (route.receiptId.startsWith('rcpt_')) {
+          const hintGym = route.receiptId.toUpperCase().startsWith('RCPT_GYM_');
           setImgLoading(false);
           setImgError(
-            'Could not find this receipt. Please request a fresh receipt link from your library owner.'
+            hintGym
+              ? 'Could not find this receipt. Please request a fresh receipt link from your gym.'
+              : 'Could not find this receipt. Please request a fresh receipt link from your library owner.'
           );
           setLoading(false);
           return;
@@ -274,7 +319,12 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
         }
       } catch {
         if (!cancelled) {
-          setImgError('Could not load this receipt. Please try again or contact your library owner.');
+          const hintGym = route.receiptId.toUpperCase().startsWith('RCPT_GYM_');
+          setImgError(
+            hintGym
+              ? 'Could not load this receipt. Please try again or contact your gym.'
+              : 'Could not load this receipt. Please try again or contact your library owner.'
+          );
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -288,6 +338,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     };
   }, [
     hasInlineParams,
+    inlineReceiptData,
     route.imgUrl,
     route.receiptId,
     initialLocalShortReceipt,
@@ -345,9 +396,16 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
     verifyEnteredPin(enteredPin);
   }, [pendingUnlockCheck, loading, enteredPin, verifyEnteredPin]);
 
-  const safeFileName = `${(meta.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_')}_${
-    (meta.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt'
-  }_Receipt.png`;
+  const safeSeatSlug = isGymReceipt
+    ? ''
+    : (meta.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt';
+  const safeBaseName = (meta.studentName || (isGymReceipt ? 'Member' : 'Student')).replace(
+    /[^a-zA-Z0-9_-]+/g,
+    '_'
+  );
+  const safeFileName = safeSeatSlug
+    ? `${safeBaseName}_${safeSeatSlug}_Receipt.png`
+    : `${safeBaseName}_Receipt.png`;
 
   const safePdfName = safeFileName.replace(/\.png$/i, '.pdf');
 
@@ -500,6 +558,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
 
   const canShowActions = Boolean(activeReceiptData || (resolvedImgUrl && !imgError));
   const showUnavailableCard = Boolean(!loading && imgError && !activeReceiptData && !resolvedImgUrl);
+  const showLoadingCard = Boolean(loading && !activeReceiptData && !resolvedImgUrl);
+  const sponsorBannerProps = isGymReceipt ? { tagline: '' } : undefined;
 
   return (
     <div className="min-h-screen bg-[#f7f9fa] flex flex-col">
@@ -513,7 +573,7 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
             <div className="min-w-0">
               <h1 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate">
                 {isUnlocked
-                  ? meta.libraryName || 'Ekā Library Receipt'
+                  ? meta.libraryName || (isGymReceipt ? 'Ekā Digital Receipt' : 'Ekā Library Receipt')
                   : 'Ekā Digital Receipt'}
               </h1>
               <p className="text-[11px] font-bold text-slate-500 truncate">
@@ -521,6 +581,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                   ? `${meta.receiptType || 'Official Fee Receipt'}${
                       meta.receiptNo ? ` · ${meta.receiptNo}` : ''
                     }`
+                  : showLoadingCard || isGymReceipt
+                  ? 'Official Fee Receipt'
                   : 'PIN-Protected Verification'}
               </p>
             </div>
@@ -554,7 +616,21 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                 {imgError}
               </p>
             </div>
-          ) : !isUnlocked ? (
+          ) : showLoadingCard ? (
+            /* Neutral loading state so gym receipt links never flash PIN wording before venue_type loads */
+            <div className="space-y-4">
+              <div className="bg-white duo-card p-8 sm:p-10 text-center space-y-3">
+                <Loader2 className="w-8 h-8 animate-spin text-emerald-600 mx-auto" />
+                <p className="font-display text-base font-black text-[#3c3c3c]">
+                  Loading Digital Receipt
+                </p>
+                <p className="text-xs font-semibold text-slate-500">
+                  Please wait a moment while we fetch your fee receipt.
+                </p>
+              </div>
+              <DirectSponsorBanner variant="inline" sponsor={{ tagline: '' }} />
+            </div>
+          ) : !isUnlocked && !isGymReceipt ? (
             /* Step 2: 4-Digit PIN Passcode Lock Screen */
             <div className="space-y-4">
               <form
@@ -644,8 +720,8 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
           ) : (
             /* Unlocked Fee & Admission Receipt View */
             <div className="space-y-3.5">
-              {/* Student Summary Banner */}
-              {(meta.studentName || meta.seatNo) && (
+              {/* Member/Student Summary Banner */}
+              {(meta.studentName || (!isGymReceipt && meta.seatNo)) && (
                 <div className="bg-white duo-card px-4 py-3 flex items-center justify-between gap-2 print:hidden">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
@@ -653,15 +729,19 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                     </div>
                     <div className="min-w-0">
                       <p className="font-display text-sm font-black text-[#3c3c3c] truncate">
-                        {meta.studentName || 'Student Receipt'}
+                        {meta.studentName || (isGymReceipt ? 'Member Receipt' : 'Student Receipt')}
                       </p>
                       <p className="text-[11px] font-bold text-slate-500 truncate">
-                        {meta.seatNo ? `Seat #${meta.seatNo}` : 'Verified Digital Receipt'}
+                        {isGymReceipt
+                          ? activeReceiptData?.shift || 'Membership Fee Receipt'
+                          : meta.seatNo
+                          ? `Seat #${meta.seatNo}`
+                          : 'Verified Digital Receipt'}
                       </p>
                     </div>
                   </div>
                   <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black uppercase shrink-0">
-                    Verified Copy
+                    {isGymReceipt ? 'Official Receipt' : 'Verified Copy'}
                   </span>
                 </div>
               )}
@@ -749,12 +829,14 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
                     )}
                     <img
                       src={resolvedImgUrl || inlinePreviewDataUrl}
-                      alt={`${meta.studentName || 'Student'} Receipt`}
+                      alt={`${meta.studentName || (isGymReceipt ? 'Member' : 'Student')} Receipt`}
                       onLoad={() => setImgLoading(false)}
                       onError={() => {
                         setImgLoading(false);
                         setImgError(
-                          'Could not load the receipt image. Please request a fresh receipt link from your library owner.'
+                          isGymReceipt
+                            ? 'Could not load the receipt image. Please request a fresh receipt link from your gym.'
+                            : 'Could not load the receipt image. Please request a fresh receipt link from your library owner.'
                         );
                       }}
                       className={`w-full max-w-md mx-auto rounded-xl border border-slate-200 shadow-xs ${
@@ -769,8 +851,10 @@ export const PublicReceiptViewPage: React.FC<PublicReceiptViewPageProps> = ({
         </div>
       </main>
 
-      {/* Sleek Bottom Direct Sponsorship Banner on Unlocked Receipt View */}
-      {isUnlocked && !showUnavailableCard && <DirectSponsorBanner variant="sticky-bottom" />}
+      {/* Sleek Bottom Footer Branding on Receipt View (neutral Ekā only for Gyms) */}
+      {(isUnlocked || isGymReceipt) && !showUnavailableCard && (
+        <DirectSponsorBanner variant="sticky-bottom" sponsor={sponsorBannerProps} />
+      )}
     </div>
   );
 };

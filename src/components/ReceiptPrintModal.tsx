@@ -21,7 +21,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { FeePayment, Library, Shift, Student } from '../types/database';
+import { FeePayment, Library, Shift, Student, normalizeVenueType } from '../types/database';
 import { dataService } from '../lib/supabase';
 import {
   buildInstantReceiptShareUrl,
@@ -58,6 +58,7 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
   compactForA4 = false,
 }) => {
   const isRenewal = data.receiptType === 'Renewal Receipt';
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
 
   return (
     <div
@@ -117,7 +118,7 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
           </div>
         </div>
 
-        {/* Student & Seat Details */}
+        {/* Member/Student & optional Seat Details */}
         <div
           className={`bg-slate-50 border border-slate-200 rounded-lg ${
             compactForA4 ? 'p-1.5 space-y-1' : 'p-2.5 space-y-1.5'
@@ -125,7 +126,9 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
-              <div className="text-[8.5px] font-bold uppercase text-slate-400">Student Name</div>
+              <div className="text-[8.5px] font-bold uppercase text-slate-400">
+                {isGym ? 'Member Name' : 'Student Name'}
+              </div>
               <div
                 className={`font-display font-black text-slate-900 truncate ${
                   compactForA4 ? 'text-[11px]' : 'text-sm'
@@ -134,18 +137,20 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
                 {data.studentName}
               </div>
             </div>
-            <div className="bg-slate-900 text-white rounded-md px-2 py-0.5 text-center shrink-0">
-              <div className="text-[7.5px] font-bold uppercase text-slate-300 leading-none">
-                Seat No.
+            {!isGym && (
+              <div className="bg-slate-900 text-white rounded-md px-2 py-0.5 text-center shrink-0">
+                <div className="text-[7.5px] font-bold uppercase text-slate-300 leading-none">
+                  Seat No.
+                </div>
+                <div
+                  className={`font-mono font-black leading-tight ${
+                    compactForA4 ? 'text-[10.5px]' : 'text-xs'
+                  }`}
+                >
+                  #{data.seatNo}
+                </div>
               </div>
-              <div
-                className={`font-mono font-black leading-tight ${
-                  compactForA4 ? 'text-[10.5px]' : 'text-xs'
-                }`}
-              >
-                #{data.seatNo}
-              </div>
-            </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">
@@ -165,7 +170,9 @@ export const ReceiptHtmlTemplate: React.FC<ReceiptCardProps> = ({
 
           <div className="grid grid-cols-2 gap-1.5 pt-0.5 border-t border-slate-200/70">
             <div className="min-w-0">
-              <div className="text-[8px] font-bold uppercase text-slate-400">Shift</div>
+              <div className="text-[8px] font-bold uppercase text-slate-400">
+                {isGym ? 'Plan' : 'Shift'}
+              </div>
               <div className="font-bold text-slate-800 truncate">{data.shift}</div>
             </div>
             <div className="min-w-0 text-right">
@@ -389,7 +396,8 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     setFreshLibrary(library);
     setFreshStudent(student);
     setFreshPayments(feePayments);
-    const initialPin = (studentPin || student.student_pin || '').trim();
+    const isGymModal = normalizeVenueType(library?.venue_type) === 'gym';
+    const initialPin = isGymModal ? '' : (studentPin || student.student_pin || '').trim();
     setResolvedStudentPin(initialPin);
 
     const initialData = buildReceiptDataFromStudent({
@@ -400,7 +408,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
       monthKey,
       overrides: {
         ...(initialReceiptType ? { receiptType: initialReceiptType } : {}),
-        ...(initialPin ? { studentPin: initialPin } : {}),
+        ...(!isGymModal && initialPin ? { studentPin: initialPin } : {}),
       },
     });
     setReceiptType(initialData.receiptType);
@@ -414,8 +422,8 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
     setSyncingSupabase(true);
     Promise.all([
       dataService.fetchReceiptSourceData(libraryId),
-      initialPin
-        ? Promise.resolve(initialPin)
+      isGymModal || initialPin
+        ? Promise.resolve(initialPin || null)
         : dataService
             .resolveStudentPin({
               studentId: student.id,
@@ -429,12 +437,10 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
         if (cancelled) return;
         if (res.library) setFreshLibrary(res.library);
         const latestStu = res.students.find((s) => s.id === student.id) || student;
-        const effectivePin = (
-          initialPin ||
-          fetchedPin ||
-          latestStu.student_pin ||
-          ''
-        ).trim();
+        const resolvedIsGym = normalizeVenueType((res.library || library)?.venue_type) === 'gym';
+        const effectivePin = resolvedIsGym
+          ? ''
+          : (initialPin || fetchedPin || latestStu.student_pin || '').trim();
         if (effectivePin) setResolvedStudentPin(effectivePin);
         setFreshStudent(latestStu);
         setFreshPayments(res.feePayments);
@@ -447,7 +453,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
           monthKey,
           overrides: {
             ...(initialReceiptType ? { receiptType: initialReceiptType } : {}),
-            ...(effectivePin ? { studentPin: effectivePin } : {}),
+            ...(!resolvedIsGym && effectivePin ? { studentPin: effectivePin } : {}),
           },
         });
         setReceiptType(refreshed.receiptType);
@@ -470,12 +476,10 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
 
   const receiptData: ReceiptData | null = useMemo(() => {
     if (!freshStudent) return null;
-    const effectivePin = (
-      resolvedStudentPin ||
-      studentPin ||
-      freshStudent.student_pin ||
-      ''
-    ).trim();
+    const isGymModal = normalizeVenueType(freshLibrary?.venue_type) === 'gym';
+    const effectivePin = isGymModal
+      ? ''
+      : (resolvedStudentPin || studentPin || freshStudent.student_pin || '').trim();
     return buildReceiptDataFromStudent({
       student: freshStudent,
       library: freshLibrary,
@@ -490,7 +494,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
         dueAmount,
         paymentMode,
         nextDueDate: nextDueDate || freshStudent.subscription_end,
-        ...(effectivePin ? { studentPin: effectivePin } : {}),
+        ...(!isGymModal && effectivePin ? { studentPin: effectivePin } : {}),
       },
     });
   }, [
@@ -538,6 +542,7 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
   }, [isOpen, receiptData, activeShortId]);
 
   if (!isOpen || !student || !receiptData) return null;
+  const isGymReceipt = normalizeVenueType(receiptData.venueType) === 'gym';
 
   const handleSaveMissingPhone = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -667,7 +672,9 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] font-bold text-slate-500 truncate">
-                  {receiptData.studentName} · Seat #{receiptData.seatNo}
+                  {isGymReceipt
+                    ? `${receiptData.studentName} · ${receiptData.shift}`
+                    : `${receiptData.studentName} · Seat #${receiptData.seatNo}`}
                 </p>
               </div>
             </div>
@@ -824,7 +831,9 @@ export const SingleReceiptModal: React.FC<SingleReceiptModalProps> = ({
                 <div className="flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div className="font-bold">
-                    Student phone number is missing. Please add a phone number first to send the receipt on WhatsApp.
+                    {isGymReceipt
+                      ? 'Member phone number is missing. Please add a phone number first to send the receipt on WhatsApp.'
+                      : 'Student phone number is missing. Please add a phone number first to send the receipt on WhatsApp.'}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 pl-6">
@@ -1395,9 +1404,11 @@ export const BulkReceiptBatchModal: React.FC<BulkReceiptBatchModalProps> = ({
                             <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate">
                               {stu.name}
                             </span>
-                            <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-700 font-mono text-[10px] font-black">
-                              #{preview.seatNo}
-                            </span>
+                            {preview.seatNo && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-700 font-mono text-[10px] font-black">
+                                #{preview.seatNo}
+                              </span>
+                            )}
                             <span
                               className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black ${
                                 preview.receiptType === 'Renewal Receipt'

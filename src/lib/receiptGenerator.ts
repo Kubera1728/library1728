@@ -347,14 +347,21 @@ export function renderReceiptCanvas(
   const libTitle = truncateTextToFit(ctx, data.libraryName, contentW - 16);
   ctx.fillText(libTitle, width / 2, boxY + 62);
 
-  // Library Location / Contact
+  const isGymReceipt = normalizeVenueType(data.venueType) === 'gym';
+
+  // Venue Location / Contact
   const subParts = [data.libraryLocation, data.libraryPhone ? `Ph: ${data.libraryPhone}` : ''].filter(
     Boolean
   );
   ctx.fillStyle = '#cbd5e1';
   ctx.font = `600 18px ${fontSans}`;
   ctx.fillText(
-    truncateTextToFit(ctx, subParts.join('  •  ') || 'Smart Study Library & Reading Center', contentW),
+    truncateTextToFit(
+      ctx,
+      subParts.join('  •  ') ||
+        (isGymReceipt ? 'Official Membership Receipt' : 'Smart Study Library & Reading Center'),
+      contentW
+    ),
     width / 2,
     boxY + 105
   );
@@ -414,35 +421,41 @@ export function renderReceiptCanvas(
   const colRightX = contentX + contentW - 24;
   const leftColW = contentW * 0.54;
 
-  // Row 1: Student Name + Seat Badge
+  // Row 1: Student/Member Name + optional Seat Badge (hidden for Gyms)
   let rowY = curY + 34;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
   ctx.font = `700 16px ${fontSans}`;
-  ctx.fillText('STUDENT NAME', innerPadX, rowY);
+  ctx.fillText(isGymReceipt ? 'MEMBER NAME' : 'STUDENT NAME', innerPadX, rowY);
 
-  // Seat pill top-right
-  const seatBoxW = 175;
-  const seatBoxH = 64;
-  const seatBoxX = colRightX - seatBoxW;
-  const seatBoxY = curY + 20;
-  ctx.fillStyle = '#0f172a';
-  drawRoundedRect(ctx, seatBoxX, seatBoxY, seatBoxW, seatBoxH, 12);
-  ctx.fill();
+  if (!isGymReceipt) {
+    // Seat pill top-right
+    const seatBoxW = 175;
+    const seatBoxH = 64;
+    const seatBoxX = colRightX - seatBoxW;
+    const seatBoxY = curY + 20;
+    ctx.fillStyle = '#0f172a';
+    drawRoundedRect(ctx, seatBoxX, seatBoxY, seatBoxW, seatBoxH, 12);
+    ctx.fill();
 
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = `700 13px ${fontSans}`;
-  ctx.fillText('SEAT NO.', seatBoxX + seatBoxW / 2, seatBoxY + 19);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = `800 24px ${fontMono}`;
-  ctx.fillText(truncateTextToFit(ctx, data.seatNo, seatBoxW - 16), seatBoxX + seatBoxW / 2, seatBoxY + 45);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `700 13px ${fontSans}`;
+    ctx.fillText('SEAT NO.', seatBoxX + seatBoxW / 2, seatBoxY + 19);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 24px ${fontMono}`;
+    ctx.fillText(truncateTextToFit(ctx, data.seatNo, seatBoxW - 16), seatBoxX + seatBoxW / 2, seatBoxY + 45);
+  }
 
   rowY += 32;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#0f172a';
   ctx.font = `800 28px ${fontDisplay}`;
-  ctx.fillText(truncateTextToFit(ctx, data.studentName, leftColW), innerPadX, rowY);
+  ctx.fillText(
+    truncateTextToFit(ctx, data.studentName, isGymReceipt ? contentW - 48 : leftColW),
+    innerPadX,
+    rowY
+  );
 
   // Row 2: WhatsApp No. & Admission Date
   rowY += 54;
@@ -462,12 +475,12 @@ export function renderReceiptCanvas(
   ctx.font = `700 21px ${fontSans}`;
   ctx.fillText(formatReceiptDate(data.admissionDate), colRightX, rowY);
 
-  // Row 3: Shift & Membership Period
+  // Row 3: Shift/Plan & Membership Period
   rowY += 46;
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
   ctx.font = `700 15px ${fontSans}`;
-  ctx.fillText('ASSIGNED SHIFT', innerPadX, rowY);
+  ctx.fillText(isGymReceipt ? 'MEMBERSHIP PLAN' : 'ASSIGNED SHIFT', innerPadX, rowY);
   ctx.textAlign = 'right';
   ctx.fillText('MEMBERSHIP PERIOD', colRightX, rowY);
 
@@ -618,7 +631,11 @@ export function renderReceiptCanvas(
   ctx.textAlign = 'left';
   ctx.fillStyle = '#64748b';
   ctx.font = `700 16px ${fontSans}`;
-  ctx.fillText('Thank you for studying with us!', contentX, sigY + 40);
+  ctx.fillText(
+    isGymReceipt ? 'Thank you for training with us!' : 'Thank you for studying with us!',
+    contentX,
+    sigY + 40
+  );
   ctx.fillStyle = '#94a3b8';
   ctx.font = `600 14px ${fontSans}`;
   ctx.fillText('Computer-generated receipt · Ekā', contentX, sigY + 68);
@@ -730,9 +747,11 @@ export async function downloadReceiptPng(
   element?: HTMLElement | null
 ): Promise<void> {
   const dataUrl = await convertReceiptElementToPngDataUrl(element, data);
-  const safeStudent = (data.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const safeSeat = (data.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '');
-  triggerDownloadUrl(dataUrl, `${safeStudent}_${safeSeat}_Receipt.png`);
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
+  const safeStudent = (data.studentName || (isGym ? 'Member' : 'Student')).replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const safeSeat = isGym ? '' : (data.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '');
+  const fileName = safeSeat ? `${safeStudent}_${safeSeat}_Receipt.png` : `${safeStudent}_Receipt.png`;
+  triggerDownloadUrl(dataUrl, fileName);
 }
 
 export async function downloadReceiptPdf(
@@ -766,9 +785,10 @@ export async function downloadReceiptPdf(
 
   pdf.addImage(pngDataUrl, 'PNG', offsetX, offsetY, renderW, renderH, undefined, 'FAST');
 
-  const safeStudent = (data.studentName || 'Student').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const safeSeat = (data.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt';
-  const fileName = `${safeStudent}_${safeSeat}_Receipt.pdf`;
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
+  const safeStudent = (data.studentName || (isGym ? 'Member' : 'Student')).replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const safeSeat = isGym ? '' : (data.seatNo || 'Seat').replace(/[^a-zA-Z0-9_-]+/g, '') || 'Receipt';
+  const fileName = safeSeat ? `${safeStudent}_${safeSeat}_Receipt.pdf` : `${safeStudent}_Receipt.pdf`;
   pdf.save(fileName);
   return fileName;
 }
@@ -969,11 +989,13 @@ export function generateShortReceiptId(data: ReceiptData): string {
     }
   }
 
-  const cleanSeat =
-    (data.seatNo || 'SEAT')
-      .replace(/[^a-zA-Z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 6) || 'SEAT';
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
+  const cleanSeat = isGym
+    ? 'GYM'
+    : (data.seatNo || 'SEAT')
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .toUpperCase()
+        .slice(0, 6) || 'SEAT';
   const randCode = Math.random().toString(36).slice(2, 5).padEnd(3, '7');
   const shortId = `rcpt_${cleanSeat}_${randCode}`;
   shortReceiptIdCache.set(sig, shortId);

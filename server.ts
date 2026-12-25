@@ -309,6 +309,38 @@ function getServerSupabaseClient(req?: Request) {
   }
 }
 
+/**
+ * Server-only Supabase client that prefers SUPABASE_SERVICE_ROLE_KEY for /attend library lookup
+ * (bypasses RLS safely on the backend; never exposed to client code or window.__STUDYLINGO_ENV__).
+ */
+function getServerAdminSupabaseClient(req?: Request): {
+  client: ReturnType<typeof createClient> | null;
+  usingServiceRole: boolean;
+  hasUrl: boolean;
+} {
+  const headerUrl = req ? String(req.headers['x-supabase-url'] || '').trim() : '';
+  const runtimeEnv = getPublicSupabaseEnv();
+  const url = (process.env.SUPABASE_URL || runtimeEnv.VITE_SUPABASE_URL || headerUrl).trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const headerKey = req ? String(req.headers['x-supabase-key'] || '').trim() : '';
+  const fallbackKey = (headerKey || runtimeEnv.VITE_SUPABASE_ANON_KEY).trim();
+  const key = serviceRoleKey || fallbackKey;
+  if (!url || !key || !url.startsWith('http')) {
+    return { client: null, usingServiceRole: Boolean(serviceRoleKey), hasUrl: Boolean(url) };
+  }
+  try {
+    return {
+      client: createClient(url, key, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      }),
+      usingServiceRole: Boolean(serviceRoleKey),
+      hasUrl: true,
+    };
+  } catch {
+    return { client: null, usingServiceRole: Boolean(serviceRoleKey), hasUrl: true };
+  }
+}
+
 async function resolveLibraryAndSeatsForQr(
   libraryId: string,
   req: Request,
@@ -1045,6 +1077,8 @@ async function startServer() {
   // Single Library QR Attendance Portal (/attend) — Low-Egress & Guardrailed
   // =========================================================================
   const ATTEND_LIB_PUBLIC_COLUMNS =
+    'id, name, location, slug, library_code, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
+  const ATTEND_LIB_NO_LIB_CODE_COLUMNS =
     'id, name, location, slug, qr_code, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
   const ATTEND_LIB_SAFE_FALLBACK_COLUMNS =
     'id, name, location, subscription_status, subscription_expiry';
@@ -1144,7 +1178,15 @@ async function startServer() {
       typeof lib.geofence_radius_m === 'number' && Number.isFinite(lib.geofence_radius_m)
         ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(lib.geofence_radius_m)))
         : null;
-    const key = sanitizeLibraryLookupKey(lib.qr_code || lib.slug || lib.id);
+    const key = sanitizeLibraryLookupKey(lib.qr_code || lib.library_code || lib.slug || lib.id);
+    const hasLibraryPasscode =
+      typeof lib.has_library_passcode === 'boolean'
+        ? lib.has_library_passcode
+        : Boolean(lib.attendance_passcode_hash);
+    const hasGeofence =
+      typeof lib.has_geofence === 'boolean'
+        ? lib.has_geofence
+        : hasCoords && Boolean(radius);
     return {
       id: String(lib.id),
       name: String(lib.name || 'Ekā Library'),
@@ -1152,73 +1194,145 @@ async function startServer() {
       slug: lib.slug ? String(lib.slug) : null,
       qrCode: lib.qr_code ? String(lib.qr_code) : null,
       attendanceCode: lib.attendance_code ? String(lib.attendance_code) : null,
-      hasLibraryPasscode: Boolean(lib.attendance_passcode_hash),
-      hasGeofence: hasCoords && Boolean(radius),
-      geofenceRadiusM: hasCoords && radius ? radius : null,
+      hasLibraryPasscode,
+      hasGeofence,
+      geofenceRadiusM: hasGeofence && radius ? radius : null,
       attendUrl: buildSingleLibraryAttendUrl(baseOrigin, key),
     };
   }
 
-  async function resolveLibraryBySlugOrId(req: Request, rawLib: string): Promise<any | null> {
+  async function resolveLibraryBySlugOrId(
+    req: Request,
+    rawLib: string,
+    options?: { logDiagnostics?: boolean }
+  ): Promise<any | null> {
     const key = sanitizeLibraryLookupKey(String(rawLib || '').trim());
     if (!key) return null;
     const keyLower = key.toLowerCase();
+    const escapedKey = key.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 
-    const sb = getServerSupabaseClient(req);
+    const { client: sb, usingServiceRole, hasUrl } = getServerAdminSupabaseClient(req);
+    const diagAttempts: Array<Record<string, unknown>> = [];
+
     if (sb) {
       try {
-        const tryMatchColumn = async (
-          columns: string,
-          column: 'id' | 'slug' | 'qr_code' | 'attendance_code'
-        ): Promise<{ row: any | null; missingColumn: boolean }> => {
-          const query =
-            column === 'id'
-              ? sb.from('libraries').select(columns).ilike(column, key).maybeSingle()
-              : sb.from('libraries').select(columns).ilike(column, key).maybeSingle();
-          const res = await query;
-          if (!res.error) {
-            return { row: res.data || null, missingColumn: false };
+        // 1. Try safe SECURITY DEFINER public RPC first if available
+        const rpcRes = await (sb as any).rpc('get_public_attend_library', { p_lib: key });
+        if (!rpcRes.error) {
+          const rpcRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+          if (rpcRow?.id) {
+            return {
+              ...rpcRow,
+              // Normalize boolean flags returned by RPC into fields expected by toPublicLibraryInfo
+              attendance_passcode_hash: rpcRow.has_library_passcode ? '__rpc_set__' : null,
+            };
           }
-          const msg = String(res.error.message || '').toLowerCase();
-          return {
-            row: null,
-            missingColumn: msg.includes('column') && msg.includes('does not exist'),
-          };
-        };
-
-        // Try full schema columns first; if a column is missing in an unmigrated DB, fall back cleanly per column
-        let selectCols = ATTEND_LIB_PUBLIC_COLUMNS;
-        const probeId = await tryMatchColumn(selectCols, 'id');
-        if (probeId.row) return probeId.row;
-        if (probeId.missingColumn) {
-          selectCols = ATTEND_LIB_SAFE_FALLBACK_COLUMNS;
-          const fallbackId = await tryMatchColumn(selectCols, 'id');
-          if (fallbackId.row) return fallbackId.row;
+          diagAttempts.push({ source: 'rpc:get_public_attend_library', result: '0 rows' });
+        } else {
+          diagAttempts.push({
+            source: 'rpc:get_public_attend_library',
+            code: rpcRes.error.code,
+            message: rpcRes.error.message,
+          });
         }
 
-        const lookupColumns: Array<'slug' | 'qr_code' | 'attendance_code'> = [
+        // 2. Direct table lookup matching id, slug, library_code, qr_code, attendance_code
+        const isMissingCol = (err: any) => {
+          if (!err) return false;
+          if (err.code === '42703') return true;
+          const msg = String(err.message || '').toLowerCase();
+          return msg.includes('column') && msg.includes('does not exist');
+        };
+
+        let selectCols = ATTEND_LIB_PUBLIC_COLUMNS;
+        const lookupColumns: Array<'id' | 'slug' | 'library_code' | 'qr_code' | 'attendance_code'> = [
+          'id',
           'slug',
+          'library_code',
           'qr_code',
           'attendance_code',
         ];
+
         for (const col of lookupColumns) {
-          const res = await tryMatchColumn(selectCols, col);
-          if (res.row) return res.row;
+          let res = await (sb as any)
+            .from('libraries')
+            .select(selectCols)
+            .ilike(col, escapedKey)
+            .limit(1);
+
+          if (res.error && isMissingCol(res.error)) {
+            diagAttempts.push({
+              column: col,
+              selectStep: selectCols === ATTEND_LIB_PUBLIC_COLUMNS ? 'full' : 'fallback',
+              code: res.error.code,
+              message: res.error.message,
+            });
+            if (selectCols === ATTEND_LIB_PUBLIC_COLUMNS) {
+              selectCols = ATTEND_LIB_NO_LIB_CODE_COLUMNS;
+              res = await (sb as any)
+                .from('libraries')
+                .select(selectCols)
+                .ilike(col, escapedKey)
+                .limit(1);
+            }
+            if (res.error && isMissingCol(res.error)) {
+              selectCols = ATTEND_LIB_SAFE_FALLBACK_COLUMNS;
+              res = await (sb as any)
+                .from('libraries')
+                .select(selectCols)
+                .ilike(col, escapedKey)
+                .limit(1);
+            }
+          }
+
+          if (res.error) {
+            diagAttempts.push({
+              column: col,
+              code: res.error.code,
+              message: res.error.message,
+              hint: res.error.hint,
+            });
+            continue;
+          }
+
+          const row = Array.isArray(res.data) ? res.data[0] : null;
+          if (row) return row;
+          diagAttempts.push({ column: col, result: '0 rows' });
         }
-      } catch {
-        // Fall back to central store below
+      } catch (err: any) {
+        diagAttempts.push({ exception: err?.message || String(err) });
       }
+    } else {
+      diagAttempts.push({
+        source: 'supabase_client',
+        error: hasUrl ? 'missing_key' : 'missing_url_and_key',
+      });
     }
 
-    return (
+    const localMatch =
       serverStore.libraries.find((l) => {
         if (!l) return false;
-        const candidates = [l.id, l.slug, l.qr_code, l.attendance_code];
+        const candidates = [l.id, l.slug, l.library_code, l.qr_code, l.attendance_code];
         return candidates.some(
           (val) => typeof val === 'string' && val.trim().toLowerCase() === keyLower
         );
-      }) || null
-    );
+      }) || null;
+
+    if (!localMatch && options?.logDiagnostics) {
+      // TEMPORARY DIAGNOSTIC LOG — shows exact Supabase error/result for lib
+      console.error(
+        '[attend/library lookup] NOT_FOUND',
+        JSON.stringify({
+          lib: key,
+          usingServiceRole,
+          hasUrl,
+          serverStoreLibrariesCount: serverStore.libraries.length,
+          attempts: diagAttempts,
+        })
+      );
+    }
+
+    return localMatch;
   }
 
   async function findStudentAndTodayLogs(
@@ -1388,7 +1502,7 @@ async function startServer() {
         res.status(400).json({ error: 'Library link is missing the lib parameter.' });
         return;
       }
-      const library = await resolveLibraryBySlugOrId(req, rawLib);
+      const library = await resolveLibraryBySlugOrId(req, rawLib, { logDiagnostics: true });
       if (!library) {
         res.status(404).json({ error: 'Library not found for this QR code.' });
         return;

@@ -10,6 +10,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { AdminDashboard } from './components/AdminDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
 import { ScannerPortalPage } from './components/ScannerPortalPage';
+import { AttendPortalPage } from './components/AttendPortalPage';
 import { PublicReceiptViewPage, ReceiptRouteParams } from './components/PublicReceiptViewPage';
 import { SupabaseModal } from './components/SupabaseModal';
 import { hydrateSupabaseConfigFromServer, isSupabaseConfigured } from './lib/supabase';
@@ -19,6 +20,38 @@ interface ScanRouteParams {
   seat: string;
   lib: string;
   migratedFromLegacyScan?: boolean;
+}
+
+function parseAttendRouteFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const pathname = (window.location.pathname.replace(/\/+$/, '') || '/').toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const libParam = (
+    params.get('lib') ||
+    params.get('libraryId') ||
+    params.get('library_id') ||
+    params.get('code') ||
+    ''
+  ).trim();
+  const seatParam = (
+    params.get('seat') ||
+    params.get('s') ||
+    params.get('seatId') ||
+    params.get('seat_id') ||
+    ''
+  ).trim();
+
+  if (pathname === '/attend' || pathname === '/check-in' || params.get('attend') === '1') {
+    return libParam;
+  }
+
+  // Forward legacy /scanner?lib=... (with no seat) directly to the single-QR /attend flow
+  if ((pathname === '/scanner' || pathname === '/scan') && libParam && !seatParam) {
+    window.history.replaceState({}, '', `/attend?lib=${encodeURIComponent(libParam)}`);
+    return libParam;
+  }
+
+  return null;
 }
 
 function parseScanRouteFromLocation(): ScanRouteParams | null {
@@ -123,8 +156,11 @@ export default function App() {
     }
   });
 
+  const [attendRouteLib, setAttendRouteLib] = useState<string | null>(() =>
+    parseAttendRouteFromLocation()
+  );
   const [scanRoute, setScanRoute] = useState<ScanRouteParams | null>(() =>
-    parseScanRouteFromLocation()
+    parseAttendRouteFromLocation() !== null ? null : parseScanRouteFromLocation()
   );
   const [receiptRoute, setReceiptRoute] = useState<ReceiptRouteParams | null>(() =>
     parseReceiptRouteFromLocation()
@@ -161,10 +197,12 @@ export default function App() {
     };
   }, []);
 
-  // Listen to browser navigation (back/forward) for /scan, /receipt, and /owner routes
+  // Listen to browser navigation (back/forward) for /attend, /scan, /receipt, and /owner routes
   useEffect(() => {
     const handlePopState = () => {
-      setScanRoute(parseScanRouteFromLocation());
+      const nextAttend = parseAttendRouteFromLocation();
+      setAttendRouteLib(nextAttend);
+      setScanRoute(nextAttend !== null ? null : parseScanRouteFromLocation());
       setReceiptRoute(parseReceiptRouteFromLocation());
       setOwnerRouteLibId(parseOwnerRouteFromLocation());
     };
@@ -185,6 +223,7 @@ export default function App() {
     if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.search)) {
       window.history.pushState({}, '', '/');
     }
+    setAttendRouteLib(null);
     setScanRoute(null);
     setReceiptRoute(null);
     setOwnerRouteLibId(null);
@@ -194,6 +233,7 @@ export default function App() {
     if (typeof window !== 'undefined' && window.location.pathname !== '/scanner') {
       window.history.pushState({}, '', '/scanner');
     }
+    setAttendRouteLib(null);
     setReceiptRoute(null);
     setOwnerRouteLibId(null);
     setScanRoute({ seat: '', lib: '' });
@@ -235,6 +275,7 @@ export default function App() {
   const isDashboardMode = Boolean(
     session &&
       (session.role === 'admin' || session.role === 'owner') &&
+      attendRouteLib === null &&
       !scanRoute &&
       !receiptRoute &&
       !needsOwnerQrLogin
@@ -264,12 +305,17 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className={`flex-1 ${isDashboardMode ? 'min-h-0 overflow-hidden flex flex-col' : ''}`}>
-        {!configReady && (session || scanRoute || receiptRoute || ownerRouteLibId) ? (
+        {!configReady && (session || attendRouteLib !== null || scanRoute || receiptRoute || ownerRouteLibId) ? (
           <div className="flex-1 flex items-center justify-center p-6 text-xs font-bold text-slate-500">
             Connecting to database...
           </div>
         ) : receiptRoute ? (
           <PublicReceiptViewPage route={receiptRoute} onNavigateHome={navigateToHome} />
+        ) : attendRouteLib !== null ? (
+          <AttendPortalPage
+            libraryKey={attendRouteLib}
+            onNavigateHome={navigateToHome}
+          />
         ) : scanRoute ? (
           <ScannerPortalPage
             initialSeatParam={scanRoute.seat}

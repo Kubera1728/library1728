@@ -108,6 +108,7 @@ import {
   ReceiptKind,
 } from '../lib/receiptGenerator';
 import { BulkReceiptBatchModal, SingleReceiptModal } from './ReceiptPrintModal';
+import { LibraryQrCard } from './LibraryQrCard';
 
 export type OwnerNavSection =
   | 'overview'
@@ -824,11 +825,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setLoading(true);
     setSyncError(null);
     try {
+      const todayIst = getLocalDateKey(new Date());
       const [libRes, studsRes, shiftsRes, attRes, loginsRes, feesRes] = await Promise.allSettled([
         dataService.getLibraryById(libraryId),
         dataService.getStudentsByLibrary(libraryId),
         dataService.getShiftsByLibrary(libraryId),
-        dataService.getAttendanceByLibrary(libraryId),
+        dataService.getAttendanceByLibrary(
+          libraryId,
+          ownerSection === 'overview' ? { date: todayIst } : undefined
+        ),
         dataService.getAllLogins(),
         dataService.getFeePaymentsByLibrary(libraryId),
       ]);
@@ -981,7 +986,10 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
     try {
       const [rawLogs, fetchedShifts] = await Promise.all([
-        dataService.getAttendanceByLibrary(libraryId),
+        dataService.getAttendanceByLibrary(
+          libraryId,
+          ownerSection === 'overview' ? { date: currentToday } : undefined
+        ),
         dataService.getShiftsByLibrary(libraryId).catch(() => shifts),
       ]);
       const activeShifts = fetchedShifts.length > 0 ? fetchedShifts : shifts;
@@ -1326,9 +1334,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     }
   };
 
-  // Real-time daily attendance refresh, SSE + Supabase Realtime stream, and midnight roll-over
+  // Low-egress live attendance refresh: SSE/Realtime + visibilitychange only (no aggressive 1–15s polling)
   useEffect(() => {
     const triggerSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
       setAttendanceTick(Date.now());
       void syncAttendanceAndAbsentLogs(false);
     };
@@ -1342,8 +1353,15 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       onUpdate: triggerSync,
     });
 
-    const pollIntervalMs = ownerSection === 'attendance' ? 6000 : 15000;
-    const pollId = window.setInterval(triggerSync, pollIntervalMs);
+    // Gentle 2-minute safety refresh strictly while tab is visible on the live attendance report
+    const pollId =
+      ownerSection === 'attendance'
+        ? window.setInterval(() => {
+            if (document.visibilityState === 'visible') {
+              triggerSync();
+            }
+          }, 120000)
+        : null;
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -1351,64 +1369,17 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
       }
     };
 
-    window.addEventListener('focus', triggerSync);
     window.addEventListener('storage', triggerSync);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       unsubscribeLive();
-      window.clearInterval(pollId);
-      window.removeEventListener('focus', triggerSync);
+      if (pollId !== null) window.clearInterval(pollId);
       window.removeEventListener('storage', triggerSync);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [ownerSection, libraryId, students, shifts]);
 
-  // Dynamically generate Center-Badge Level-H QR DataURLs & sync Supabase references when viewing QR section
-  useEffect(() => {
-    if (ownerSection !== 'qrcodes') return;
-    let cancelled = false;
-    const cap = library?.total_seats || 50;
-    const allLabels = buildCanonicalSeatLabels(
-      cap,
-      students.map((s) => s.seat_number)
-    );
-    const q = qrSearch.trim().toLowerCase();
-    const filteredLabels = q
-      ? allLabels.filter((label) => {
-          return (
-            label.toLowerCase().includes(q) ||
-            label.replace('A-', '').toLowerCase() === q ||
-            formatSeatBadgeNumber(label).toLowerCase() === q
-          );
-        })
-      : allLabels;
-    const perPage = isDesktop ? 12 : 8;
-    const maxPage = Math.max(0, Math.ceil(filteredLabels.length / perPage) - 1);
-    const safePage = Math.min(qrPage, maxPage);
-    const slice = filteredLabels.slice(safePage * perPage, safePage * perPage + perPage);
-
-    void dataService.getLibrarySeatRoster(libraryId, library).catch(() => null);
-
-    void Promise.all(
-      slice.map(async (label) => {
-        const url = await generateSeatQrDataUrl(libraryId, label, 280);
-        return [label, url] as const;
-      })
-    ).then((entries) => {
-      if (cancelled) return;
-      setQrDataUrls((prev) => {
-        const next = { ...prev };
-        for (const [label, url] of entries) {
-          next[label] = url;
-        }
-        return next;
-      });
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [ownerSection, library, library?.total_seats, qrPage, qrSearch, libraryId, isDesktop, students]);
+  // Single Library QR is rendered on-demand client-side inside LibraryQrCard (zero per-seat roster egress)
 
   // Active students list (exited students are immediately removed from active view)
   const activeStudents = students.filter((s) => !isStudentExited(s));
@@ -3070,7 +3041,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                       Attendance
                     </div>
                     <p className="text-[11px] sm:text-xs font-bold text-white/90 truncate mt-0.5 tabular-nums">
-                      {checkedInTodayTotal} today · {totalSeats} QRs
+                      {checkedInTodayTotal} today · 1 Library QR
                     </p>
                   </div>
                 </button>
@@ -3907,229 +3878,88 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           </div>
         )}
 
-        {/* TAB 5: DEDICATED SEAT QR CODES SECTION (Auto-updates with dynamic seat count) */}
-        {ownerSection === 'qrcodes' && (() => {
-          const allLabels = buildCanonicalSeatLabels(
-            totalSeats,
-            students.map((s) => s.seat_number)
-          );
-          const q = qrSearch.trim().toLowerCase();
-          const filteredQrSeats = q
-            ? allLabels.filter((label) => {
-                return (
-                  label.toLowerCase().includes(q) ||
-                  label.replace('A-', '').toLowerCase() === q ||
-                  formatSeatBadgeNumber(label).toLowerCase() === q
-                );
-              })
-            : allLabels;
-          const QR_PER_PAGE = isDesktop ? 12 : 8;
-          const totalQrPages = Math.max(1, Math.ceil(filteredQrSeats.length / QR_PER_PAGE));
-          const safeQrPage = Math.min(qrPage, totalQrPages - 1);
-          const visibleQrSeats = filteredQrSeats.slice(
-            safeQrPage * QR_PER_PAGE,
-            safeQrPage * QR_PER_PAGE + QR_PER_PAGE
-          );
-
-          const handleDownloadAllQrPdf = async () => {
-            if (!library || downloadingQrPdf) return;
-            setDownloadingQrPdf(true);
-            playSound('pop');
-            try {
-              await downloadMasterQrPdf(library, { seatLabels: allLabels });
-              playSound('success');
-            } finally {
-              setDownloadingQrPdf(false);
-            }
-          };
-
-          return (
-            <div className="flex-1 min-h-0 flex flex-col justify-between gap-2.5">
-              {/* Top QR Management Bar with In-Page Switcher */}
-              <div className="bg-white p-2.5 sm:p-3.5 duo-card flex flex-col gap-2 shrink-0">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchSection('overview')}
-                      className="px-2.5 py-1.5 rounded-xl text-xs font-black duo-btn-white flex items-center gap-1 cursor-pointer shrink-0 min-h-[36px]"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                      <span>Home</span>
-                    </button>
-                    <div className="min-w-0">
-                      <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate flex items-center gap-1.5">
-                        <QrCode className="w-4 h-4 text-[#1cb0f6] shrink-0" />
-                        <span>Seat QR Codes ({allLabels.length} Desks)</span>
-                      </h2>
-                      <p className="text-[10px] font-semibold text-slate-500 truncate">
-                        Center-numbered Level-H QR badges · Mobile &amp; App Scannable.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenOwnerMasterQrModal()}
-                      className="px-2.5 py-1.5 rounded-xl text-[11px] font-black duo-btn-green flex items-center gap-1 cursor-pointer min-h-[36px]"
-                      title="Generate & Download Owner Master QR"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      <span>Owner Master QR</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSeatCapacityInput(library?.total_seats || 50);
-                        setShowSeatModal(true);
-                      }}
-                      className="px-2.5 py-1.5 rounded-xl text-[11px] font-black duo-btn-white text-slate-700 flex items-center gap-1 cursor-pointer min-h-[36px]"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Seats ({totalSeats})</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadAllQrPdf()}
-                      disabled={!library || downloadingQrPdf}
-                      className="px-3 py-1.5 rounded-xl text-[11px] font-black duo-btn-blue flex items-center gap-1.5 cursor-pointer min-h-[36px] disabled:opacity-60"
-                    >
-                      {downloadingQrPdf ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Download className="w-3.5 h-3.5" />
-                      )}
-                      <span>{downloadingQrPdf ? 'Building PDF...' : 'Master QR PDF'}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* In-Page Segmented Switcher: Attendance Reports | QR Codes */}
-                <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+        {/* TAB 5: SINGLE LIBRARY QR CODE (Entrance Gate & Study Hall) */}
+        {ownerSection === 'qrcodes' && (
+          <div className="flex-1 min-h-0 flex flex-col gap-3">
+            {/* Top Bar with In-Page Switcher */}
+            <div className="bg-white p-2.5 sm:p-3.5 duo-card flex flex-col gap-2 shrink-0 print:hidden">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"
-                    onClick={() => handleSwitchSection('attendance')}
-                    className="py-1.5 px-2.5 rounded-lg text-xs font-black text-slate-500 hover:text-slate-800 transition-all cursor-pointer flex items-center justify-center gap-1.5 min-h-[34px]"
-                  >
-                    <ClipboardCheck className="w-3.5 h-3.5 text-[#58cc02]" />
-                    <span>Attendance Reports</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchSection('qrcodes')}
-                    className="py-1.5 px-2.5 rounded-lg text-xs font-black bg-white text-[#1899d6] shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5 min-h-[34px]"
-                  >
-                    <QrCode className="w-3.5 h-3.5" />
-                    <span>QR Codes ({totalSeats})</span>
-                  </button>
-                </div>
-
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    placeholder="Filter by seat number (e.g. A-12 or 12)..."
-                    value={qrSearch}
-                    onChange={(e) => {
-                      setQrSearch(e.target.value);
-                      setQrPage(0);
-                    }}
-                    className="w-full pl-8 pr-3 py-1.5 rounded-xl border-2 border-[#e5e5e5] focus:border-[#1cb0f6] focus:outline-hidden text-xs font-bold bg-white"
-                  />
-                </div>
-              </div>
-
-              {/* Seat QR Cards Grid */}
-              <div className="flex-1 min-h-0 bg-white p-2.5 sm:p-3.5 duo-card overflow-y-auto">
-                {visibleQrSeats.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-center p-6">
-                    <QrCode className="w-10 h-10 text-slate-300 mb-2" />
-                    <p className="font-display text-sm font-black text-slate-600">
-                      No matching seat QR found
-                    </p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
-                    {visibleQrSeats.map((seatLabel) => {
-                      const dataUrl = qrDataUrls[seatLabel];
-                      const payload = encodeSeatQrPayload(libraryId, seatLabel);
-                      const badgeNum = formatSeatBadgeNumber(seatLabel);
-                      return (
-                        <button
-                          key={seatLabel}
-                          type="button"
-                          onClick={() => {
-                            if (!dataUrl) return;
-                            playSound('pop');
-                            setPreviewSeatQr({
-                              seatLabel,
-                              dataUrl,
-                              payload,
-                            });
-                          }}
-                          className="p-2.5 rounded-2xl border-2 border-[#e5e5e5] hover:border-[#1cb0f6] bg-slate-50/60 hover:bg-sky-50/50 transition-all flex flex-col items-center text-center gap-1.5 cursor-pointer"
-                        >
-                          <div className="w-full flex items-center justify-between text-[11px] font-black text-[#3c3c3c]">
-                            <span>SEAT {seatLabel}</span>
-                            <span className="px-1.5 py-0.5 rounded-md bg-slate-900 text-white text-[9px] font-black tabular-nums">
-                              #{badgeNum}
-                            </span>
-                          </div>
-                          <div className="w-24 h-24 rounded-xl bg-white border border-slate-200 flex items-center justify-center overflow-hidden p-1">
-                            {dataUrl ? (
-                              <img
-                                src={dataUrl}
-                                alt={`Seat ${seatLabel} QR`}
-                                className="w-full h-full object-contain"
-                              />
-                            ) : (
-                              <Loader2 className="w-5 h-5 animate-spin text-slate-300" />
-                            )}
-                          </div>
-                          <div className="w-full flex flex-col items-center leading-tight">
-                            <span className="text-[10px] font-extrabold text-slate-700 truncate max-w-full">
-                              {library?.name || 'Ekā Library'}
-                            </span>
-                            <span className="text-[9px] font-bold text-[#1899d6]">
-                              Scan to Check-In / Out
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* QR Pagination Bar */}
-              {totalQrPages > 1 && (
-                <div className="flex items-center justify-between px-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setQrPage((p) => Math.max(0, p - 1))}
-                    disabled={safeQrPage === 0}
-                    className="px-3 py-1.5 rounded-xl text-xs font-black duo-btn-white disabled:opacity-40 cursor-pointer flex items-center gap-1 min-h-[36px]"
+                    onClick={() => handleSwitchSection('overview')}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-black duo-btn-white flex items-center gap-1 cursor-pointer shrink-0 min-h-[36px]"
                   >
                     <ChevronLeft className="w-4 h-4" />
-                    <span>Prev</span>
+                    <span>Home</span>
                   </button>
-                  <span className="text-xs font-black text-slate-500 tabular-nums">
-                    Page {safeQrPage + 1} / {totalQrPages} ({filteredQrSeats.length} seats)
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setQrPage((p) => Math.min(totalQrPages - 1, p + 1))}
-                    disabled={safeQrPage >= totalQrPages - 1}
-                    className="px-3 py-1.5 rounded-xl text-xs font-black duo-btn-white disabled:opacity-40 cursor-pointer flex items-center gap-1 min-h-[36px]"
-                  >
-                    <span>Next</span>
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm sm:text-base font-black text-[#3c3c3c] truncate flex items-center gap-1.5">
+                      <QrCode className="w-4 h-4 text-[#1cb0f6] shrink-0" />
+                      <span>Single Library QR</span>
+                    </h2>
+                    <p className="text-[10px] font-semibold text-slate-500 truncate">
+                      One printable QR for Entrance Gate &amp; Study Hall · PIN Check-In / Out.
+                    </p>
+                  </div>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => void handleOpenOwnerMasterQrModal()}
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-black duo-btn-green flex items-center gap-1 cursor-pointer min-h-[36px] shrink-0"
+                  title="Generate & Download Owner Master QR"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Owner Login QR</span>
+                  <span className="sm:hidden">Owner QR</span>
+                </button>
+              </div>
+
+              {/* In-Page Segmented Switcher: Attendance Reports | Library QR */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSection('attendance')}
+                  className="py-1.5 px-2.5 rounded-lg text-xs font-black text-slate-500 hover:text-slate-800 transition-all cursor-pointer flex items-center justify-center gap-1.5 min-h-[34px]"
+                >
+                  <ClipboardCheck className="w-3.5 h-3.5 text-[#58cc02]" />
+                  <span>Attendance Reports</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSection('qrcodes')}
+                  className="py-1.5 px-2.5 rounded-lg text-xs font-black bg-white text-[#1899d6] shadow-xs transition-all cursor-pointer flex items-center justify-center gap-1.5 min-h-[34px]"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>Library QR</span>
+                </button>
+              </div>
             </div>
-          );
-        })()}
+
+            {library ? (
+              <LibraryQrCard
+                library={library}
+                ownerCode={ownerCode}
+                onLibrarySettingsUpdated={(updated) => {
+                  setLibrary((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          slug: updated.slug,
+                          attendance_code: updated.attendanceCode,
+                          geofence_radius_m: updated.geofenceRadiusM,
+                        }
+                      : prev
+                  );
+                }}
+              />
+            ) : (
+              <div className="flex-1 bg-white duo-card flex items-center justify-center p-6 text-xs font-bold text-slate-500">
+                Loading library QR settings...
+              </div>
+            )}
+          </div>
+        )}
 
         {/* TAB 6: ATTENDANCE & REPORTS SECTION (Structured 7-Column Data Table) */}
         {ownerSection === 'attendance' && (() => {
@@ -4303,7 +4133,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                     className="py-1.5 px-2.5 rounded-lg text-xs font-black text-slate-500 hover:text-slate-800 transition-all cursor-pointer flex items-center justify-center gap-1.5 min-h-[34px]"
                   >
                     <QrCode className="w-3.5 h-3.5 text-[#1cb0f6]" />
-                    <span>QR Codes ({totalSeats})</span>
+                    <span>Library QR</span>
                   </button>
                 </div>
 

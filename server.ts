@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import dns from 'node:dns';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import QRCode from 'qrcode';
 import { buildCanonicalSeatLabels, buildMasterQrPdfDocument } from './src/lib/masterQrPdfBuilder.ts';
 import {
   encodeSeatQrPayload,
@@ -14,7 +16,22 @@ import {
   generateSeatQrSvg,
   normalizeSeatLabel,
 } from './src/lib/seatQrGenerator.ts';
-import { validateStudentShiftTiming } from './src/lib/shiftTiming.ts';
+import { getIstDateTimeParts, validateStudentShiftTiming } from './src/lib/shiftTiming.ts';
+import {
+  ATTEND_COOLDOWN_SECONDS,
+  DEFAULT_GEOFENCE_RADIUS_M,
+  MAX_GEOFENCE_RADIUS_M,
+  MIN_GEOFENCE_RADIUS_M,
+  buildSingleLibraryAttendUrl,
+  formatIstTimeLabel,
+  getPhoneLast4,
+  getRemainingCooldownSeconds,
+  haversineDistanceMeters,
+  isValidCoordinatePair,
+  matchesStudentIdentifier,
+  sanitizeLibraryLookupKey,
+  slugifyLibraryName,
+} from './src/lib/attendanceHelpers.ts';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -397,8 +414,15 @@ async function startServer() {
 
   app.get('/api/attendance/library/:libraryId', (req: Request, res: Response) => {
     const libraryId = (req.params.libraryId || '').trim();
+    const dateFilter = String(req.query.date || '').trim();
     const records = serverStore.attendance
-      .filter((r) => r.library_id === libraryId)
+      .filter((r) => {
+        if (r.library_id !== libraryId) return false;
+        if (dateFilter && /^\d{4}-\d{2}-\d{2}$/.test(dateFilter) && r.date !== dateFilter) {
+          return false;
+        }
+        return true;
+      })
       .sort((a, b) => {
         const ta = new Date(a.check_in_time || a.created_at || a.date).getTime();
         const tb = new Date(b.check_in_time || b.created_at || b.date).getTime();
@@ -1018,6 +1042,834 @@ async function startServer() {
   app.post('/api/qr/master-pdf', (req: Request, res: Response) => {
     const libId = String(req.body?.libraryId || req.body?.library?.id || '');
     void handleMasterQrPdfRequest(req, res, libId);
+  });
+
+  // =========================================================================
+  // Single Library QR Attendance Portal (/attend) — Low-Egress & Guardrailed
+  // =========================================================================
+  const ATTEND_LIB_PUBLIC_COLUMNS =
+    'id, name, location, slug, attendance_code, attendance_passcode_hash, latitude, longitude, geofence_radius_m, subscription_status, subscription_expiry';
+  const ATTEND_LIB_SAFE_FALLBACK_COLUMNS =
+    'id, name, location, subscription_status, subscription_expiry';
+  const ATTEND_STUDENT_COLUMNS =
+    'id, library_id, name, phone, seat_number, shift, subscription_start, subscription_end, is_active, student_pin, notes';
+  const ATTEND_LOG_COLUMNS =
+    'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
+
+  const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+  const RATE_LIMIT_MAX_FAILURES = 8;
+  const attendFailureBuckets = new Map<string, number[]>();
+
+  function getClientIpKey(req: Request): string {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    return (forwarded || req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+  }
+
+  function pruneAndCheckRateLimit(bucketKey: string): { limited: boolean; retryAfterSeconds: number } {
+    const now = Date.now();
+    const recent = (attendFailureBuckets.get(bucketKey) || []).filter(
+      (ts) => now - ts < RATE_LIMIT_WINDOW_MS
+    );
+    if (recent.length === 0) {
+      attendFailureBuckets.delete(bucketKey);
+      return { limited: false, retryAfterSeconds: 0 };
+    }
+    attendFailureBuckets.set(bucketKey, recent);
+    if (recent.length >= RATE_LIMIT_MAX_FAILURES) {
+      const oldest = recent[0];
+      const retryAfterSeconds = Math.max(1, Math.ceil((RATE_LIMIT_WINDOW_MS - (now - oldest)) / 1000));
+      return { limited: true, retryAfterSeconds };
+    }
+    return { limited: false, retryAfterSeconds: 0 };
+  }
+
+  function recordAttendFailure(bucketKey: string): void {
+    const now = Date.now();
+    const recent = (attendFailureBuckets.get(bucketKey) || []).filter(
+      (ts) => now - ts < RATE_LIMIT_WINDOW_MS
+    );
+    recent.push(now);
+    attendFailureBuckets.set(bucketKey, recent);
+    if (attendFailureBuckets.size > 5000) {
+      for (const [key, list] of attendFailureBuckets.entries()) {
+        if (list.every((ts) => now - ts >= RATE_LIMIT_WINDOW_MS)) {
+          attendFailureBuckets.delete(key);
+        }
+      }
+    }
+  }
+
+  function clearAttendFailures(bucketKey: string): void {
+    attendFailureBuckets.delete(bucketKey);
+  }
+
+  function hashAttendancePasscode(plain: string): string {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+    return `scrypt$${salt}$${derived}`;
+  }
+
+  function verifyAttendancePasscode(plain: string, storedHash: string | null | undefined): boolean {
+    if (!storedHash) return true;
+    const parts = String(storedHash).split('$');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const [, salt, hexDigest] = parts;
+    if (!salt || !hexDigest) return false;
+    try {
+      const expected = Buffer.from(hexDigest, 'hex');
+      const actual = crypto.scryptSync(plain, salt, expected.length);
+      if (expected.length !== actual.length) return false;
+      return crypto.timingSafeEqual(expected, actual);
+    } catch {
+      return false;
+    }
+  }
+
+  function timingSafeStringEqual(a: string, b: string): boolean {
+    const bufA = Buffer.from(String(a || ''), 'utf8');
+    const bufB = Buffer.from(String(b || ''), 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  function isExitedStudentRow(stu: any): boolean {
+    if (!stu) return true;
+    if (stu.is_active === false) return true;
+    return /\[EXITED(?::[^\]]*)?\]/i.test(String(stu.notes || ''));
+  }
+
+  function toPublicLibraryInfo(lib: any, baseOrigin: string) {
+    const hasCoords = isValidCoordinatePair(
+      typeof lib.latitude === 'number' ? lib.latitude : null,
+      typeof lib.longitude === 'number' ? lib.longitude : null
+    );
+    const radius =
+      typeof lib.geofence_radius_m === 'number' && Number.isFinite(lib.geofence_radius_m)
+        ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(lib.geofence_radius_m)))
+        : null;
+    const key = sanitizeLibraryLookupKey(lib.slug || lib.id);
+    return {
+      id: String(lib.id),
+      name: String(lib.name || 'Ekā Library'),
+      location: String(lib.location || ''),
+      slug: lib.slug ? String(lib.slug) : null,
+      attendanceCode: lib.attendance_code ? String(lib.attendance_code) : null,
+      hasLibraryPasscode: Boolean(lib.attendance_passcode_hash),
+      hasGeofence: hasCoords && Boolean(radius),
+      geofenceRadiusM: hasCoords && radius ? radius : null,
+      attendUrl: buildSingleLibraryAttendUrl(baseOrigin, key),
+    };
+  }
+
+  async function resolveLibraryBySlugOrId(req: Request, rawLib: string): Promise<any | null> {
+    const key = sanitizeLibraryLookupKey(rawLib);
+    if (!key) return null;
+    const keyLower = key.toLowerCase();
+
+    const sb = getServerSupabaseClient(req);
+    if (sb) {
+      try {
+        // Attempt parameterized lookup with new columns first
+        const byId = await sb
+          .from('libraries')
+          .select(ATTEND_LIB_PUBLIC_COLUMNS)
+          .eq('id', key)
+          .maybeSingle();
+        if (!byId.error && byId.data) return byId.data;
+
+        if (!byId.error) {
+          const bySlug = await sb
+            .from('libraries')
+            .select(ATTEND_LIB_PUBLIC_COLUMNS)
+            .ilike('slug', key)
+            .maybeSingle();
+          if (!bySlug.error && bySlug.data) return bySlug.data;
+
+          const byCode = await sb
+            .from('libraries')
+            .select(ATTEND_LIB_PUBLIC_COLUMNS)
+            .ilike('attendance_code', key)
+            .maybeSingle();
+          if (!byCode.error && byCode.data) return byCode.data;
+        } else {
+          // Schema not migrated yet — fall back to safe existing columns
+          const fallback = await sb
+            .from('libraries')
+            .select(ATTEND_LIB_SAFE_FALLBACK_COLUMNS)
+            .eq('id', key)
+            .maybeSingle();
+          if (!fallback.error && fallback.data) return fallback.data;
+        }
+      } catch {
+        // Fall back to central store below
+      }
+    }
+
+    return (
+      serverStore.libraries.find((l) => {
+        if (!l) return false;
+        if (String(l.id || '').toLowerCase() === keyLower) return true;
+        if (l.slug && String(l.slug).toLowerCase() === keyLower) return true;
+        if (l.attendance_code && String(l.attendance_code).toLowerCase() === keyLower) return true;
+        return false;
+      }) || null
+    );
+  }
+
+  async function findStudentAndTodayLogs(
+    req: Request,
+    libraryId: string,
+    identifier: string,
+    pin: string,
+    todayIst: string
+  ): Promise<{
+    student: any | null;
+    matchError?: string;
+    todayLogs: ServerAttendanceRecord[];
+  }> {
+    let libStudents: any[] = [];
+    let todayLogs: ServerAttendanceRecord[] = [];
+    const sb = getServerSupabaseClient(req);
+
+    if (sb) {
+      try {
+        const stuRes = await sb
+          .from('students')
+          .select(ATTEND_STUDENT_COLUMNS)
+          .eq('library_id', libraryId);
+        if (!stuRes.error && Array.isArray(stuRes.data)) {
+          libStudents = stuRes.data;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (libStudents.length === 0) {
+      libStudents = serverStore.students.filter((s) => s.library_id === libraryId);
+    }
+
+    const activeCandidates = libStudents.filter(
+      (s) => !isExitedStudentRow(s) && matchesStudentIdentifier(s, identifier)
+    );
+
+    if (activeCandidates.length === 0) {
+      // Allow matching strictly by unique 4-digit PIN when identifier matches nothing? No, require both for anti-proxy security.
+      return {
+        student: null,
+        matchError: 'No active student matched that code, roll no., seat, or phone digits.',
+        todayLogs: [],
+      };
+    }
+
+    // Verify 4-digit PIN with timing-safe equality against candidate records
+    let matchedStudent: any | null = null;
+    for (const candidate of activeCandidates) {
+      let storedPin = String(candidate.student_pin || '').trim();
+      if (!storedPin) {
+        const loginRow = serverStore.logins.find(
+          (l) => l.role === 'student' && l.reference_id === candidate.id && l.is_active !== false
+        );
+        storedPin = String(loginRow?.student_pin || loginRow?.code || '').trim();
+      }
+      if (!storedPin && sb) {
+        try {
+          const { data } = await sb
+            .from('all_logins')
+            .select('code, student_pin')
+            .eq('role', 'student')
+            .eq('reference_id', candidate.id)
+            .eq('is_active', true)
+            .maybeSingle();
+          storedPin = String(data?.student_pin || data?.code || '').trim();
+        } catch {
+          // Ignore
+        }
+      }
+      if (storedPin && timingSafeStringEqual(storedPin, pin)) {
+        matchedStudent = candidate;
+        break;
+      }
+    }
+
+    if (!matchedStudent) {
+      return {
+        student: null,
+        matchError: 'Incorrect 4-digit Passcode (PIN). Please try again.',
+        todayLogs: [],
+      };
+    }
+
+    // Low-egress query: explicit columns, filtered by library_id + student_id + IST today
+    if (sb) {
+      try {
+        const logRes = await sb
+          .from('attendance_logs')
+          .select(ATTEND_LOG_COLUMNS)
+          .eq('library_id', libraryId)
+          .eq('student_id', matchedStudent.id)
+          .eq('date', todayIst);
+        if (!logRes.error && Array.isArray(logRes.data)) {
+          todayLogs = logRes.data as ServerAttendanceRecord[];
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    const storeLogs = serverStore.attendance.filter(
+      (r) =>
+        r.library_id === libraryId &&
+        r.student_id === matchedStudent.id &&
+        r.date === todayIst
+    );
+    const mergedMap = new Map<string, ServerAttendanceRecord>();
+    for (const r of [...todayLogs, ...storeLogs]) {
+      if (!r?.id) continue;
+      const existing = mergedMap.get(r.id);
+      if (!existing) {
+        mergedMap.set(r.id, r);
+      } else {
+        // Prefer record with check_out_time or newer check_in_time
+        if (r.check_out_time && !existing.check_out_time) {
+          mergedMap.set(r.id, r);
+        }
+      }
+    }
+    todayLogs = Array.from(mergedMap.values()).filter((r) => r.status !== 'absent');
+    todayLogs.sort((a, b) => {
+      const ta = new Date(a.check_out_time || a.check_in_time || a.created_at || 0).getTime();
+      const tb = new Date(b.check_out_time || b.check_in_time || b.created_at || 0).getTime();
+      return tb - ta;
+    });
+
+    return { student: matchedStudent, todayLogs };
+  }
+
+  function buildPreviewFromLogs(student: any, todayLogs: ServerAttendanceRecord[], todayIst: string) {
+    const openSession =
+      todayLogs.find((r) => r.status === 'checked_in' && !r.check_out_time) || null;
+    const latestLog = todayLogs[0] || null;
+    const lastActionTime = latestLog
+      ? latestLog.check_out_time || latestLog.check_in_time || latestLog.created_at || null
+      : null;
+    const cooldownSeconds = getRemainingCooldownSeconds(lastActionTime, Date.now(), ATTEND_COOLDOWN_SECONDS);
+    const subEnd = String(student.subscription_end || '').trim();
+    const subscriptionExpired = Boolean(subEnd && subEnd < todayIst);
+
+    return {
+      openSession,
+      preview: {
+        studentId: String(student.id),
+        name: String(student.name || 'Student'),
+        seatNumber: String(student.seat_number || ''),
+        shift: String(student.shift || 'Standard'),
+        phoneLast4: getPhoneLast4(student.phone),
+        isCheckedInToday: Boolean(openSession),
+        checkInTime: openSession?.check_in_time || null,
+        checkInLabel: formatIstTimeLabel(openSession?.check_in_time || null),
+        lastActionTime,
+        nextAction: (openSession ? 'check_out' : 'check_in') as 'check_in' | 'check_out',
+        cooldownSeconds,
+        subscriptionExpired,
+        subscriptionEnd: subEnd,
+      },
+    };
+  }
+
+  app.get('/api/attend/library', async (req: Request, res: Response) => {
+    try {
+      const rawLib = String(req.query.lib || req.query.libraryId || '').trim();
+      if (!rawLib) {
+        res.status(400).json({ error: 'Library link is missing the lib parameter.' });
+        return;
+      }
+      const library = await resolveLibraryBySlugOrId(req, rawLib);
+      if (!library) {
+        res.status(404).json({ error: 'Library not found for this QR code.' });
+        return;
+      }
+      const baseOrigin = resolveRequestBaseOrigin(
+        req,
+        typeof req.query.origin === 'string' ? req.query.origin : undefined
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ library: toPublicLibraryInfo(library, baseOrigin) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to load library details.' });
+    }
+  });
+
+  app.post('/api/attend/lookup', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawLib = String(body.lib || body.libraryId || '').trim();
+    const identifier = String(body.identifier || '').trim().slice(0, 64);
+    const pin = String(body.pin || '').trim();
+    const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
+
+    if (!rawLib || !identifier || !isValidStudentPin(pin)) {
+      res.status(400).json({
+        error: 'Enter your Student Code / Roll No. (or last 4 phone digits) and valid 4-digit PIN.',
+      });
+      return;
+    }
+
+    const rateKey = `${getClientIpKey(req)}::${sanitizeLibraryLookupKey(rawLib).toLowerCase()}`;
+    const rate = pruneAndCheckRateLimit(rateKey);
+    if (rate.limited) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rate.retryAfterSeconds,
+        error: `Too many failed attempts. Please wait ${rate.retryAfterSeconds}s and try again.`,
+      });
+      return;
+    }
+
+    try {
+      const library = await resolveLibraryBySlugOrId(req, rawLib);
+      if (!library) {
+        res.status(404).json({ error: 'Library not found for this QR link.' });
+        return;
+      }
+
+      if (
+        library.attendance_passcode_hash &&
+        !verifyAttendancePasscode(libraryPasscode, library.attendance_passcode_hash)
+      ) {
+        recordAttendFailure(rateKey);
+        res.status(403).json({
+          code: 'INVALID_LIBRARY_PASSCODE',
+          error: 'Invalid Library Attendance Passcode. Check the board at the entrance.',
+        });
+        return;
+      }
+
+      const todayIst = getIstDateTimeParts(new Date()).dateKey;
+      const { student, matchError, todayLogs } = await findStudentAndTodayLogs(
+        req,
+        library.id,
+        identifier,
+        pin,
+        todayIst
+      );
+
+      if (!student) {
+        recordAttendFailure(rateKey);
+        res.status(401).json({
+          code: 'INVALID_CREDENTIALS',
+          error: matchError || 'Invalid student details or 4-digit PIN.',
+        });
+        return;
+      }
+
+      clearAttendFailures(rateKey);
+      const { preview } = buildPreviewFromLogs(student, todayLogs, todayIst);
+      const baseOrigin = resolveRequestBaseOrigin(req);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        library: toPublicLibraryInfo(library, baseOrigin),
+        student: preview,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to verify student status.' });
+    }
+  });
+
+  app.post('/api/attend/check', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawLib = String(body.lib || body.libraryId || '').trim();
+    const identifier = String(body.identifier || '').trim().slice(0, 64);
+    const pin = String(body.pin || '').trim();
+    const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
+    const rawLat = body.lat;
+    const rawLng = body.lng;
+
+    if (!rawLib || !identifier || !isValidStudentPin(pin)) {
+      res.status(400).json({
+        error: 'Enter your Student Code / Roll No. (or last 4 phone digits) and valid 4-digit PIN.',
+      });
+      return;
+    }
+
+    const rateKey = `${getClientIpKey(req)}::${sanitizeLibraryLookupKey(rawLib).toLowerCase()}`;
+    const rate = pruneAndCheckRateLimit(rateKey);
+    if (rate.limited) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        retryAfterSeconds: rate.retryAfterSeconds,
+        error: `Too many failed attempts. Please wait ${rate.retryAfterSeconds}s and try again.`,
+      });
+      return;
+    }
+
+    try {
+      const library = await resolveLibraryBySlugOrId(req, rawLib);
+      if (!library) {
+        res.status(404).json({ error: 'Library not found for this QR link.' });
+        return;
+      }
+
+      if (
+        library.attendance_passcode_hash &&
+        !verifyAttendancePasscode(libraryPasscode, library.attendance_passcode_hash)
+      ) {
+        recordAttendFailure(rateKey);
+        res.status(403).json({
+          code: 'INVALID_LIBRARY_PASSCODE',
+          error: 'Invalid Library Attendance Passcode.',
+        });
+        return;
+      }
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayIst = getIstDateTimeParts(now).dateKey;
+
+      const { student, matchError, todayLogs } = await findStudentAndTodayLogs(
+        req,
+        library.id,
+        identifier,
+        pin,
+        todayIst
+      );
+
+      if (!student) {
+        recordAttendFailure(rateKey);
+        res.status(401).json({
+          code: 'INVALID_CREDENTIALS',
+          error: matchError || 'Invalid student details or 4-digit PIN.',
+        });
+        return;
+      }
+
+      clearAttendFailures(rateKey);
+
+      const { openSession, preview } = buildPreviewFromLogs(student, todayLogs, todayIst);
+
+      if (preview.subscriptionExpired) {
+        res.status(403).json({
+          code: 'SUBSCRIPTION_EXPIRED',
+          error: `Your membership expired on ${preview.subscriptionEnd}. Please renew at the library desk.`,
+        });
+        return;
+      }
+
+      if (preview.cooldownSeconds > 0) {
+        res.status(429).json({
+          code: 'COOLDOWN_ACTIVE',
+          retryAfterSeconds: preview.cooldownSeconds,
+          error: `Please wait ${preview.cooldownSeconds}s before tapping again.`,
+        });
+        return;
+      }
+
+      // Optional library radius check — gracefully falls back if client location is denied/omitted
+      let locationStatus: 'verified' | 'skipped_unavailable' | 'not_configured' = 'not_configured';
+      let distanceMeters: number | null = null;
+      const libHasCoords = isValidCoordinatePair(
+        typeof library.latitude === 'number' ? library.latitude : null,
+        typeof library.longitude === 'number' ? library.longitude : null
+      );
+      const radiusM =
+        typeof library.geofence_radius_m === 'number' && Number.isFinite(library.geofence_radius_m)
+          ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(library.geofence_radius_m)))
+          : DEFAULT_GEOFENCE_RADIUS_M;
+
+      if (libHasCoords) {
+        if (isValidCoordinatePair(rawLat, rawLng)) {
+          distanceMeters = haversineDistanceMeters(
+            Number(rawLat),
+            Number(rawLng),
+            Number(library.latitude),
+            Number(library.longitude)
+          );
+          if (distanceMeters > radiusM) {
+            res.status(403).json({
+              code: 'OUTSIDE_RADIUS',
+              distanceMeters,
+              allowedRadiusM: radiusM,
+              error: `You appear to be ${distanceMeters}m away from ${library.name}. Move within ${radiusM}m to check in.`,
+            });
+            return;
+          }
+          locationStatus = 'verified';
+        } else {
+          // Graceful fallback when location permission is denied or unavailable
+          locationStatus = 'skipped_unavailable';
+        }
+      }
+
+      const baseOrigin = resolveRequestBaseOrigin(req);
+      const singleQrPayload = buildSingleLibraryAttendUrl(
+        baseOrigin,
+        library.slug || library.id
+      );
+
+      let updatedRecord: ServerAttendanceRecord;
+      let action: 'check_in' | 'check_out';
+
+      if (openSession) {
+        action = 'check_out';
+        const checkInMs = openSession.check_in_time
+          ? new Date(openSession.check_in_time).getTime()
+          : now.getTime();
+        const durationMinutes = Math.max(1, Math.round((now.getTime() - checkInMs) / 60000));
+        updatedRecord = {
+          ...openSession,
+          check_out_time: nowIso,
+          duration_minutes: durationMinutes,
+          status: 'checked_out',
+          qr_payload: openSession.qr_payload || singleQrPayload,
+        };
+      } else {
+        action = 'check_in';
+        updatedRecord = {
+          id: `att_${library.id}_${student.id}_${todayIst}_${Date.now().toString(36)}`,
+          library_id: library.id,
+          student_id: student.id,
+          student_name: String(student.name || 'Student'),
+          seat_number: String(student.seat_number || ''),
+          shift: String(student.shift || 'Standard'),
+          date: todayIst,
+          check_in_time: nowIso,
+          check_out_time: null,
+          duration_minutes: null,
+          status: 'checked_in',
+          qr_payload: singleQrPayload,
+          created_at: nowIso,
+        };
+      }
+
+      // Persist in central serverStore
+      const existingIdx = serverStore.attendance.findIndex((r) => r.id === updatedRecord.id);
+      if (existingIdx >= 0) {
+        serverStore.attendance[existingIdx] = updatedRecord;
+      } else {
+        serverStore.attendance.unshift(updatedRecord);
+      }
+      if (!serverStore.attendanceActivationDates[library.id]) {
+        serverStore.attendanceActivationDates[library.id] = todayIst;
+      }
+      persistServerStore();
+
+      // Persist to Supabase if configured (explicit columns, no SELECT *)
+      const sb = getServerSupabaseClient(req);
+      if (sb) {
+        try {
+          if (action === 'check_out') {
+            await sb
+              .from('attendance_logs')
+              .update({
+                check_out_time: updatedRecord.check_out_time,
+                duration_minutes: updatedRecord.duration_minutes,
+                status: 'checked_out',
+              })
+              .eq('id', updatedRecord.id);
+          } else {
+            await sb.from('attendance_logs').upsert(updatedRecord, { onConflict: 'id' });
+          }
+        } catch {
+          // Store fallback already persisted
+        }
+      }
+
+      broadcastAttendanceEvent({
+        type: 'record_saved',
+        libraryId: library.id,
+        studentId: student.id,
+        recordId: updatedRecord.id,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        action,
+        studentName: updatedRecord.student_name,
+        seatNumber: updatedRecord.seat_number,
+        shift: updatedRecord.shift,
+        date: updatedRecord.date,
+        checkInTime: updatedRecord.check_in_time,
+        checkOutTime: updatedRecord.check_out_time,
+        checkInLabel: formatIstTimeLabel(updatedRecord.check_in_time),
+        checkOutLabel: formatIstTimeLabel(updatedRecord.check_out_time),
+        durationMinutes: updatedRecord.duration_minutes,
+        locationStatus,
+        distanceMeters,
+        cooldownSeconds: ATTEND_COOLDOWN_SECONDS,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to save attendance record.' });
+    }
+  });
+
+  app.patch('/api/library/:libraryId/attendance-settings', async (req: Request, res: Response) => {
+    const libraryId = decodeURIComponent(req.params.libraryId || '').trim();
+    const body = (req.body || {}) as Record<string, unknown>;
+    const authCode = String(body.authCode || body.ownerCode || '').trim();
+
+    if (!libraryId) {
+      res.status(400).json({ error: 'libraryId is required.' });
+      return;
+    }
+
+    const authorized = await verifyAdminOverrideCode(req, libraryId, authCode);
+    if (!authorized) {
+      res.status(403).json({ error: 'Owner or Admin authorization required.' });
+      return;
+    }
+
+    const patch: Record<string, any> = {};
+
+    if (typeof body.slug === 'string') {
+      const cleaned = body.slug.trim() ? slugifyLibraryName(body.slug) : null;
+      patch.slug = cleaned;
+    }
+
+    if (typeof body.attendanceCode === 'string') {
+      const cleanedCode = body.attendanceCode
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9_-]/g, '')
+        .slice(0, 24);
+      patch.attendance_code = cleanedCode || null;
+    }
+
+    if (body.clearPasscode === true) {
+      patch.attendance_passcode_hash = null;
+    } else if (typeof body.attendancePasscode === 'string' && body.attendancePasscode.trim()) {
+      const plain = body.attendancePasscode.trim();
+      if (plain.length < 4 || plain.length > 16) {
+        res.status(400).json({ error: 'Library passcode must be 4–16 characters.' });
+        return;
+      }
+      patch.attendance_passcode_hash = hashAttendancePasscode(plain);
+    }
+
+    if (body.clearLocation === true) {
+      patch.latitude = null;
+      patch.longitude = null;
+      patch.geofence_radius_m = null;
+    } else if (body.latitude !== undefined || body.longitude !== undefined) {
+      const lat = Number(body.latitude);
+      const lng = Number(body.longitude);
+      if (!isValidCoordinatePair(lat, lng)) {
+        res.status(400).json({ error: 'Invalid latitude/longitude coordinates.' });
+        return;
+      }
+      const radiusRaw = Number(body.geofenceRadiusM);
+      const radius = Number.isFinite(radiusRaw)
+        ? Math.min(MAX_GEOFENCE_RADIUS_M, Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(radiusRaw)))
+        : DEFAULT_GEOFENCE_RADIUS_M;
+      patch.latitude = Number(lat.toFixed(6));
+      patch.longitude = Number(lng.toFixed(6));
+      patch.geofence_radius_m = radius;
+    } else if (body.geofenceRadiusM !== undefined) {
+      const radiusRaw = Number(body.geofenceRadiusM);
+      if (Number.isFinite(radiusRaw)) {
+        patch.geofence_radius_m = Math.min(
+          MAX_GEOFENCE_RADIUS_M,
+          Math.max(MIN_GEOFENCE_RADIUS_M, Math.round(radiusRaw))
+        );
+      }
+    }
+
+    // Update local store fallback
+    const localIdx = serverStore.libraries.findIndex((l) => l.id === libraryId);
+    if (localIdx >= 0) {
+      serverStore.libraries[localIdx] = { ...serverStore.libraries[localIdx], ...patch };
+      persistServerStore();
+    }
+
+    let updatedLib = localIdx >= 0 ? serverStore.libraries[localIdx] : null;
+    let dbWarning: string | undefined;
+
+    const sb = getServerSupabaseClient(req);
+    if (sb) {
+      try {
+        const { data, error } = await sb
+          .from('libraries')
+          .update(patch)
+          .eq('id', libraryId)
+          .select(ATTEND_LIB_PUBLIC_COLUMNS)
+          .maybeSingle();
+        if (error) {
+          dbWarning =
+            'Saved locally. Run the latest SQL migration to persist slug, passcode, and radius in Supabase.';
+        } else if (data) {
+          updatedLib = data;
+        }
+      } catch {
+        dbWarning = 'Saved locally. Unable to sync settings to Supabase right now.';
+      }
+    }
+
+    if (!updatedLib) {
+      updatedLib = { id: libraryId, name: 'Library', location: '', ...patch };
+    }
+
+    const baseOrigin = resolveRequestBaseOrigin(req);
+    res.json({
+      ok: true,
+      warning: dbWarning,
+      library: toPublicLibraryInfo(updatedLib, baseOrigin),
+    });
+  });
+
+  app.get('/api/qr/single-library/:libraryId', async (req: Request, res: Response) => {
+    try {
+      const libraryId = decodeURIComponent(req.params.libraryId || '').trim();
+      const lib = await resolveLibraryBySlugOrId(req, libraryId);
+      const baseOrigin = resolveRequestBaseOrigin(
+        req,
+        typeof req.query.origin === 'string' ? req.query.origin : undefined
+      );
+      const key = sanitizeLibraryLookupKey(lib?.slug || lib?.id || libraryId);
+      const attendUrl = buildSingleLibraryAttendUrl(baseOrigin, key);
+      const format = String(req.query.format || 'svg').toLowerCase();
+      const size = Math.min(1024, Math.max(200, Number(req.query.size) || 480));
+
+      if (format === 'json') {
+        const dataUrl = await QRCode.toDataURL(attendUrl, {
+          errorCorrectionLevel: 'H',
+          margin: 2,
+          width: size,
+          color: { dark: '#0f172a', light: '#ffffff' },
+        });
+        res.json({
+          libraryId: lib?.id || libraryId,
+          slug: lib?.slug || null,
+          attendUrl,
+          dataUrl,
+        });
+        return;
+      }
+
+      if (format === 'png') {
+        const pngBuffer = await QRCode.toBuffer(attendUrl, {
+          type: 'png',
+          errorCorrectionLevel: 'H',
+          margin: 2,
+          width: size,
+          color: { dark: '#0f172a', light: '#ffffff' },
+        });
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.send(pngBuffer);
+        return;
+      }
+
+      const svg = await QRCode.toString(attendUrl, {
+        type: 'svg',
+        errorCorrectionLevel: 'H',
+        margin: 2,
+        width: size,
+        color: { dark: '#0f172a', light: '#ffffff' },
+      });
+      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.send(svg);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to generate library QR code.' });
+    }
   });
 
   // =========================================================================

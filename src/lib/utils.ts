@@ -298,7 +298,7 @@ export function generateWhatsAppWelcomeUrl(
   const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
   const cleanLoginUrl = (loginUrl || '').trim();
   const cleanOrigin = cleanLoginUrl.replace(/\/+$/, '');
-  const scannerUrl = cleanOrigin ? `${cleanOrigin}/scanner` : '';
+  const attendUrl = cleanOrigin ? `${cleanOrigin}/attend` : '';
 
   const lines: string[] = [
     `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 📚`,
@@ -312,21 +312,21 @@ export function generateWhatsAppWelcomeUrl(
     cleanLoginUrl,
   ];
 
-  if (scannerUrl) {
+  if (attendUrl) {
     lines.push(
       '',
-      '📱 *Official QR Attendance Scanner Portal:*',
-      scannerUrl,
-      '*(Tip: Scan your desk QR sticker using any phone camera, Google Lens, or the Ekā scanner portal above)*'
+      '📱 *Attendance Check-In / Check-Out:*',
+      attendUrl,
+      '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera)*'
     );
   }
 
   lines.push(
     '',
     '*Daily Check-In / Check-Out Instructions:*',
-    '1. Open the official QR scanner portal link above when you arrive at your desk.',
-    '2. Scan your desk QR sticker and enter your 4-digit PIN to Check In.',
-    '3. Scan your desk QR sticker again when leaving to record Check-Out.',
+    '1. Scan the single Library QR at the Entrance Gate or Study Hall.',
+    '2. Enter your Seat / Code (or last 4 phone digits) + 4-digit PIN.',
+    '3. Tap Check In when arriving and Check Out when leaving.',
     '',
     `- *${cleanLib}*`
   );
@@ -381,7 +381,7 @@ export function buildStudentJoiningMessage(
   const cleanLib = (libraryName || 'Vidya Library').replace(/\*/g, '').trim();
   const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
   const cleanPin = (accessCode || '').trim();
-  const scannerUrl = 'https://library1728.vercel.app/scanner';
+  const attendUrl = 'https://ekalibrary.xyz/attend';
 
   const lines: string[] = [
     `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 🎉📚`,
@@ -394,9 +394,9 @@ export function buildStudentJoiningMessage(
       ? [`🔑 *Your Passcode (PIN):* *${cleanPin}*`]
       : []),
     '',
-    '📱 *Official QR Attendance Scanner Portal:*',
-    scannerUrl,
-    '*(Tip: Scan your desk QR sticker using any phone camera, Google Lens, or the Ekā scanner portal above)*',
+    '📱 *Attendance Check-In / Check-Out:*',
+    attendUrl,
+    '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera, then enter your Seat / last 4 phone digits + 4-digit PIN)*',
     '',
     `- *${cleanLib}*`,
   ];

@@ -24,7 +24,59 @@ export interface Library {
   contact_phone: string;
   subscription_status: 'active' | 'inactive' | 'expiring_soon' | 'expired' | string;
   subscription_expiry: string; // YYYY-MM-DD
+  slug?: string | null;
+  attendance_code?: string | null;
+  /** Server-side scrypt hash only; never returned to public /attend clients */
+  attendance_passcode_hash?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  geofence_radius_m?: number | null;
   created_at?: string;
+}
+
+export interface PublicAttendLibraryInfo {
+  id: string;
+  name: string;
+  location: string;
+  slug: string | null;
+  attendanceCode: string | null;
+  hasLibraryPasscode: boolean;
+  hasGeofence: boolean;
+  geofenceRadiusM: number | null;
+  attendUrl: string;
+}
+
+export interface AttendStudentPreview {
+  studentId: string;
+  name: string;
+  seatNumber: string;
+  shift: string;
+  phoneLast4: string;
+  isCheckedInToday: boolean;
+  checkInTime: string | null;
+  checkInLabel: string | null;
+  lastActionTime: string | null;
+  nextAction: 'check_in' | 'check_out';
+  cooldownSeconds: number;
+  subscriptionExpired: boolean;
+  subscriptionEnd: string;
+}
+
+export interface AttendCheckResponse {
+  ok: boolean;
+  action: 'check_in' | 'check_out';
+  studentName: string;
+  seatNumber: string;
+  shift: string;
+  date: string;
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  checkInLabel: string | null;
+  checkOutLabel: string | null;
+  durationMinutes: number | null;
+  locationStatus: 'verified' | 'skipped_unavailable' | 'not_configured';
+  distanceMeters: number | null;
+  cooldownSeconds: number;
 }
 
 export interface Student {

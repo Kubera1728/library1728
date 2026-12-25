@@ -408,6 +408,12 @@ CREATE TABLE IF NOT EXISTS public.libraries (
   contact_phone TEXT NOT NULL,
   subscription_status TEXT DEFAULT 'active' NOT NULL,
   subscription_expiry DATE NOT NULL,
+  slug TEXT,
+  attendance_code TEXT,
+  attendance_passcode_hash TEXT,
+  latitude DOUBLE PRECISION,
+  longitude DOUBLE PRECISION,
+  geofence_radius_m INTEGER,
   created_at TIMESTAMPTZ DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
@@ -537,6 +543,9 @@ CREATE POLICY "Allow public all access on attendance_logs"
   WITH CHECK (true);
 
 CREATE INDEX IF NOT EXISTS idx_attendance_library_date ON public.attendance_logs(library_id, date);
+CREATE INDEX IF NOT EXISTS idx_attendance_logs_open_session
+  ON public.attendance_logs (library_id, student_id, date)
+  WHERE check_out_time IS NULL AND status = 'checked_in';
 CREATE INDEX IF NOT EXISTS idx_attendance_student ON public.attendance_logs(student_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_unique_student_date_shift
   ON public.attendance_logs (student_id, date, lower(trim(shift)))
@@ -2492,26 +2501,41 @@ export const dataService = {
     }
   },
 
-  // QR Desk Attendance Logs (Central Server + Supabase + Real-Time Sync)
-  async getAttendanceByLibrary(libraryId: string): Promise<AttendanceRecord[]> {
+  // QR Desk / Single-Library Attendance Logs (Central Server + Supabase + Low-Egress Explicit Columns)
+  async getAttendanceByLibrary(
+    libraryId: string,
+    options?: { date?: string }
+  ): Promise<AttendanceRecord[]> {
+    const ATTENDANCE_COLUMNS =
+      'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
+    const dateFilter = (options?.date || '').trim();
+    const hasDateFilter = /^\d{4}-\d{2}-\d{2}$/.test(dateFilter);
+
     const db = getLocalDatabase();
-    const localRecords = (Array.isArray(db.attendance) ? db.attendance : []).filter(
-      (r) => r.library_id === libraryId
-    );
+    const localRecords = (Array.isArray(db.attendance) ? db.attendance : []).filter((r) => {
+      if (r.library_id !== libraryId) return false;
+      if (hasDateFilter && r.date !== dateFilter) return false;
+      return true;
+    });
+
+    const serverUrl = hasDateFilter
+      ? `/api/attendance/library/${encodeURIComponent(libraryId)}?date=${encodeURIComponent(dateFilter)}`
+      : `/api/attendance/library/${encodeURIComponent(libraryId)}`;
 
     const [serverRes, supabaseRecords] = await Promise.all([
-      apiGetJson<{ records: AttendanceRecord[]; activationDate?: string | null }>(
-        `/api/attendance/library/${encodeURIComponent(libraryId)}`
-      ),
+      apiGetJson<{ records: AttendanceRecord[]; activationDate?: string | null }>(serverUrl),
       (async (): Promise<AttendanceRecord[] | null> => {
         const client = getSupabaseClient();
         if (!client || attendanceLogsTableMissing) return null;
         try {
-          const { data, error } = await client
+          let query = client
             .from('attendance_logs')
-            .select('*')
-            .eq('library_id', libraryId)
-            .order('check_in_time', { ascending: false });
+            .select(ATTENDANCE_COLUMNS)
+            .eq('library_id', libraryId);
+          if (hasDateFilter) {
+            query = query.eq('date', dateFilter);
+          }
+          const { data, error } = await query.order('check_in_time', { ascending: false });
           if (error) {
             if (isMissingRelationError(error)) {
               attendanceLogsTableMissing = true;
@@ -2543,15 +2567,19 @@ export const dataService = {
       mergeAttendanceRecordLists(serverRecords, localRecords)
     );
 
-    const otherRecords = (Array.isArray(db.attendance) ? db.attendance : []).filter(
-      (r) => r.library_id !== libraryId
-    );
+    const otherRecords = (Array.isArray(db.attendance) ? db.attendance : []).filter((r) => {
+      if (r.library_id !== libraryId) return true;
+      if (hasDateFilter && r.date !== dateFilter) return true;
+      return false;
+    });
     db.attendance = [...merged, ...otherRecords];
     saveLocalDatabase(db);
     return merged;
   },
 
   async getAttendanceByStudent(studentId: string): Promise<AttendanceRecord[]> {
+    const ATTENDANCE_COLUMNS =
+      'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
     const db = getLocalDatabase();
     const localRecords = (Array.isArray(db.attendance) ? db.attendance : []).filter(
       (r) => r.student_id === studentId && r.status !== 'absent'
@@ -2567,7 +2595,7 @@ export const dataService = {
         try {
           const { data, error } = await client
             .from('attendance_logs')
-            .select('*')
+            .select(ATTENDANCE_COLUMNS)
             .eq('student_id', studentId)
             .order('check_in_time', { ascending: false });
           if (error) {

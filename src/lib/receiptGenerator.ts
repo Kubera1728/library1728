@@ -844,7 +844,10 @@ export function buildReceiptLinkWhatsAppMessage(
   const libName = (data.libraryName || 'Vidya Library').replace(/\*/g, '').trim();
   const pin = (data.studentPin || '').replace(/\*/g, '').trim();
   const cleanReceiptUrl = (receiptPublicUrl || '').trim();
-  const scannerUrl = `${getPublicAppOrigin()}/scanner`;
+  const cleanLibId = (data.libraryId || '').trim();
+  const attendUrl = cleanLibId
+    ? `${getPublicAppOrigin()}/attend?lib=${encodeURIComponent(cleanLibId)}`
+    : `${getPublicAppOrigin()}/attend`;
 
   const lines: string[] = [
     `Hello *${studentName}*, your library seat (*${seatDisplay}*) receipt is ready!`,
@@ -859,9 +862,9 @@ export function buildReceiptLinkWhatsAppMessage(
 
   lines.push(
     '',
-    '📱 *Official QR Attendance Scanner Portal:*',
-    scannerUrl,
-    '*(Tip: Scan your desk QR sticker using any phone camera, Google Lens, or the Ekā scanner portal above)*',
+    '📱 *Daily Attendance Portal (Check-In / Check-Out):*',
+    attendUrl,
+    '*(Scan the Library QR at the Entrance Gate or Study Hall, enter your Seat / last 4 phone digits + 4-digit PIN)*',
     '',
     `- *${libName}*`
   );

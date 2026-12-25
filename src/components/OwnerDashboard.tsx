@@ -550,7 +550,8 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
         monthKey: options?.monthKey,
         overrides: {
           ...(baseOverrides || {}),
-          ...(resolvedPin ? { studentPin: resolvedPin } : {}),
+          venueType: isGym ? 'gym' : 'library',
+          ...(!isGym && resolvedPin ? { studentPin: resolvedPin } : {}),
         },
       });
       return buildInstantReceiptShareUrl(receiptData).waUrl;

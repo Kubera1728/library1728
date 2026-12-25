@@ -5,7 +5,7 @@
 
 import { jsPDF } from 'jspdf';
 import { toBlob, toPng } from 'html-to-image';
-import { FeePayment, Library, Shift, Student } from '../types/database';
+import { FeePayment, Library, Shift, Student, VenueType, normalizeVenueType } from '../types/database';
 import { getQrScanBaseOrigin } from './seatQrGenerator';
 import { dataService } from './supabase';
 import {
@@ -23,6 +23,7 @@ export type ReceiptKind = 'Admission Receipt' | 'Renewal Receipt';
 export interface ReceiptData {
   receiptNo: string;
   receiptType: ReceiptKind;
+  venueType?: VenueType;
   libraryId?: string;
   libraryName: string;
   libraryLocation?: string;
@@ -194,28 +195,40 @@ export function buildReceiptDataFromStudent(params: {
     meta?.paymentMode ||
     'Cash';
 
-  const seatDisplay = normalizeSeatDisplay(overrides?.seatNo || student.seat_number);
+  const venueType = normalizeVenueType(overrides?.venueType ?? library?.venue_type);
+  const isGym = venueType === 'gym';
+  const rawSeat = isGym ? '' : overrides?.seatNo || student.seat_number;
+  const seatDisplay = isGym ? '' : normalizeSeatDisplay(rawSeat);
   const receiptSeed = (student.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-4).toUpperCase() || '001';
   const datePart = paymentDate.replace(/-/g, '').slice(2);
+  const receiptCodeSegment = isGym
+    ? 'GYM'
+    : seatDisplay.replace(/[^A-Z0-9]/g, '') || 'MEM';
   const receiptNo =
-    overrides?.receiptNo || `EKA-${datePart}-${seatDisplay.replace(/[^A-Z0-9]/g, '')}-${receiptSeed}`;
+    overrides?.receiptNo || `EKA-${datePart}-${receiptCodeSegment}-${receiptSeed}`;
   const resolvedOwnerName = (overrides?.ownerName ?? library?.owner_name ?? '').trim();
 
   return {
     receiptNo,
     receiptType,
+    venueType,
     libraryId: overrides?.libraryId || library?.id || student.library_id,
-    libraryName: overrides?.libraryName || library?.name || 'Study Library & Reading Hall',
+    libraryName:
+      overrides?.libraryName ||
+      library?.name ||
+      (isGym ? 'Fitness Gym' : 'Study Library & Reading Hall'),
     libraryLocation: overrides?.libraryLocation ?? library?.location ?? '',
     libraryPhone: overrides?.libraryPhone ?? library?.contact_phone ?? '',
     studentId: student.id,
     studentName: overrides?.studentName || student.name,
-    studentPin: (overrides?.studentPin || student.student_pin || '').trim() || undefined,
+    studentPin: isGym
+      ? undefined
+      : (overrides?.studentPin || student.student_pin || '').trim() || undefined,
     whatsappNo: overrides?.whatsappNo || student.phone || 'N/A',
     admissionDate: overrides?.admissionDate || resolvedStartOrAdmissionDate,
     startDate: overrides?.startDate || resolvedStartOrAdmissionDate,
     validTill: overrides?.validTill || student.subscription_end || todayIso,
-    shift: overrides?.shift || student.shift || 'General Shift',
+    shift: overrides?.shift || student.shift || (isGym ? 'Standard Plan' : 'General Shift'),
     seatNo: seatDisplay,
     totalFees,
     discount,
@@ -798,13 +811,14 @@ export async function downloadImageReceiptPdf(imgUrl: string, fileName: string):
 }
 
 export function buildReceiptWhatsAppText(data: ReceiptData): string {
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
   return [
     `*${data.libraryName}*`,
     `📄 *${data.receiptType}* (${data.receiptNo})`,
     ``,
-    `• *Student:* ${data.studentName}`,
-    `• *Seat No.:* #${data.seatNo}`,
-    `• *Shift:* ${data.shift}`,
+    `• *${isGym ? 'Member' : 'Student'}:* ${data.studentName}`,
+    ...(!isGym ? [`• *Seat No.:* #${data.seatNo}`] : []),
+    `• *${isGym ? 'Plan' : 'Shift'}:* ${data.shift}`,
     `• *Admission / Start Date:* ${formatReceiptDate(data.admissionDate)}`,
     `• *Period:* ${formatReceiptDate(data.startDate)} to ${formatReceiptDate(data.validTill)}`,
     ``,
@@ -842,19 +856,39 @@ export function buildReceiptLinkWhatsAppMessage(
   data: ReceiptData,
   receiptPublicUrl: string
 ): string {
-  const studentName = (data.studentName || 'Student').replace(/\*/g, '').trim();
+  const isGym = normalizeVenueType(data.venueType) === 'gym';
+  const cleanName = (data.studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
+  const venueName = (data.libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
+  const cleanReceiptUrl = (receiptPublicUrl || '').trim();
+
+  // Gym receipts: strictly Receipt Link + basic receipt/plan info ONLY (no PIN, no QR/scan URL)
+  if (isGym) {
+    const planLabel = (data.shift || 'Membership Plan').replace(/\*/g, '').trim();
+    const validLabel = data.validTill ? formatReceiptDate(data.validTill) : '';
+    const receiptLine = data.receiptNo ? `\n• *Receipt No.:* ${data.receiptNo}` : '';
+    const validLine = validLabel ? `\n• *Valid Till:* ${validLabel}` : '';
+    return [
+      `Hello *${cleanName}*, your gym membership receipt is ready!`,
+      `• *Plan:* ${planLabel}${receiptLine}${validLine}`,
+      '',
+      '📄 *View Receipt & Download PDF:*',
+      cleanReceiptUrl,
+      '',
+      `- *${venueName}*`,
+    ].join('\n');
+  }
+
+  // Library receipts: preserve existing Receipt Link + 4-digit Passcode (PIN) + Scan Link
   const seatRaw = (data.seatNo || '').replace(/\*/g, '').trim().replace(/^#+/, '');
   const seatDisplay = seatRaw ? `#${seatRaw}` : 'Assigned Seat';
-  const libName = (data.libraryName || 'Vidya Library').replace(/\*/g, '').trim();
   const pin = (data.studentPin || '').replace(/\*/g, '').trim();
-  const cleanReceiptUrl = (receiptPublicUrl || '').trim();
   const cleanLibId = (data.libraryId || '').trim();
   const attendUrl = cleanLibId
     ? `${getPublicAppOrigin()}/attend?lib=${encodeURIComponent(cleanLibId)}`
     : `${getPublicAppOrigin()}/attend`;
 
   const lines: string[] = [
-    `Hello *${studentName}*, your library seat (*${seatDisplay}*) receipt is ready!`,
+    `Hello *${cleanName}*, your library seat (*${seatDisplay}*) receipt is ready!`,
     '',
     '📄 *View Receipt & Download PDF:*',
     cleanReceiptUrl,
@@ -868,9 +902,9 @@ export function buildReceiptLinkWhatsAppMessage(
     '',
     '📱 *Daily Attendance Portal (Check-In / Check-Out):*',
     attendUrl,
-    '*(Scan the Library QR at the Entrance Gate or Study Hall and enter your 4-digit passcode (PIN))*',
+    '*(Opens the in-built Ekā camera scanner — scan the Library QR at the Entrance Gate or Study Hall to unlock your 4-digit passcode (PIN))*',
     '',
-    `- *${libName}*`
+    `- *${venueName}*`
   );
 
   return lines.join('\n');
@@ -889,6 +923,7 @@ const persistedShortReceiptSignatures = new Set<string>();
 
 function getReceiptSnapshotSignature(data: ReceiptData): string {
   return [
+    data.venueType || 'library',
     data.libraryId || '',
     data.studentId || '',
     data.studentPin || '',

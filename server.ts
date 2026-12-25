@@ -1660,11 +1660,176 @@ async function startServer() {
     }
   });
 
+  const SCAN_TOKEN_TTL_SECONDS = 180;
+
+  function getServerScanTokenSecret(): string {
+    const configured = (
+      process.env.ATTEND_SCAN_SECRET ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      ''
+    ).trim();
+    return crypto
+      .createHash('sha256')
+      .update(configured ? `eka-scan-v1:${configured}` : 'eka-scan-v1:default-ephemeral')
+      .digest('hex');
+  }
+
+  function extractLibCodeFromScannedPayload(rawPayload: string): string {
+    const trimmed = String(rawPayload || '').trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = new URL(trimmed);
+      const param =
+        parsed.searchParams.get('lib') ||
+        parsed.searchParams.get('libraryId') ||
+        parsed.searchParams.get('library_id') ||
+        parsed.searchParams.get('code') ||
+        '';
+      if (param.trim()) return sanitizeLibraryLookupKey(param);
+    } catch {
+      // not a full URL
+    }
+    if (trimmed.includes('lib=') || trimmed.includes('libraryId=') || trimmed.includes('code=')) {
+      const qs = trimmed.includes('?') ? trimmed.split('?')[1] : trimmed;
+      try {
+        const params = new URLSearchParams(qs);
+        const param =
+          params.get('lib') ||
+          params.get('libraryId') ||
+          params.get('library_id') ||
+          params.get('code') ||
+          '';
+        if (param.trim()) return sanitizeLibraryLookupKey(param);
+      } catch {
+        // fall through
+      }
+    }
+    return sanitizeLibraryLookupKey(trimmed);
+  }
+
+  function signServerScanToken(libraryId: string): { token: string; expiresAt: number } {
+    const expiresAt = Date.now() + SCAN_TOKEN_TTL_SECONDS * 1000;
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        libId: String(libraryId),
+        exp: expiresAt,
+        n: crypto.randomBytes(6).toString('hex'),
+      }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', getServerScanTokenSecret())
+      .update(payloadB64)
+      .digest('base64url');
+    return { token: `${payloadB64}.${sig}`, expiresAt };
+  }
+
+  function verifyServerScanToken(
+    token: string,
+    expectedLibraryId: string
+  ): { valid: boolean; reason?: 'missing' | 'invalid' | 'expired' } {
+    const clean = String(token || '').trim();
+    if (!clean) return { valid: false, reason: 'missing' };
+    const parts = clean.split('.');
+    if (parts.length !== 2) return { valid: false, reason: 'invalid' };
+    const [payloadB64, sigB64] = parts;
+    if (!payloadB64 || !sigB64) return { valid: false, reason: 'invalid' };
+    const expectedSig = crypto
+      .createHmac('sha256', getServerScanTokenSecret())
+      .update(payloadB64)
+      .digest('base64url');
+    if (!timingSafeStringEqual(sigB64, expectedSig)) {
+      return { valid: false, reason: 'invalid' };
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        libId?: string;
+        exp?: number;
+      };
+      if (!parsed?.libId || String(parsed.libId) !== String(expectedLibraryId)) {
+        return { valid: false, reason: 'invalid' };
+      }
+      if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+        return { valid: false, reason: 'expired' };
+      }
+      return { valid: true };
+    } catch {
+      return { valid: false, reason: 'invalid' };
+    }
+  }
+
+  app.post('/api/attend/verify-scan', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawLib = String(body.lib || body.libraryId || '').trim();
+    const libKey = sanitizeLibraryLookupKey(rawLib);
+    const scannedPayload = String(body.scannedPayload || body.qrPayload || '').trim();
+
+    if (!libKey || !scannedPayload) {
+      res.status(400).json({
+        code: 'QR_MISSING',
+        error: 'Scan the official Library QR code to unlock attendance check-in.',
+      });
+      return;
+    }
+
+    try {
+      const library = await resolveLibraryBySlugOrId(req, rawLib);
+      if (!library) {
+        res.status(404).json({ error: 'Library not found for this QR link.' });
+        return;
+      }
+      if (String(library.venue_type || 'library').trim().toLowerCase() === 'gym') {
+        res.status(403).json({
+          code: 'ATTENDANCE_DISABLED_FOR_GYM',
+          error: 'Attendance QR check-in is disabled for gym venues.',
+        });
+        return;
+      }
+
+      const scannedCode = extractLibCodeFromScannedPayload(scannedPayload).toLowerCase();
+      const acceptedCodes = new Set(
+        [
+          libKey,
+          library.id,
+          library.slug,
+          library.library_code,
+          library.qr_code,
+          library.attendance_code,
+        ]
+          .map((v) => sanitizeLibraryLookupKey(String(v || '')).toLowerCase())
+          .filter(Boolean)
+      );
+
+      if (!scannedCode || !acceptedCodes.has(scannedCode)) {
+        res.status(400).json({
+          code: 'QR_MISMATCH',
+          error: `This QR code does not match ${String(library.name || 'this library')}. Please scan the official Library QR at the entrance.`,
+        });
+        return;
+      }
+
+      const { token, expiresAt } = signServerScanToken(String(library.id));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        scanToken: token,
+        expiresAt,
+        ttlSeconds: SCAN_TOKEN_TTL_SECONDS,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Unable to verify scanned QR code.' });
+    }
+  });
+
   app.post('/api/attend/check', async (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const rawLib = String(body.lib || body.libraryId || '').trim();
     const pin = String(body.pin || '').trim();
     const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
+    const scanToken = String(body.scanToken || '').trim();
 
     if (!rawLib || !/^\d{4}$/.test(pin)) {
       res.status(400).json({
@@ -1694,6 +1859,18 @@ async function startServer() {
         res.status(403).json({
           code: 'ATTENDANCE_DISABLED_FOR_GYM',
           error: 'Attendance QR check-in is disabled for gym venues.',
+        });
+        return;
+      }
+
+      const scanCheck = verifyServerScanToken(scanToken, String(library.id));
+      if (!scanCheck.valid) {
+        res.status(403).json({
+          code: scanCheck.reason === 'expired' ? 'SCAN_EXPIRED' : 'SCAN_REQUIRED',
+          error:
+            scanCheck.reason === 'expired'
+              ? 'Your QR scan session expired. Please scan the Library QR code again.'
+              : 'Please scan the official Library QR code with the Ekā camera scanner first.',
         });
         return;
       }

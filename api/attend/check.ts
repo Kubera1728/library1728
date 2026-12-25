@@ -7,6 +7,56 @@ const ATTEND_COOLDOWN_SECONDS = 60;
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 8;
 
+function getScanTokenSecret(): string {
+  const configured = pickEnv(
+    'ATTEND_SCAN_SECRET',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'SUPABASE_ANON_KEY',
+    'VITE_SUPABASE_ANON_KEY',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY'
+  );
+  return crypto
+    .createHash('sha256')
+    .update(configured ? `eka-scan-v1:${configured}` : 'eka-scan-v1:default-ephemeral')
+    .digest('hex');
+}
+
+function verifyScanToken(
+  token: string,
+  expectedLibraryId: string
+): { valid: boolean; reason?: 'missing' | 'invalid' | 'expired' } {
+  const clean = String(token || '').trim();
+  if (!clean) return { valid: false, reason: 'missing' };
+  const parts = clean.split('.');
+  if (parts.length !== 2) return { valid: false, reason: 'invalid' };
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return { valid: false, reason: 'invalid' };
+
+  const expectedSig = crypto
+    .createHmac('sha256', getScanTokenSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  if (!timingSafeEqualStr(sigB64, expectedSig)) {
+    return { valid: false, reason: 'invalid' };
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      libId?: string;
+      exp?: number;
+    };
+    if (!parsed?.libId || String(parsed.libId) !== String(expectedLibraryId)) {
+      return { valid: false, reason: 'invalid' };
+    }
+    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return { valid: false, reason: 'expired' };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: 'invalid' };
+  }
+}
+
 const CHECK_IN_EARLY_GRACE_MINUTES = 15;
 
 const LIB_COLS_FULL =
@@ -457,6 +507,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const libKey = sanitizeLibKey(rawLib);
   const pin = String(body.pin || '').trim();
   const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
+  const scanToken = String(body.scanToken || '').trim();
 
   if (!libKey || !/^\d{4}$/.test(pin)) {
     sendJson(res, 400, { error: 'Enter your valid 4-digit passcode (PIN).' });
@@ -513,6 +564,18 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       sendJson(res, 403, {
         code: 'ATTENDANCE_DISABLED_FOR_GYM',
         error: 'Attendance QR check-in is disabled for gym venues.',
+      });
+      return;
+    }
+
+    const scanCheck = verifyScanToken(scanToken, String(library.id));
+    if (!scanCheck.valid) {
+      sendJson(res, 403, {
+        code: scanCheck.reason === 'expired' ? 'SCAN_EXPIRED' : 'SCAN_REQUIRED',
+        error:
+          scanCheck.reason === 'expired'
+            ? 'Your QR scan session expired. Please scan the Library QR code again.'
+            : 'Please scan the official Library QR code with the Ekā camera scanner first.',
       });
       return;
     }

@@ -25,6 +25,7 @@ import {
 } from '../types/database';
 import { getStoredSupabaseConfig } from '../lib/supabase';
 import { playSound } from '../lib/utils';
+import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
 
 interface AttendPortalPageProps {
   libraryKey: string;
@@ -91,7 +92,6 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   const [loadingLib, setLoadingLib] = useState(true);
   const [libError, setLibError] = useState('');
 
-  const [identifier, setIdentifier] = useState('');
   const [pin, setPin] = useState('');
   const [libraryPasscode, setLibraryPasscode] = useState('');
 
@@ -103,7 +103,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   const [preview, setPreview] = useState<AttendStudentPreview | null>(null);
   const [confirmation, setConfirmation] = useState<AttendCheckResponse | null>(null);
 
-  const identifierRef = useRef<HTMLInputElement | null>(null);
+  const pinRef = useRef<HTMLInputElement | null>(null);
 
   // Load library public metadata from /api/attend/library
   useEffect(() => {
@@ -155,18 +155,21 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
     return () => window.clearInterval(timer);
   }, [cooldownLeft]);
 
+  // Auto-focus the 4-digit passcode input once the library metadata loads
+  useEffect(() => {
+    if (!loadingLib && !libError && !preview && !confirmation) {
+      const timer = window.setTimeout(() => pinRef.current?.focus(), 80);
+      return () => window.clearTimeout(timer);
+    }
+  }, [loadingLib, libError, preview, confirmation]);
+
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const cleanId = identifier.trim();
     const cleanPin = pin.trim();
-    if (!cleanId) {
-      setErrorMsg('Enter your Student Code, Roll No., Seat No., or last 4 phone digits.');
-      return;
-    }
-    if (!/^[1-9]\d{3}$/.test(cleanPin)) {
-      setErrorMsg('Enter your valid 4-digit Passcode (PIN).');
+    if (!/^\d{4}$/.test(cleanPin)) {
+      setErrorMsg('Enter your valid 4-digit passcode (PIN).');
       return;
     }
     if (library?.hasLibraryPasscode && !libraryPasscode.trim()) {
@@ -181,7 +184,6 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         headers: getSupabaseHeaders(),
         body: JSON.stringify({
           lib: library?.id || libraryKey.trim(),
-          identifier: cleanId,
           pin: cleanPin,
           libraryPasscode: libraryPasscode.trim(),
         }),
@@ -229,7 +231,6 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         headers: getSupabaseHeaders(),
         body: JSON.stringify({
           lib: library?.id || libraryKey.trim(),
-          identifier: identifier.trim(),
           pin: pin.trim(),
           libraryPasscode: libraryPasscode.trim(),
           ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
@@ -260,10 +261,9 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   const handleReset = () => {
     setConfirmation(null);
     setPreview(null);
-    setIdentifier('');
     setPin('');
     setErrorMsg('');
-    window.setTimeout(() => identifierRef.current?.focus(), 60);
+    window.setTimeout(() => pinRef.current?.focus(), 60);
   };
 
   const handleEditDetails = () => {
@@ -278,10 +278,13 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         <button
           type="button"
           onClick={onNavigateHome}
-          className="inline-flex items-center gap-1.5 text-sm font-bold text-slate-600 hover:text-slate-900 min-h-[44px] px-2 -ml-2 rounded-xl cursor-pointer"
+          className="inline-flex items-center gap-2 text-sm font-bold text-slate-700 hover:text-slate-900 min-h-[44px] px-2 -ml-2 rounded-xl cursor-pointer"
         >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Ekā</span>
+          <ArrowLeft className="w-4 h-4 text-slate-500" />
+          <span className="inline-flex items-center gap-1.5">
+            <EkaSigmaIcon className="w-5 h-5" />
+            <EkaWordmark className="text-lg" />
+          </span>
         </button>
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
           <ShieldCheck className="w-4 h-4 text-emerald-600" />
@@ -513,40 +516,19 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                 )}
               </div>
             ) : (
-              /* STEP 1: Enter Identifier + 4-Digit Passcode (PIN) */
+              /* STEP 1: Enter 4-Digit Passcode (PIN) Only */
               <form onSubmit={(e) => void handleLookup(e)} className="p-6 space-y-4">
                 <div>
                   <label
-                    htmlFor="attend-identifier"
-                    className="block text-xs font-bold text-slate-700 mb-1.5"
-                  >
-                    Student Code / Roll No. / Seat or Last 4 Phone Digits
-                  </label>
-                  <input
-                    ref={identifierRef}
-                    id="attend-identifier"
-                    type="text"
-                    autoComplete="off"
-                    placeholder="e.g. A-12, 12, or 4821"
-                    value={identifier}
-                    onChange={(e) => {
-                      setIdentifier(e.target.value);
-                      if (errorMsg) setErrorMsg('');
-                    }}
-                    className="w-full min-h-[50px] px-4 rounded-2xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 focus:outline-hidden text-base font-bold text-slate-900 bg-white placeholder:font-medium placeholder:text-slate-400"
-                  />
-                </div>
-
-                <div>
-                  <label
                     htmlFor="attend-pin"
-                    className="block text-xs font-bold text-slate-700 mb-1.5"
+                    className="block text-xs font-bold text-slate-700 mb-2 text-center"
                   >
                     4-Digit Passcode (PIN)
                   </label>
                   <div className="relative">
-                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
+                    <KeyRound className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
                     <input
+                      ref={pinRef}
                       id="attend-pin"
                       type="password"
                       inputMode="numeric"
@@ -559,9 +541,12 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
                         setPin(e.target.value.replace(/\D/g, '').slice(0, 4));
                         if (errorMsg) setErrorMsg('');
                       }}
-                      className="w-full min-h-[50px] pl-11 pr-4 rounded-2xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 focus:outline-hidden text-xl font-extrabold tracking-[0.35em] text-slate-900 bg-white tabular-nums placeholder:tracking-[0.2em] placeholder:text-slate-400"
+                      className="w-full min-h-[58px] pl-12 pr-12 rounded-2xl border border-slate-300 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100 focus:outline-hidden text-2xl text-center font-extrabold tracking-[0.45em] text-slate-900 bg-white tabular-nums placeholder:tracking-[0.28em] placeholder:text-slate-400"
                     />
                   </div>
+                  <p className="text-[11px] text-center text-slate-500 mt-2 font-medium">
+                    Enter your 4-digit passcode to Check In or Check Out.
+                  </p>
                 </div>
 
                 {library?.hasLibraryPasscode && (
@@ -622,7 +607,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
         )}
 
         <p className="text-[11px] text-center text-slate-400 font-medium mt-5">
-          Single Library QR · Check-In &amp; Check-Out with your 4-digit PIN
+          Single Library QR · Check-In &amp; Check-Out with your 4-digit passcode
         </p>
       </main>
     </div>

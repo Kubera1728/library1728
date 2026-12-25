@@ -868,7 +868,7 @@ export function buildReceiptLinkWhatsAppMessage(
     '',
     '📱 *Daily Attendance Portal (Check-In / Check-Out):*',
     attendUrl,
-    '*(Scan the Library QR at the Entrance Gate or Study Hall, enter your Seat / last 4 phone digits + 4-digit PIN)*',
+    '*(Scan the Library QR at the Entrance Gate or Study Hall and enter your 4-digit passcode (PIN))*',
     '',
     `- *${libName}*`
   );

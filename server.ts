@@ -1335,24 +1335,34 @@ async function startServer() {
     return localMatch;
   }
 
+  function verifyStudentPinOrHash(inputPin: string, storedValue: string | null | undefined): boolean {
+    const cleanInput = String(inputPin || '').trim();
+    const cleanStored = String(storedValue || '').trim();
+    if (!cleanInput || !cleanStored) return false;
+    if (cleanStored.startsWith('scrypt$')) {
+      return verifyAttendancePasscode(cleanInput, cleanStored);
+    }
+    return timingSafeStringEqual(cleanInput, cleanStored);
+  }
+
   async function findStudentAndTodayLogs(
     req: Request,
     libraryId: string,
-    identifier: string,
     pin: string,
     todayIst: string
   ): Promise<{
     student: any | null;
+    errorCode?: 'INVALID_PIN' | 'DUPLICATE_PIN';
     matchError?: string;
     todayLogs: ServerAttendanceRecord[];
   }> {
     let libStudents: any[] = [];
     let todayLogs: ServerAttendanceRecord[] = [];
-    const sb = getServerSupabaseClient(req);
+    const { client: sb } = getServerAdminSupabaseClient(req);
 
     if (sb) {
       try {
-        const stuRes = await sb
+        const stuRes = await (sb as any)
           .from('students')
           .select(ATTEND_STUDENT_COLUMNS)
           .eq('library_id', libraryId);
@@ -1367,61 +1377,78 @@ async function startServer() {
       libStudents = serverStore.students.filter((s) => s.library_id === libraryId);
     }
 
-    const activeCandidates = libStudents.filter(
-      (s) => !isExitedStudentRow(s) && matchesStudentIdentifier(s, identifier)
-    );
+    const activeCandidates = libStudents.filter((s) => !isExitedStudentRow(s));
 
-    if (activeCandidates.length === 0) {
-      // Allow matching strictly by unique 4-digit PIN when identifier matches nothing? No, require both for anti-proxy security.
-      return {
-        student: null,
-        matchError: 'No active student matched that code, roll no., seat, or phone digits.',
-        todayLogs: [],
-      };
+    // Fetch legacy student PINs from all_logins for any active student missing students.student_pin
+    const loginPinMap = new Map<string, string>();
+    for (const loginRow of serverStore.logins) {
+      if (loginRow?.role === 'student' && loginRow?.is_active !== false && loginRow?.reference_id) {
+        const val = String(loginRow.student_pin || loginRow.code || '').trim();
+        if (val) loginPinMap.set(String(loginRow.reference_id), val);
+      }
     }
 
-    // Verify 4-digit PIN with timing-safe equality against candidate records
-    let matchedStudent: any | null = null;
-    for (const candidate of activeCandidates) {
-      let storedPin = String(candidate.student_pin || '').trim();
-      if (!storedPin) {
-        const loginRow = serverStore.logins.find(
-          (l) => l.role === 'student' && l.reference_id === candidate.id && l.is_active !== false
-        );
-        storedPin = String(loginRow?.student_pin || loginRow?.code || '').trim();
-      }
-      if (!storedPin && sb) {
-        try {
-          const { data } = await sb
-            .from('all_logins')
-            .select('code, student_pin')
-            .eq('role', 'student')
-            .eq('reference_id', candidate.id)
-            .eq('is_active', true)
-            .maybeSingle();
-          storedPin = String(data?.student_pin || data?.code || '').trim();
-        } catch {
-          // Ignore
+    const missingPinIds = activeCandidates
+      .filter((s) => !String(s.student_pin || '').trim())
+      .map((s) => s.id);
+    if (missingPinIds.length > 0 && sb) {
+      try {
+        const { data, error } = await (sb as any)
+          .from('all_logins')
+          .select('reference_id, code')
+          .eq('role', 'student')
+          .eq('is_active', true)
+          .in('reference_id', missingPinIds);
+        if (error) {
+          console.error('[attend] all_logins query error', {
+            libraryId,
+            code: error.code,
+            message: error.message,
+          });
+        } else if (Array.isArray(data)) {
+          for (const row of data) {
+            const val = String(row.code || '').trim();
+            if (row.reference_id && val) {
+              loginPinMap.set(String(row.reference_id), val);
+            }
+          }
         }
-      }
-      if (storedPin && timingSafeStringEqual(storedPin, pin)) {
-        matchedStudent = candidate;
-        break;
+      } catch {
+        // Ignore transient failure
       }
     }
 
-    if (!matchedStudent) {
+    // Match library_id + PIN (supports both scrypt$ hashed and plain-text/trimmed legacy PINs)
+    const matchedStudents = activeCandidates.filter((candidate) => {
+      const storedPin = String(candidate.student_pin || loginPinMap.get(String(candidate.id)) || '').trim();
+      return verifyStudentPinOrHash(pin, storedPin);
+    });
+
+    if (matchedStudents.length === 0) {
       return {
         student: null,
-        matchError: 'Incorrect 4-digit Passcode (PIN). Please try again.',
+        errorCode: 'INVALID_PIN',
+        matchError: 'Invalid 4-digit passcode. Please check your PIN and try again.',
         todayLogs: [],
       };
     }
+
+    if (matchedStudents.length > 1) {
+      return {
+        student: null,
+        errorCode: 'DUPLICATE_PIN',
+        matchError:
+          'Duplicate passcode found in this library. Please ask the library owner to reset your 4-digit PIN.',
+        todayLogs: [],
+      };
+    }
+
+    const matchedStudent = matchedStudents[0];
 
     // Low-egress query: explicit columns, filtered by library_id + student_id + IST today
     if (sb) {
       try {
-        const logRes = await sb
+        const logRes = await (sb as any)
           .from('attendance_logs')
           .select(ATTEND_LOG_COLUMNS)
           .eq('library_id', libraryId)
@@ -1447,11 +1474,8 @@ async function startServer() {
       const existing = mergedMap.get(r.id);
       if (!existing) {
         mergedMap.set(r.id, r);
-      } else {
-        // Prefer record with check_out_time or newer check_in_time
-        if (r.check_out_time && !existing.check_out_time) {
-          mergedMap.set(r.id, r);
-        }
+      } else if (r.check_out_time && !existing.check_out_time) {
+        mergedMap.set(r.id, r);
       }
     }
     todayLogs = Array.from(mergedMap.values()).filter((r) => r.status !== 'absent');
@@ -1521,13 +1545,12 @@ async function startServer() {
   app.post('/api/attend/lookup', async (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const rawLib = String(body.lib || body.libraryId || '').trim();
-    const identifier = String(body.identifier || '').trim().slice(0, 64);
     const pin = String(body.pin || '').trim();
     const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
 
-    if (!rawLib || !identifier || !isValidStudentPin(pin)) {
+    if (!rawLib || !/^\d{4}$/.test(pin)) {
       res.status(400).json({
-        error: 'Enter your Student Code / Roll No. (or last 4 phone digits) and valid 4-digit PIN.',
+        error: 'Enter your valid 4-digit passcode (PIN).',
       });
       return;
     }
@@ -1552,30 +1575,37 @@ async function startServer() {
 
       if (
         library.attendance_passcode_hash &&
+        library.attendance_passcode_hash !== '__rpc_set__' &&
         !verifyAttendancePasscode(libraryPasscode, library.attendance_passcode_hash)
       ) {
         recordAttendFailure(rateKey);
         res.status(403).json({
           code: 'INVALID_LIBRARY_PASSCODE',
-          error: 'Invalid Library Attendance Passcode. Check the board at the entrance.',
+          error: 'Invalid Library Entry Passcode. Check the board at the entrance.',
         });
         return;
       }
 
       const todayIst = getIstDateTimeParts(new Date()).dateKey;
-      const { student, matchError, todayLogs } = await findStudentAndTodayLogs(
+      const { student, errorCode, matchError, todayLogs } = await findStudentAndTodayLogs(
         req,
         library.id,
-        identifier,
         pin,
         todayIst
       );
 
       if (!student) {
+        if (errorCode === 'DUPLICATE_PIN') {
+          res.status(409).json({
+            code: 'DUPLICATE_PIN',
+            error: matchError || 'Duplicate passcode found. Ask the library owner to reset your PIN.',
+          });
+          return;
+        }
         recordAttendFailure(rateKey);
         res.status(401).json({
-          code: 'INVALID_CREDENTIALS',
-          error: matchError || 'Invalid student details or 4-digit PIN.',
+          code: 'INVALID_PIN',
+          error: matchError || 'Invalid 4-digit passcode. Please try again.',
         });
         return;
       }
@@ -1589,22 +1619,21 @@ async function startServer() {
         student: preview,
       });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Unable to verify student status.' });
+      res.status(500).json({ error: err?.message || 'Unable to verify passcode.' });
     }
   });
 
   app.post('/api/attend/check', async (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const rawLib = String(body.lib || body.libraryId || '').trim();
-    const identifier = String(body.identifier || '').trim().slice(0, 64);
     const pin = String(body.pin || '').trim();
     const libraryPasscode = String(body.libraryPasscode || '').trim().slice(0, 32);
     const rawLat = body.lat;
     const rawLng = body.lng;
 
-    if (!rawLib || !identifier || !isValidStudentPin(pin)) {
+    if (!rawLib || !/^\d{4}$/.test(pin)) {
       res.status(400).json({
-        error: 'Enter your Student Code / Roll No. (or last 4 phone digits) and valid 4-digit PIN.',
+        error: 'Enter your valid 4-digit passcode (PIN).',
       });
       return;
     }
@@ -1629,12 +1658,13 @@ async function startServer() {
 
       if (
         library.attendance_passcode_hash &&
+        library.attendance_passcode_hash !== '__rpc_set__' &&
         !verifyAttendancePasscode(libraryPasscode, library.attendance_passcode_hash)
       ) {
         recordAttendFailure(rateKey);
         res.status(403).json({
           code: 'INVALID_LIBRARY_PASSCODE',
-          error: 'Invalid Library Attendance Passcode.',
+          error: 'Invalid Library Entry Passcode.',
         });
         return;
       }
@@ -1643,19 +1673,25 @@ async function startServer() {
       const nowIso = now.toISOString();
       const todayIst = getIstDateTimeParts(now).dateKey;
 
-      const { student, matchError, todayLogs } = await findStudentAndTodayLogs(
+      const { student, errorCode, matchError, todayLogs } = await findStudentAndTodayLogs(
         req,
         library.id,
-        identifier,
         pin,
         todayIst
       );
 
       if (!student) {
+        if (errorCode === 'DUPLICATE_PIN') {
+          res.status(409).json({
+            code: 'DUPLICATE_PIN',
+            error: matchError || 'Duplicate passcode found. Ask the library owner to reset your PIN.',
+          });
+          return;
+        }
         recordAttendFailure(rateKey);
         res.status(401).json({
-          code: 'INVALID_CREDENTIALS',
-          error: matchError || 'Invalid student details or 4-digit PIN.',
+          code: 'INVALID_PIN',
+          error: matchError || 'Invalid 4-digit passcode. Please try again.',
         });
         return;
       }

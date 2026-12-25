@@ -328,7 +328,7 @@ export function generateWhatsAppWelcomeUrl(
     '',
     '*Daily Check-In / Check-Out Instructions:*',
     '1. Scan the single Library QR at the Entrance Gate or Study Hall.',
-    '2. Enter your Seat / Code (or last 4 phone digits) + 4-digit PIN.',
+    '2. Enter your 4-digit passcode (PIN).',
     '3. Tap Check In when arriving and Check Out when leaving.',
     '',
     `- *${cleanLib}*`
@@ -399,7 +399,7 @@ export function buildStudentJoiningMessage(
     '',
     '📱 *Attendance Check-In / Check-Out:*',
     attendUrl,
-    '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera, then enter your Seat / last 4 phone digits + 4-digit PIN)*',
+    '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera, then enter your 4-digit passcode (PIN))*',
     '',
     `- *${cleanLib}*`,
   ];

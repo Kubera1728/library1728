@@ -52,7 +52,7 @@ const PRINT_NOTICE_LINE = 'All students are requested to check in and check out.
 
 const PRINT_STEPS = [
   'Scan this QR code with any phone camera or Google Lens.',
-  'Enter your Student Code / Seat No. (or last 4 phone digits) and 4-digit PIN.',
+  'Enter your 4-digit passcode (PIN).',
   'Tap Check In when you arrive and Check Out when you leave.',
 ];
 
@@ -177,17 +177,44 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({
       doc.setLineWidth(0.9);
       doc.roundedRect(cardX, cardY, cardW, cardH, 8, 8);
 
-      // Brand header: geometric Sigma logo + Ekā wordmark
+      // Brand header: crisp black geometric Sigma (Σ) vector logo + Ekā wordmark
       const cx = pageW / 2;
-      doc.setFillColor(15, 23, 42);
-      doc.roundedRect(cx - 10, cardY + 14, 20, 20, 4, 4, 'F');
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(16);
-      doc.text('E', cx, cardY + 28, { align: 'center' });
-      // Red macron bar accent echoing the Ekā mark
-      doc.setFillColor(229, 57, 53);
-      doc.rect(cx - 3.6, cardY + 18.2, 7.2, 1.3, 'F');
+      const boxSize = 20;
+      const boxY = cardY + 14;
+      const logoCy = boxY + boxSize / 2;
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(15, 15, 15);
+      doc.setLineWidth(0.7);
+      doc.roundedRect(cx - boxSize / 2, boxY, boxSize, boxSize, 4, 4, 'FD');
+
+      // Exact polygon from EkaSigmaIcon (viewBox 0 0 64 64)
+      const sigmaScale = 19 / 64;
+      const sigmaSegments: Array<[number, number]> = [
+        [36, 0],
+        [0, 10],
+        [-6.5, 0],
+        [0, -3.5],
+        [-19, 0],
+        [12, 15.5],
+        [-12, 15.5],
+        [19, 0],
+        [0, -3.5],
+        [6.5, 0],
+        [0, 10],
+        [-36, 0],
+        [0, -5.5],
+        [13.5, -16.5],
+        [-13.5, -16.5],
+      ];
+      doc.setFillColor(15, 15, 15);
+      doc.lines(
+        sigmaSegments,
+        cx - 18 * sigmaScale,
+        logoCy - 22 * sigmaScale,
+        [sigmaScale, sigmaScale],
+        'F',
+        true
+      );
 
       doc.setTextColor(15, 23, 42);
       doc.setFont('helvetica', 'bold');

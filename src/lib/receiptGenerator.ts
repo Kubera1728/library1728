@@ -9,6 +9,7 @@ import { FeePayment, Library, Shift, Student, VenueType, normalizeVenueType } fr
 import { getQrScanBaseOrigin } from './seatQrGenerator';
 import { dataService } from './supabase';
 import {
+  formatCompactLibraryReceiptMessage,
   formatFriendlyDate,
   generateDirectWhatsAppUrl,
   getStudentJoinedDate,
@@ -26,6 +27,7 @@ export interface ReceiptData {
   receiptType: ReceiptKind;
   venueType?: VenueType;
   libraryId?: string;
+  attendanceCode?: string;
   libraryName: string;
   libraryLocation?: string;
   libraryPhone?: string;
@@ -272,6 +274,11 @@ export function buildReceiptDataFromStudent(params: {
     receiptType,
     venueType,
     libraryId: overrides?.libraryId || library?.id || student.library_id,
+    attendanceCode:
+      overrides?.attendanceCode ||
+      library?.attendance_code ||
+      library?.slug ||
+      undefined,
     libraryName:
       overrides?.libraryName ||
       library?.name ||
@@ -1007,57 +1014,47 @@ export function buildReceiptLinkWhatsAppMessage(
   receiptPublicUrl: string
 ): string {
   const isGym = normalizeVenueType(data.venueType) === 'gym';
-  const cleanName = (data.studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
-  const venueName = (data.libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
+  const cleanName = (data.studentName || (isGym ? 'Member' : 'Student'))
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const venueName = (data.libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library'))
+    .replace(/\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   const cleanReceiptUrl = (receiptPublicUrl || '').trim();
 
-  // Gym receipts: strictly Receipt Link + basic receipt/plan info ONLY (no PIN, no QR/scan URL)
+  // Gym receipts: strictly clean — greeting, concise plan/receipt info, direct receipt URL, venue name.
+  // NEVER include PIN, passcode, QR code, or scanner link.
   if (isGym) {
-    const planLabel = (data.shift || 'Membership Plan').replace(/\*/g, '').trim();
-    const validLabel = data.validTill ? formatReceiptDate(data.validTill) : '';
-    const receiptLine = data.receiptNo ? `\n• *Receipt No.:* ${data.receiptNo}` : '';
-    const validLine = validLabel ? `\n• *Valid Till:* ${validLabel}` : '';
+    const planLabel = (data.planName || data.shift || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+    const detailLines: string[] = [];
+    if (planLabel) {
+      detailLines.push(`Plan: ${planLabel}`);
+    }
+    if (cleanReceiptUrl) {
+      detailLines.push(`Receipt: ${cleanReceiptUrl}`);
+    }
     return [
-      `Hello *${cleanName}*, your gym membership receipt is ready!`,
-      `• *Plan:* ${planLabel}${receiptLine}${validLine}`,
+      `Hello ${cleanName}, your gym membership receipt is ready!`,
       '',
-      '📄 *View Receipt & Download PDF:*',
-      cleanReceiptUrl,
+      ...detailLines,
       '',
-      `- *${venueName}*`,
+      venueName,
     ].join('\n');
   }
 
-  // Library receipts: preserve existing Receipt Link + 4-digit Passcode (PIN) + Scan Link
-  const seatRaw = (data.seatNo || '').replace(/\*/g, '').trim().replace(/^#+/, '');
-  const seatDisplay = seatRaw ? `#${seatRaw}` : 'Assigned Seat';
-  const pin = (data.studentPin || '').replace(/\*/g, '').trim();
-  const cleanLibId = (data.libraryId || '').trim();
-  const attendUrl = cleanLibId
-    ? `${getPublicAppOrigin()}/attend?lib=${encodeURIComponent(cleanLibId)}`
-    : `${getPublicAppOrigin()}/attend`;
-
-  const lines: string[] = [
-    `Hello *${cleanName}*, your library seat (*${seatDisplay}*) receipt is ready!`,
-    '',
-    '📄 *View Receipt & Download PDF:*',
-    cleanReceiptUrl,
-  ];
-
-  if (pin) {
-    lines.push('', `🔑 *Your Passcode (PIN):* *${pin}*`);
-  }
-
-  lines.push(
-    '',
-    '📱 *Daily Attendance Portal (Check-In / Check-Out):*',
-    attendUrl,
-    '*(Opens the in-built Ekā camera scanner — scan the Library QR at the Entrance Gate or Study Hall to unlock your 4-digit passcode (PIN))*',
-    '',
-    `- *${venueName}*`
-  );
-
-  return lines.join('\n');
+  // Library receipts: exact compact spacing & order with first-party short URLs (/r/..., /s/...)
+  const libraryCode = (data.attendanceCode || data.libraryId || '').trim();
+  return formatCompactLibraryReceiptMessage({
+    studentName: cleanName,
+    seatNumber: data.seatNo,
+    venueName,
+    receiptUrl: cleanReceiptUrl,
+    studentPin: data.studentPin,
+    libraryCode,
+    origin: getPublicAppOrigin(),
+  });
 }
 
 export interface InstantReceiptWhatsAppShare {
@@ -1192,12 +1189,12 @@ export async function saveShortReceiptNow(
 }
 
 /**
- * Constructs a short, instant receipt URL (`https://.../r?id=rcpt_...`) with zero blocking delays.
+ * Constructs a compact first-party receipt URL (`https://ekalibrary.xyz/r/<shortId>`) with zero blocking delays.
  */
 export function buildInstantReceiptViewerUrl(data: ReceiptData, shortId?: string): string {
   const origin = getPublicAppOrigin();
   const id = persistShortReceiptInBackground(data, shortId);
-  return `${origin}/r?id=${encodeURIComponent(id)}`;
+  return `${origin}/r/${encodeURIComponent(id)}`;
 }
 
 export function buildInstantReceiptShareUrl(

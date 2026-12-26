@@ -5417,7 +5417,9 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                               cleanSeat,
                               student.subscription_end,
                               daysLeft,
-                              studentPinMap[student.id] || student.student_pin
+                              studentPinMap[student.id] || student.student_pin,
+                              normalizeVenueType(library?.venue_type),
+                              library?.attendance_code || library?.slug || library?.id
                             );
 
                         return (

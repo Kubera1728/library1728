@@ -56,6 +56,12 @@ import {
 } from '../lib/qrAndPdf';
 import { buildCanonicalSeatLabels } from '../lib/masterQrPdfBuilder';
 import { normalizeSeatLabel } from '../lib/seatQrGenerator';
+import {
+  buildReceiptDataFromStudent,
+  generateShortReceiptId,
+  getPublicAppOrigin,
+  persistShortReceiptInBackground,
+} from '../lib/receiptGenerator';
 import { getIstDateTimeParts } from '../lib/shiftTiming';
 import {
   buildStudentJoiningMessage,
@@ -877,6 +883,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }
   const isAdmissionAlreadySent = (st: Student): boolean =>
     Boolean(localAdmissionSentMap[st.id]) || isJoinAlertSent(st);
+
+  const getAlertLibrary = (st: Student): Library | undefined => {
+    const rawLibKey = String(st.library_id || (st as any).venue_id || '').trim();
+    return libraryById.get(rawLibKey) || libraryById.get(rawLibKey.toLowerCase());
+  };
+
+  const prepareAlertReceiptLink = (
+    st: Student,
+    lib: Library | undefined,
+    venueType: 'library' | 'gym',
+    receiptType: 'Admission Receipt' | 'Renewal Receipt',
+    studentPin?: string
+  ) => {
+    const isGymVenue = venueType === 'gym';
+    const receiptData = buildReceiptDataFromStudent({
+      student: st,
+      library: lib || null,
+      overrides: {
+        venueType,
+        receiptType,
+        studentPin: isGymVenue ? undefined : studentPin || undefined,
+      },
+    });
+    const shortId = generateShortReceiptId(receiptData);
+    const receiptUrl = `${getPublicAppOrigin()}/r/${encodeURIComponent(shortId)}`;
+    return { receiptData, shortId, receiptUrl };
+  };
 
   const renewalAlerts: RenewalAlert[] = [];
   const admissionAlerts: OutreachAlertItem[] = [];
@@ -2311,6 +2344,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {visibleRenewalAlerts.map((alert) => {
                           const st = alert.student;
                           const isGym = alert.venueType === 'gym';
+                          const lib = getAlertLibrary(st);
+                          const libraryCode = isGym
+                            ? undefined
+                            : (lib?.attendance_code || lib?.slug || st.library_id || '').trim() || undefined;
                           const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
                           const isOverdue = alert.daysLeft < 0;
                           const badgeText = isOverdue
@@ -2326,7 +2363,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             st.subscription_end,
                             alert.daysLeft,
                             studentPin,
-                            alert.venueType
+                            alert.venueType,
+                            libraryCode
                           );
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
@@ -2599,7 +2637,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {visibleAdmissionAlerts.map((item) => {
                           const st = item.student;
                           const isGym = item.venueType === 'gym';
+                          const lib = getAlertLibrary(st);
+                          const libraryCode = isGym
+                            ? undefined
+                            : (lib?.attendance_code || lib?.slug || st.library_id || '').trim() || undefined;
                           const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
+                          const preparedReceipt = prepareAlertReceiptLink(
+                            st,
+                            lib,
+                            item.venueType,
+                            'Admission Receipt',
+                            studentPin
+                          );
                           const badgeText =
                             item.daysAgo === 0 ? 'JOINED TODAY' : `JOINED ${item.daysAgo}D AGO`;
                           const badgeClass = 'bg-sky-100 text-sky-800 border-sky-200';
@@ -2611,7 +2660,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             st.subscription_end,
                             studentPin,
                             item.venueType,
-                            isGym ? undefined : st.library_id
+                            libraryCode,
+                            preparedReceipt.receiptUrl
                           );
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
@@ -2669,6 +2719,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   type="button"
                                   onClick={() => {
                                     playSound('pop');
+                                    persistShortReceiptInBackground(
+                                      preparedReceipt.receiptData,
+                                      preparedReceipt.shortId
+                                    );
                                     setEditStudentAlertText(defaultMessage);
                                     setSelectedStudentAlertModal({
                                       kind: 'admission',
@@ -2689,7 +2743,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                                 <a
                                   {...getWhatsAppLinkProps(waUrl)}
-                                  onClick={() => void handleMarkAdmissionAlertSent(st)}
+                                  onClick={() => {
+                                    persistShortReceiptInBackground(
+                                      preparedReceipt.receiptData,
+                                      preparedReceipt.shortId
+                                    );
+                                    void handleMarkAdmissionAlertSent(st);
+                                  }}
                                   className={
                                     alreadySent
                                       ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
@@ -2844,7 +2904,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {visibleRecentRenewalAlerts.map((item) => {
                           const st = item.student;
                           const isGym = item.venueType === 'gym';
+                          const lib = getAlertLibrary(st);
+                          const libraryCode = isGym
+                            ? undefined
+                            : (lib?.attendance_code || lib?.slug || st.library_id || '').trim() || undefined;
                           const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
+                          const preparedReceipt = prepareAlertReceiptLink(
+                            st,
+                            lib,
+                            item.venueType,
+                            'Renewal Receipt',
+                            studentPin
+                          );
                           const badgeText =
                             item.daysAgo === 0 ? 'RENEWED TODAY' : `RENEWED ${item.daysAgo}D AGO`;
                           const badgeClass = 'bg-emerald-100 text-emerald-800 border-emerald-200';
@@ -2855,7 +2926,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             st.subscription_end,
                             st.shift || '',
                             studentPin,
-                            item.venueType
+                            item.venueType,
+                            libraryCode,
+                            preparedReceipt.receiptUrl
                           );
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
@@ -2913,6 +2986,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   type="button"
                                   onClick={() => {
                                     playSound('pop');
+                                    persistShortReceiptInBackground(
+                                      preparedReceipt.receiptData,
+                                      preparedReceipt.shortId
+                                    );
                                     setEditStudentAlertText(defaultMessage);
                                     setSelectedStudentAlertModal({
                                       kind: 'renewal',
@@ -2934,9 +3011,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                                 <a
                                   {...getWhatsAppLinkProps(waUrl)}
-                                  onClick={() =>
-                                    void handleMarkRecentRenewalSent(st, item.eventDateKey)
-                                  }
+                                  onClick={() => {
+                                    persistShortReceiptInBackground(
+                                      preparedReceipt.receiptData,
+                                      preparedReceipt.shortId
+                                    );
+                                    void handleMarkRecentRenewalSent(st, item.eventDateKey);
+                                  }}
                                   className={
                                     alreadySent
                                       ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
@@ -4065,15 +4146,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const isNew = isNewlyAddedStudent(st);
         const studentCode = getStudentAccessCode(st.id);
 
-        const waWelcomeUrl = generateWhatsAppWelcomeUrl(
-          st.phone,
-          st.name,
-          selectedLibrary.name,
-          st.seat_number,
-          st.shift,
-          studentCode,
-          portalUrl
-        );
+        const selectedLibVenueType = normalizeVenueType(selectedLibrary.venue_type);
+        const selectedLibCode =
+          selectedLibVenueType === 'gym'
+            ? undefined
+            : (selectedLibrary.attendance_code || selectedLibrary.slug || selectedLibrary.id || '').trim() || undefined;
+        const preparedModalReceipt =
+          selectedLibVenueType === 'gym'
+            ? undefined
+            : prepareAlertReceiptLink(
+                st,
+                selectedLibrary,
+                selectedLibVenueType,
+                'Admission Receipt',
+                studentCode !== 'Not Issued' ? studentCode : undefined
+              );
+
+        const waWelcomeUrl =
+          selectedLibVenueType === 'gym'
+            ? generateWhatsAppToPhoneUrl(
+                st.phone,
+                buildStudentJoiningMessage(
+                  st.name,
+                  selectedLibrary.name,
+                  '',
+                  st.shift,
+                  st.subscription_end,
+                  undefined,
+                  'gym'
+                )
+              )
+            : generateWhatsAppWelcomeUrl(
+                st.phone,
+                st.name,
+                selectedLibrary.name,
+                st.seat_number,
+                st.shift,
+                studentCode,
+                portalUrl,
+                selectedLibCode,
+                preparedModalReceipt?.receiptUrl
+              );
 
         const waReminderUrl = generateWhatsAppReminderUrl(
           st.phone,
@@ -4082,7 +4195,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           st.seat_number,
           st.subscription_end,
           daysLeft,
-          studentCode !== 'Not Issued' ? studentCode : undefined
+          studentCode !== 'Not Issued' ? studentCode : undefined,
+          selectedLibVenueType,
+          selectedLibCode
         );
 
         const waThankYouUrl = generateWhatsAppThankYouUrl(
@@ -4238,6 +4353,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <a
                       {...getWhatsAppLinkProps(waWelcomeUrl)}
+                      onClick={() => {
+                        if (preparedModalReceipt) {
+                          persistShortReceiptInBackground(
+                            preparedModalReceipt.receiptData,
+                            preparedModalReceipt.shortId
+                          );
+                        }
+                      }}
                       className={`py-2.5 px-3 rounded-2xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer min-h-[42px] ${
                         !needsRenewalAlert ? 'duo-btn-green' : 'duo-btn-white text-[#46a302]'
                       }`}

@@ -68,6 +68,29 @@ export function buildSingleLibraryAttendUrl(
 }
 
 /**
+ * Builds the compact first-party scanner URL (https://ekalibrary.xyz/s/<library_code>)
+ * used inside manual WhatsApp messages for Libraries.
+ * Always resolves to the in-built Ekā camera scanner (never bypasses scanning).
+ */
+export function buildShortScannerUrl(
+  baseOrigin: string | undefined,
+  librarySlugOrId: string
+): string {
+  const rawOrigin = String(baseOrigin || '').trim().replace(/\/+$/, '');
+  const isBlockedOrigin =
+    !rawOrigin ||
+    /vercel\.app/i.test(rawOrigin) ||
+    /\.run\.app/i.test(rawOrigin) ||
+    /localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(rawOrigin);
+  const safeOrigin = isBlockedOrigin ? CANONICAL_QR_ORIGIN : rawOrigin;
+  const cleanLib = sanitizeLibraryLookupKey(librarySlugOrId);
+  if (!cleanLib) {
+    return `${safeOrigin}/attend`;
+  }
+  return `${safeOrigin}/s/${encodeURIComponent(cleanLib)}`;
+}
+
+/**
  * Haversine great-circle distance in meters between two WGS84 coordinates.
  */
 export function haversineDistanceMeters(

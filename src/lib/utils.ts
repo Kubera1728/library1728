@@ -4,6 +4,7 @@
  */
 
 import confetti from 'canvas-confetti';
+import { buildShortScannerUrl, CANONICAL_QR_ORIGIN } from './attendanceHelpers';
 import { getIstDateTimeParts } from './shiftTiming';
 
 /**
@@ -238,6 +239,77 @@ export function generateWhatsAppToPhoneUrl(phone: string, message: string): stri
   return generateDirectWhatsAppUrl(phone, message);
 }
 
+function cleanWaText(val: string | undefined | null, fallback: string): string {
+  const cleaned = String(val || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+  return cleaned || fallback;
+}
+
+function cleanWaSeatCode(seatNumber: string | undefined | null): string {
+  const cleaned = String(seatNumber || '')
+    .replace(/\*/g, '')
+    .trim()
+    .replace(/^SEAT\s*#?/i, '')
+    .replace(/^#+/, '')
+    .trim();
+  return cleaned || 'Assigned';
+}
+
+function cleanWaPin(pin: string | undefined | null): string {
+  const cleaned = String(pin || '').replace(/[*`]/g, '').trim();
+  if (!cleaned || cleaned.toLowerCase() === 'not issued') return '';
+  return cleaned;
+}
+
+/**
+ * Shared exact compact WhatsApp layout for Library admission, renewal, and receipt outreach.
+ * Order & spacing:
+ *   Hello <StudentName>, your library seat (<SeatCode>) receipt is ready!
+ *   <blank line>
+ *   Receipt: <short_receipt_url>   (if provided)
+ *   Passcode: <4_digit_pin>        (if provided)
+ *   Scanner: <short_scanner_url>   (if provided)
+ *   <blank line>
+ *   <VenueName>
+ */
+export function formatCompactLibraryReceiptMessage(params: {
+  studentName: string;
+  seatNumber: string;
+  venueName: string;
+  receiptUrl?: string;
+  studentPin?: string;
+  libraryCode?: string;
+  origin?: string;
+}): string {
+  const cleanName = cleanWaText(params.studentName, 'Student');
+  const seatCode = cleanWaSeatCode(params.seatNumber);
+  const cleanVenue = cleanWaText(params.venueName, 'Vidya Library');
+  const cleanReceiptUrl = String(params.receiptUrl || '').trim();
+  const cleanPin = cleanWaPin(params.studentPin);
+  const cleanLibCode = String(params.libraryCode || '').trim();
+  const scannerUrl = cleanLibCode
+    ? buildShortScannerUrl(params.origin || CANONICAL_QR_ORIGIN, cleanLibCode)
+    : `${CANONICAL_QR_ORIGIN}/attend`;
+
+  const detailLines: string[] = [];
+  if (cleanReceiptUrl) {
+    detailLines.push(`Receipt: ${cleanReceiptUrl}`);
+  }
+  if (cleanPin) {
+    detailLines.push(`Passcode: ${cleanPin}`);
+  }
+  if (scannerUrl) {
+    detailLines.push(`Scanner: ${scannerUrl}`);
+  }
+
+  return [
+    `Hello ${cleanName}, your library seat (${seatCode}) receipt is ready!`,
+    '',
+    ...detailLines,
+    '',
+    cleanVenue,
+  ].join('\n');
+}
+
 export function buildStudentReminderMessage(
   studentName: string,
   libraryName: string,
@@ -245,7 +317,8 @@ export function buildStudentReminderMessage(
   endDate: string,
   daysLeft: number,
   studentPin?: string,
-  venueType: 'library' | 'gym' = 'library'
+  venueType: 'library' | 'gym' = 'library',
+  libraryCode?: string
 ): string {
   let urgencyText = '';
   if (daysLeft === 0) {
@@ -255,25 +328,42 @@ export function buildStudentReminderMessage(
   } else if (daysLeft === 2) {
     urgencyText = 'in 2 days';
   } else if (daysLeft < 0) {
-    urgencyText = `expired ${Math.abs(daysLeft)} day(s) ago`;
+    urgencyText = `${Math.abs(daysLeft)} day(s) ago`;
   } else {
     urgencyText = `in ${daysLeft} days`;
   }
 
+  const expiryPhrase =
+    daysLeft < 0
+      ? `expired ${urgencyText} (${formatFriendlyDate(endDate)})`
+      : `expires ${urgencyText} (${formatFriendlyDate(endDate)})`;
+
   const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
   if (isGym) {
-    const cleanName = (studentName || 'Member').replace(/\*/g, '').trim();
-    const cleanGym = (libraryName || 'Ekā Gym').replace(/\*/g, '').trim();
-    return `Hi ${cleanName}! 👋\n\nGentle reminder from *${cleanGym}* (Ekā):\nYour gym membership is expiring *${urgencyText}* (${formatFriendlyDate(endDate)}).\n\nPlease renew your membership to continue your workouts smoothly. 💪`;
+    const cleanName = cleanWaText(studentName, 'Member');
+    const cleanGym = cleanWaText(libraryName, 'Ekā Gym');
+    return [`Hello ${cleanName}, your gym membership ${expiryPhrase}.`, '', cleanGym].join('\n');
   }
 
-  const cleanPin = (studentPin || '').trim();
-  const pinLine =
-    cleanPin && cleanPin !== 'Not Issued'
-      ? `\n• *Student PIN:* \`${cleanPin}\``
-      : '';
+  const cleanName = cleanWaText(studentName, 'Student');
+  const seatCode = cleanWaSeatCode(seatNumber);
+  const cleanVenue = cleanWaText(libraryName, 'Vidya Library');
+  const cleanPin = cleanWaPin(studentPin);
+  const cleanLibCode = String(libraryCode || '').trim();
+  const detailLines: string[] = [];
+  if (cleanPin) {
+    detailLines.push(`Passcode: ${cleanPin}`);
+  }
+  if (cleanLibCode) {
+    detailLines.push(`Scanner: ${buildShortScannerUrl(CANONICAL_QR_ORIGIN, cleanLibCode)}`);
+  }
 
-  return `Hi ${studentName}! 📚\n\nGentle reminder from *${libraryName}* (Ekā):\nYour study seat subscription (*Seat #${seatNumber}*) is expiring *${urgencyText}* (${formatFriendlyDate(endDate)}).${pinLine}\n\nPlease renew your seat reservation to ensure your spot is kept reserved.\n\nKeep up your focused study sessions! 🚀`;
+  const lines = [`Hello ${cleanName}, your library seat (${seatCode}) ${expiryPhrase}.`];
+  if (detailLines.length > 0) {
+    lines.push('', ...detailLines);
+  }
+  lines.push('', cleanVenue);
+  return lines.join('\n');
 }
 
 /**
@@ -287,7 +377,8 @@ export function generateWhatsAppReminderUrl(
   endDate: string,
   daysLeft: number,
   studentPin?: string,
-  venueType: 'library' | 'gym' = 'library'
+  venueType: 'library' | 'gym' = 'library',
+  libraryCode?: string
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
@@ -298,62 +389,36 @@ export function generateWhatsAppReminderUrl(
       endDate,
       daysLeft,
       studentPin,
-      venueType
+      venueType,
+      libraryCode
     )
   );
 }
 
 /**
- * Builds WhatsApp Welcome & Login Credentials URL for newly assigned / active students
+ * Builds WhatsApp Welcome & Credentials URL for newly assigned / active library students
  */
 export function generateWhatsAppWelcomeUrl(
   phone: string,
   studentName: string,
   libraryName: string,
   seatNumber: string,
-  shift: string,
+  _shift: string,
   accessCode: string,
-  loginUrl: string
+  loginUrl: string,
+  libraryCode?: string,
+  receiptUrl?: string
 ): string {
-  const cleanName = (studentName || 'Student').replace(/\*/g, '').trim();
-  const cleanLib = (libraryName || 'Vidya Library').replace(/\*/g, '').trim();
-  const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
-  const cleanLoginUrl = (loginUrl || '').trim();
-  const cleanOrigin = cleanLoginUrl.replace(/\/+$/, '');
-  const attendUrl = cleanOrigin ? `${cleanOrigin}/attend` : '';
-
-  const lines: string[] = [
-    `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 📚`,
-    '',
-    'Your study desk is confirmed:',
-    `• *Seat:* #${cleanSeat}`,
-    `• *Shift:* ${shift}`,
-    `• *Your Passcode (PIN):* *${accessCode}*`,
-    '',
-    '🌐 *Ekā Login Portal:*',
-    cleanLoginUrl,
-  ];
-
-  if (attendUrl) {
-    lines.push(
-      '',
-      '📱 *Attendance Check-In / Check-Out:*',
-      attendUrl,
-      '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera)*'
-    );
-  }
-
-  lines.push(
-    '',
-    '*Daily Check-In / Check-Out Instructions:*',
-    '1. Scan the single Library QR at the Entrance Gate or Study Hall.',
-    '2. Enter your 4-digit passcode (PIN).',
-    '3. Tap Check In when arriving and Check Out when leaving.',
-    '',
-    `- *${cleanLib}*`
-  );
-
-  return generateWhatsAppToPhoneUrl(phone, lines.join('\n'));
+  const message = formatCompactLibraryReceiptMessage({
+    studentName,
+    seatNumber,
+    venueName: libraryName,
+    receiptUrl,
+    studentPin: accessCode,
+    libraryCode,
+    origin: loginUrl || CANONICAL_QR_ORIGIN,
+  });
+  return generateWhatsAppToPhoneUrl(phone, message);
 }
 
 /**
@@ -399,53 +464,40 @@ export function buildStudentJoiningMessage(
   endDate: string,
   accessCode?: string,
   venueType: 'library' | 'gym' = 'library',
-  libraryId?: string
+  libraryId?: string,
+  receiptUrl?: string
 ): string {
   const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
-  const cleanName = (studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
-  const cleanVenue = (libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
-  const cleanPlan = (shift || (isGym ? 'Membership Plan' : 'General Shift')).replace(/\*/g, '').trim();
+  const cleanVenue = cleanWaText(libraryName, isGym ? 'Ekā Gym' : 'Vidya Library');
 
   if (isGym) {
+    const cleanName = cleanWaText(studentName, 'Member');
+    const cleanPlan = cleanWaText(shift, 'Membership Plan');
+    const cleanReceiptUrl = String(receiptUrl || '').trim();
+    const detailLines: string[] = [`Plan: ${cleanPlan}`];
+    if (endDate) {
+      detailLines.push(`Valid Until: ${formatFriendlyDate(endDate)}`);
+    }
+    if (cleanReceiptUrl) {
+      detailLines.push(`Receipt: ${cleanReceiptUrl}`);
+    }
     return [
-      `Welcome to *${cleanVenue}* on *Ekā*, *${cleanName}*! 🎉💪`,
+      `Hello ${cleanName}, your gym membership is active!`,
       '',
-      'Your gym membership is now active:',
-      `• *Plan:* ${cleanPlan}`,
-      `• *Valid Until:* ${formatFriendlyDate(endDate)}`,
+      ...detailLines,
       '',
-      'Wishing you strong and consistent workouts!',
-      '',
-      `- *${cleanVenue}*`,
+      cleanVenue,
     ].join('\n');
   }
 
-  const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
-  const cleanPin = (accessCode || '').trim();
-  const cleanLibId = (libraryId || '').trim();
-  const attendUrl = cleanLibId
-    ? `https://ekalibrary.xyz/attend?lib=${encodeURIComponent(cleanLibId)}`
-    : 'https://ekalibrary.xyz/attend';
-
-  const lines: string[] = [
-    `Welcome to *${cleanVenue}* on *Ekā*, *${cleanName}*! 🎉📚`,
-    '',
-    'We are excited to have you join our study community. Here are your seat details:',
-    `• *Seat:* #${cleanSeat}`,
-    `• *Shift:* ${cleanPlan}`,
-    `• *Valid Until:* ${formatFriendlyDate(endDate)}`,
-    ...(cleanPin && cleanPin !== 'Not Issued'
-      ? [`🔑 *Your Passcode (PIN):* *${cleanPin}*`]
-      : []),
-    '',
-    '📱 *Attendance Check-In / Check-Out:*',
-    attendUrl,
-    '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera, then enter your 4-digit passcode (PIN))*',
-    '',
-    `- *${cleanVenue}*`,
-  ];
-
-  return lines.join('\n');
+  return formatCompactLibraryReceiptMessage({
+    studentName,
+    seatNumber,
+    venueName: cleanVenue,
+    receiptUrl,
+    studentPin: accessCode,
+    libraryCode: libraryId,
+  });
 }
 
 /**
@@ -460,7 +512,8 @@ export function generateWhatsAppJoiningAlertUrl(
   endDate: string,
   accessCode?: string,
   venueType: 'library' | 'gym' = 'library',
-  libraryId?: string
+  libraryId?: string,
+  receiptUrl?: string
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
@@ -472,7 +525,8 @@ export function generateWhatsAppJoiningAlertUrl(
       endDate,
       accessCode,
       venueType,
-      libraryId
+      libraryId,
+      receiptUrl
     )
   );
 }
@@ -484,25 +538,43 @@ export function buildStudentRenewalMessage(
   endDate: string,
   shift?: string,
   studentPin?: string,
-  venueType: 'library' | 'gym' = 'library'
+  venueType: 'library' | 'gym' = 'library',
+  libraryId?: string,
+  receiptUrl?: string
 ): string {
   const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
-  const cleanName = (studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
-  const cleanVenue = (libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
-  const cleanShift = (shift || '').replace(/\*/g, '').trim();
+  const cleanVenue = cleanWaText(libraryName, isGym ? 'Ekā Gym' : 'Vidya Library');
 
   if (isGym) {
-    const planLine = cleanShift ? `\n• *Plan:* ${cleanShift}` : '';
-    return `Hello *${cleanName}*! ✅🎉\n\nYour gym membership at *${cleanVenue}* has been *successfully renewed*!${planLine}\n• *New Validity Until:* ${formatFriendlyDate(endDate)}\n\nThank you for training with *${cleanVenue}* on *Ekā*. Keep up the great momentum! 💪`;
+    const cleanName = cleanWaText(studentName, 'Member');
+    const cleanPlan = cleanWaText(shift, '');
+    const cleanReceiptUrl = String(receiptUrl || '').trim();
+    const detailLines: string[] = [];
+    if (cleanPlan) {
+      detailLines.push(`Plan: ${cleanPlan}`);
+    }
+    if (endDate) {
+      detailLines.push(`Valid Until: ${formatFriendlyDate(endDate)}`);
+    }
+    if (cleanReceiptUrl) {
+      detailLines.push(`Receipt: ${cleanReceiptUrl}`);
+    }
+    const lines = [`Hello ${cleanName}, your gym membership is renewed!`];
+    if (detailLines.length > 0) {
+      lines.push('', ...detailLines);
+    }
+    lines.push('', cleanVenue);
+    return lines.join('\n');
   }
 
-  const shiftLine = cleanShift ? `\n• *Shift:* ${cleanShift}` : '';
-  const cleanPin = (studentPin || '').trim();
-  const pinLine =
-    cleanPin && cleanPin !== 'Not Issued'
-      ? `\n• *Student PIN:* \`${cleanPin}\``
-      : '';
-  return `Hello ${cleanName}! ✅🎉\n\nYour study seat subscription at *${cleanVenue}* (*Seat #${seatNumber}*) has been *successfully renewed*!${shiftLine}\n• *New Validity Until:* ${formatFriendlyDate(endDate)}${pinLine}\n\nThank you for continuing your preparation with *${cleanVenue}* on *Ekā*. Keep up the great momentum! 🚀`;
+  return formatCompactLibraryReceiptMessage({
+    studentName,
+    seatNumber,
+    venueName: cleanVenue,
+    receiptUrl,
+    studentPin,
+    libraryCode: libraryId,
+  });
 }
 
 /**
@@ -516,7 +588,9 @@ export function generateWhatsAppRenewalUrl(
   endDate: string,
   shift?: string,
   studentPin?: string,
-  venueType: 'library' | 'gym' = 'library'
+  venueType: 'library' | 'gym' = 'library',
+  libraryId?: string,
+  receiptUrl?: string
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
@@ -527,7 +601,9 @@ export function generateWhatsAppRenewalUrl(
       endDate,
       shift,
       studentPin,
-      venueType
+      venueType,
+      libraryId,
+      receiptUrl
     )
   );
 }
@@ -544,8 +620,21 @@ export function generateWhatsAppFeeReminderUrl(
   feeAmount: number,
   shift?: string
 ): string {
-  const shiftLine = shift ? `\n• *Shift:* ${shift}` : '';
-  const message = `Hello ${studentName}! 👋\n\nFriendly monthly fee reminder from *${libraryName}*:\n• *Month:* ${monthLabel}\n• *Seat:* #${seatNumber}${shiftLine}\n• *Pending Fee:* ₹${feeAmount}\n\nPlease complete your fee payment at the desk or share confirmation once paid. Thank you! 🙏`;
+  const cleanName = cleanWaText(studentName, 'Student');
+  const cleanVenue = cleanWaText(libraryName, 'Vidya Library');
+  const seatCode = cleanWaSeatCode(seatNumber);
+  const cleanShift = cleanWaText(shift, '');
+  const details = [`Month: ${monthLabel}`, `Pending Fee: ₹${feeAmount}`];
+  if (cleanShift) {
+    details.push(`Shift: ${cleanShift}`);
+  }
+  const message = [
+    `Hello ${cleanName}, your library seat (${seatCode}) fee is pending.`,
+    '',
+    ...details,
+    '',
+    cleanVenue,
+  ].join('\n');
   return generateWhatsAppToPhoneUrl(phone, message);
 }
 

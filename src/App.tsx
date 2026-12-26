@@ -52,6 +52,18 @@ function parseAttendRouteFromLocation(): AttendRouteParams | null {
     return { lib: libParam, fromQr };
   }
 
+  // Compact first-party scanner short route (/s/<lib_code>): ALWAYS camera-first (fromQr: false)
+  const shortScanMatch = (window.location.pathname.replace(/\/+$/, '') || '/').match(/^\/s\/([^/]+)$/i);
+  if (shortScanMatch) {
+    let decodedLib = shortScanMatch[1].trim();
+    try {
+      decodedLib = decodeURIComponent(decodedLib).trim();
+    } catch {
+      // keep raw segment
+    }
+    return { lib: decodedLib, fromQr: false };
+  }
+
   // Forward legacy /scanner?lib=... (with no seat) directly to the single-QR /attend scanner flow
   if ((pathname === '/scanner' || pathname === '/scan') && libParam && !seatParam) {
     window.history.replaceState({}, '', `/attend?lib=${encodeURIComponent(libParam)}`);
@@ -108,10 +120,24 @@ function parseOwnerRouteFromLocation(): string | null {
 
 function parseReceiptRouteFromLocation(): ReceiptRouteParams | null {
   if (typeof window === 'undefined') return null;
-  const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  const rawPath = window.location.pathname.replace(/\/+$/, '') || '/';
+  const pathname = rawPath.toLowerCase();
   const params = new URLSearchParams(window.location.search);
+  const shortReceiptMatch = rawPath.match(/^\/r\/([^/]+)$/i);
+  let shortPathReceiptId = '';
+  if (shortReceiptMatch) {
+    shortPathReceiptId = shortReceiptMatch[1].trim();
+    try {
+      shortPathReceiptId = decodeURIComponent(shortPathReceiptId).trim();
+    } catch {
+      // keep raw segment
+    }
+  }
   const isReceiptPath =
-    pathname === '/r' || pathname === '/receipt' || params.get('receipt') === '1';
+    Boolean(shortPathReceiptId) ||
+    pathname === '/r' ||
+    pathname === '/receipt' ||
+    params.get('receipt') === '1';
   if (!isReceiptPath) return null;
 
   const parseOptNum = (key: string): number | undefined => {
@@ -126,7 +152,7 @@ function parseReceiptRouteFromLocation(): ReceiptRouteParams | null {
 
   return {
     imgUrl: (params.get('img') || params.get('url') || '').trim(),
-    receiptId: (params.get('id') || '').trim(),
+    receiptId: (shortPathReceiptId || params.get('id') || '').trim(),
     venueType,
     studentName: (params.get('name') || params.get('student') || '').trim(),
     seatNo: (params.get('seat') || '').trim(),

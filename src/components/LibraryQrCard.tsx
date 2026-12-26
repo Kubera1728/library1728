@@ -83,9 +83,9 @@ export const LibraryQrCard: React.FC<LibraryQrCardProps> = ({ library }) => {
     [info?.qrCode, info?.slug, info?.id, library.qr_code, library.slug, library.id]
   );
 
-  // Always use https://ekalibrary.xyz/attend?lib=<library_code> (never *.vercel.app)
+  // Printable Library QR encodes &src=qr so phone-camera scans open the 4-digit PIN screen directly
   const attendUrl = useMemo(
-    () => buildSingleLibraryAttendUrl(CANONICAL_QR_ORIGIN, activeKey),
+    () => buildSingleLibraryAttendUrl(CANONICAL_QR_ORIGIN, activeKey, { fromQr: true }),
     [activeKey]
   );
 

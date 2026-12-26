@@ -29,6 +29,7 @@ import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
 
 interface AttendPortalPageProps {
   libraryKey: string;
+  entrySource?: 'qr' | 'link';
   onNavigateHome: () => void;
 }
 
@@ -63,6 +64,7 @@ function formatCountdownMMSS(totalSeconds: number): string {
 
 export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   libraryKey,
+  entrySource = 'link',
   onNavigateHome,
 }) => {
   const [library, setLibrary] = useState<PublicAttendLibraryInfo | null>(null);
@@ -70,7 +72,10 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
   const [libError, setLibError] = useState('');
   const [isGymBlocked, setIsGymBlocked] = useState(false);
 
-  // ALWAYS start in the in-built Ekā camera QR scanner view (never direct PIN entry)
+  // Printed Library QR (?lib=<CODE>&src=qr) bypasses camera scanner completely;
+  // plain /attend?lib=<CODE> links (e.g., WhatsApp) always start at the camera scanner.
+  const [qrDirectPending, setQrDirectPending] = useState(entrySource === 'qr');
+  const qrDirectConsumedRef = useRef(false);
   const [step, setStep] = useState<AttendStep>('scan');
   const [scanToken, setScanToken] = useState('');
   const [scanExpiresAt, setScanExpiresAt] = useState(0);
@@ -124,6 +129,8 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
 
   const returnToScanner = useCallback(
     (message?: string) => {
+      qrDirectConsumedRef.current = true;
+      setQrDirectPending(false);
       setScanToken('');
       setScanExpiresAt(0);
       setScanSecondsLeft(0);
@@ -260,9 +267,102 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
     [library, libraryKey, stopCameraStream]
   );
 
-  // Live camera QR scanner loop — strictly active only when library loaded & step === 'scan'
+  // Direct QR entry (?lib=<CODE>&src=qr): exchange QR param for short-lived scanToken
+  // immediately without opening the camera scanner (single-scan UX).
   useEffect(() => {
-    if (loadingLib || libError || isGymBlocked || !library || step !== 'scan' || confirmation) {
+    if (entrySource !== 'qr' || qrDirectConsumedRef.current) {
+      setQrDirectPending(false);
+      return;
+    }
+    if (loadingLib || libError || isGymBlocked || !library) {
+      if (!loadingLib && (libError || isGymBlocked)) {
+        qrDirectConsumedRef.current = true;
+        setQrDirectPending(false);
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const currentUrl =
+      typeof window !== 'undefined'
+        ? window.location.href
+        : `https://ekalibrary.xyz/attend?lib=${encodeURIComponent(libraryKey)}&src=qr`;
+
+    fetch('/api/attend/verify-scan', {
+      method: 'POST',
+      headers: getSupabaseHeaders(),
+      signal: controller.signal,
+      body: JSON.stringify({
+        lib: library.id || libraryKey.trim(),
+        scannedPayload: currentUrl,
+        source: 'qr_direct',
+      }),
+    })
+      .then(async (res) => {
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok || !payload?.scanToken) {
+          throw new Error(
+            payload?.error || 'Could not verify this Library QR automatically. Please scan it below.'
+          );
+        }
+        return payload;
+      })
+      .then((payload) => {
+        if (cancelled) return;
+        qrDirectConsumedRef.current = true;
+        const expiresAt =
+          typeof payload.expiresAt === 'number'
+            ? payload.expiresAt
+            : Date.now() + (Number(payload.ttlSeconds) || 180) * 1000;
+        setScanToken(String(payload.scanToken));
+        setScanExpiresAt(expiresAt);
+        setScanSecondsLeft(Math.max(1, Math.ceil((expiresAt - Date.now()) / 1000)));
+        setPin('');
+        setErrorMsg('');
+        setErrorCode('');
+        setErrorShiftWindow('');
+        setQrDirectPending(false);
+        setStep('pin');
+        playSound('success');
+
+        // Clean src=qr from the address bar once unlocked so sharing/bookmarking the URL
+        // won't accidentally bypass the scanner later.
+        if (typeof window !== 'undefined') {
+          const cleanCode = (library.qrCode || library.slug || libraryKey || library.id || '').trim();
+          const cleanPath = cleanCode
+            ? `/attend?lib=${encodeURIComponent(cleanCode)}`
+            : '/attend';
+          window.history.replaceState({}, '', cleanPath);
+        }
+      })
+      .catch((err: any) => {
+        if (cancelled || err?.name === 'AbortError') return;
+        qrDirectConsumedRef.current = true;
+        setQrDirectPending(false);
+        setScanError(
+          err?.message || 'Could not verify this Library QR automatically. Please scan it below.'
+        );
+        setStep('scan');
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [entrySource, loadingLib, libError, isGymBlocked, library, libraryKey]);
+
+  // Live camera QR scanner loop — strictly active only when library loaded, NOT from direct QR, & step === 'scan'
+  useEffect(() => {
+    if (
+      loadingLib ||
+      libError ||
+      isGymBlocked ||
+      !library ||
+      qrDirectPending ||
+      step !== 'scan' ||
+      confirmation
+    ) {
       stopCameraStream();
       return;
     }
@@ -421,6 +521,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
     libError,
     isGymBlocked,
     library,
+    qrDirectPending,
     step,
     confirmation,
     facingMode,
@@ -641,10 +742,12 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
       </header>
 
       <main className="flex-1 w-full max-w-md mx-auto px-4 pb-8 flex flex-col justify-center">
-        {loadingLib ? (
+        {loadingLib || (qrDirectPending && !libError && !isGymBlocked) ? (
           <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-8 text-center flex flex-col items-center gap-3">
             <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
-            <p className="text-sm font-semibold text-slate-600">Loading library scanner...</p>
+            <p className="text-sm font-semibold text-slate-600">
+              {qrDirectPending ? 'Opening passcode check-in...' : 'Loading library scanner...'}
+            </p>
           </div>
         ) : libError ? (
           <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-6 text-center space-y-4">

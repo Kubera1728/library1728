@@ -106,7 +106,29 @@ function extractLibCodeFromQrPayload(rawPayload: string): string {
 
   return sanitizeLibKey(trimmed);
 }
+function hasDirectQrVerificationFlag(rawPayload: string): boolean {
+  const trimmed = String(rawPayload || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const src = (parsed.searchParams.get('src') || parsed.searchParams.get('source') || '')
+      .trim()
+      .toLowerCase();
+    return src === 'qr';
+  } catch {
+    if (!trimmed.includes('src=') && !trimmed.includes('source=')) return false;
+    const qs = trimmed.includes('?') ? trimmed.split('?')[1] : trimmed;
+    try {
+      const params = new URLSearchParams(qs);
+      const src = (params.get('src') || params.get('source') || '').trim().toLowerCase();
+      return src === 'qr';
+    } catch {
+      return false;
+    }
+  }
+}
 
+export const _testOnly = { extractLibCodeFromQrPayload, hasDirectQrVerificationFlag };
 function getScanTokenSecret(): string {
   const configured = pickEnv(
     'ATTEND_SCAN_SECRET',
@@ -179,11 +201,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const rawLib = String(body.lib || body.libraryId || '').trim();
   const libKey = sanitizeLibKey(rawLib);
   const scannedPayload = String(body.scannedPayload || body.qrPayload || '').trim();
+  const source = String(body.source || '').trim().toLowerCase();
 
   if (!libKey || !scannedPayload) {
     sendJson(res, 400, {
       code: 'QR_MISSING',
       error: 'Scan the official Library QR code to unlock attendance check-in.',
+    });
+    return;
+  }
+
+  if (source === 'qr_direct' && !hasDirectQrVerificationFlag(scannedPayload)) {
+    sendJson(res, 400, {
+      code: 'QR_PARAM_REQUIRED',
+      error: 'Please scan the official printed Library QR code to open check-in directly.',
     });
     return;
   }

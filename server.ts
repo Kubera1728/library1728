@@ -1766,6 +1766,7 @@ async function startServer() {
     const rawLib = String(body.lib || body.libraryId || '').trim();
     const libKey = sanitizeLibraryLookupKey(rawLib);
     const scannedPayload = String(body.scannedPayload || body.qrPayload || '').trim();
+    const source = String(body.source || '').trim().toLowerCase();
 
     if (!libKey || !scannedPayload) {
       res.status(400).json({
@@ -1773,6 +1774,29 @@ async function startServer() {
         error: 'Scan the official Library QR code to unlock attendance check-in.',
       });
       return;
+    }
+
+    if (source === 'qr_direct') {
+      let hasQrSrc = false;
+      try {
+        const parsed = new URL(scannedPayload);
+        const s = (parsed.searchParams.get('src') || parsed.searchParams.get('source') || '')
+          .trim()
+          .toLowerCase();
+        hasQrSrc = s === 'qr';
+      } catch {
+        const qs = scannedPayload.includes('?') ? scannedPayload.split('?')[1] : scannedPayload;
+        const params = new URLSearchParams(qs);
+        const s = (params.get('src') || params.get('source') || '').trim().toLowerCase();
+        hasQrSrc = s === 'qr';
+      }
+      if (!hasQrSrc) {
+        res.status(400).json({
+          code: 'QR_PARAM_REQUIRED',
+          error: 'Please scan the official printed Library QR code to open check-in directly.',
+        });
+        return;
+      }
     }
 
     try {

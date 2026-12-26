@@ -22,7 +22,12 @@ interface ScanRouteParams {
   migratedFromLegacyScan?: boolean;
 }
 
-function parseAttendRouteFromLocation(): string | null {
+interface AttendRouteParams {
+  lib: string;
+  fromQr: boolean;
+}
+
+function parseAttendRouteFromLocation(): AttendRouteParams | null {
   if (typeof window === 'undefined') return null;
   const pathname = (window.location.pathname.replace(/\/+$/, '') || '/').toLowerCase();
   const params = new URLSearchParams(window.location.search);
@@ -40,15 +45,17 @@ function parseAttendRouteFromLocation(): string | null {
     params.get('seat_id') ||
     ''
   ).trim();
+  const srcParam = (params.get('src') || params.get('source') || '').trim().toLowerCase();
+  const fromQr = Boolean(libParam) && srcParam === 'qr';
 
   if (pathname === '/attend' || pathname === '/check-in' || params.get('attend') === '1') {
-    return libParam;
+    return { lib: libParam, fromQr };
   }
 
-  // Forward legacy /scanner?lib=... (with no seat) directly to the single-QR /attend flow
+  // Forward legacy /scanner?lib=... (with no seat) directly to the single-QR /attend scanner flow
   if ((pathname === '/scanner' || pathname === '/scan') && libParam && !seatParam) {
     window.history.replaceState({}, '', `/attend?lib=${encodeURIComponent(libParam)}`);
-    return libParam;
+    return { lib: libParam, fromQr: false };
   }
 
   return null;
@@ -160,7 +167,7 @@ export default function App() {
     }
   });
 
-  const [attendRouteLib, setAttendRouteLib] = useState<string | null>(() =>
+  const [attendRouteLib, setAttendRouteLib] = useState<AttendRouteParams | null>(() =>
     parseAttendRouteFromLocation()
   );
   const [scanRoute, setScanRoute] = useState<ScanRouteParams | null>(() =>
@@ -307,7 +314,8 @@ export default function App() {
           <PublicReceiptViewPage route={receiptRoute} onNavigateHome={navigateToHome} />
         ) : attendRouteLib !== null ? (
           <AttendPortalPage
-            libraryKey={attendRouteLib}
+            libraryKey={attendRouteLib.lib}
+            entrySource={attendRouteLib.fromQr ? 'qr' : 'link'}
             onNavigateHome={navigateToHome}
           />
         ) : scanRoute ? (

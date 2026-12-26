@@ -41,12 +41,16 @@ export function sanitizeLibraryLookupKey(raw: string): string {
 export const CANONICAL_QR_ORIGIN = 'https://ekalibrary.xyz';
 
 /**
- * Builds the canonical single-Library QR URL pointing to https://ekalibrary.xyz/attend?lib=<library_code>.
+ * Builds the canonical single-Library attendance URL pointing to https://ekalibrary.xyz/attend?lib=<library_code>.
+ * When `options.fromQr` is true (printable QR & 1-up A4 PDF), appends `&src=qr` so scanning with a
+ * phone camera opens the 4-digit PIN screen directly without opening the in-built camera scanner again.
+ * WhatsApp receipt links omit `src=qr` so they always open the in-built Ekā camera scanner first.
  * Never emits *.vercel.app or temporary preview origins.
  */
 export function buildSingleLibraryAttendUrl(
   baseOrigin: string | undefined,
-  librarySlugOrId: string
+  librarySlugOrId: string,
+  options?: { fromQr?: boolean }
 ): string {
   const rawOrigin = String(baseOrigin || '').trim().replace(/\/+$/, '');
   const isBlockedOrigin =
@@ -56,9 +60,11 @@ export function buildSingleLibraryAttendUrl(
     /localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(rawOrigin);
   const safeOrigin = isBlockedOrigin ? CANONICAL_QR_ORIGIN : rawOrigin;
   const cleanLib = sanitizeLibraryLookupKey(librarySlugOrId);
-  return cleanLib
-    ? `${safeOrigin}/attend?lib=${encodeURIComponent(cleanLib)}`
-    : `${safeOrigin}/attend`;
+  if (!cleanLib) {
+    return `${safeOrigin}/attend`;
+  }
+  const suffix = options?.fromQr ? '&src=qr' : '';
+  return `${safeOrigin}/attend?lib=${encodeURIComponent(cleanLib)}${suffix}`;
 }
 
 /**

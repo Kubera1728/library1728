@@ -58,7 +58,9 @@ import { buildCanonicalSeatLabels } from '../lib/masterQrPdfBuilder';
 import { normalizeSeatLabel } from '../lib/seatQrGenerator';
 import { getIstDateTimeParts } from '../lib/shiftTiming';
 import {
+  buildStudentJoiningMessage,
   buildStudentReminderMessage,
+  buildStudentRenewalMessage,
   calculateDaysRemaining,
   formatFriendlyDate,
   generatePhoneCallUrl,
@@ -68,12 +70,17 @@ import {
   generateWhatsAppToPhoneUrl,
   generateWhatsAppWelcomeUrl,
   getIstCalendarDaysRemaining,
+  getIstDateDaysAgo,
+  getStudentAdmissionIstDate,
   getStudentExitDate,
   getStudentJoinedDate,
+  getStudentRenewalIstDate,
   getWhatsAppLinkProps,
   isDueForMorningRenewalOutreach,
   isExpiringAlertDismissed,
   isExpiringAlertSent,
+  isJoinAlertSent,
+  isRenewAlertSent,
   isStudentExited,
   playSound,
   fireDuolingoConfetti,
@@ -100,7 +107,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [allStudents, setAllStudents] = useState<Student[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
-  const [alertView, setAlertView] = useState<'renewals' | 'licenses'>('renewals');
+  const [alertView, setAlertView] = useState<'expiring' | 'admissions' | 'renewals' | 'licenses'>('expiring');
+  const [admissionDaysWindow, setAdmissionDaysWindow] = useState<0 | 3 | 7>(0);
+  const [renewalDaysWindow, setRenewalDaysWindow] = useState<0 | 3 | 7>(0);
 
   // Filter & Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -113,6 +122,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [codePage, setCodePage] = useState(0);
   const [alertPage, setAlertPage] = useState(0);
   const [renewalAlertPage, setRenewalAlertPage] = useState(0);
+  const [admissionAlertPage, setAdmissionAlertPage] = useState(0);
+  const [recentRenewalAlertPage, setRecentRenewalAlertPage] = useState(0);
   const [studentAlertSearch, setStudentAlertSearch] = useState('');
   const [sentLicenseIds, setSentLicenseIds] = useState<string[]>([]);
   const [isDesktop, setIsDesktop] = useState(() =>
@@ -136,7 +147,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [expiringStudent, setExpiringStudent] = useState(false);
   const [expireStudentError, setExpireStudentError] = useState<string | null>(null);
   const [selectedStudentAlertModal, setSelectedStudentAlertModal] = useState<{
-    alert: RenewalAlert;
+    kind: 'expiring' | 'admission' | 'renewal';
+    student: Student;
+    libraryName: string;
+    venueType: VenueType;
+    renewalDateKey?: string | null;
     badgeText: string;
     badgeClass: string;
     defaultMessage: string;
@@ -346,7 +361,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const [libsRes, logsRes, studsRes] = await Promise.allSettled([
         dataService.getAllLibraries(),
         dataService.getAllLogins(),
-        dataService.getAllStudents(),
+        dataService.getStudentsForAdminAlerts(),
       ]);
 
       if (libsRes.status === 'fulfilled') setLibraries(libsRes.value);
@@ -391,7 +406,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const [libsRes, studsRes, logsRes] = await Promise.allSettled([
         dataService.getAllLibraries(),
-        dataService.getAllStudents(),
+        dataService.getStudentsForAdminAlerts(),
         dataService.getAllLogins(),
       ]);
       if (libsRes.status === 'fulfilled') setLibraries(libsRes.value);
@@ -460,7 +475,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     setRenewalAlertPage(0);
-  }, [studentAlertSearch]);
+    setAdmissionAlertPage(0);
+    setRecentRenewalAlertPage(0);
+  }, [studentAlertSearch, admissionDaysWindow, renewalDaysWindow]);
 
   const handleSwitchTab = (tab: AdminTab) => {
     if (selectedLibrary) {
@@ -822,7 +839,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     key: string;
     student: Student;
     libraryName: string;
+    venueType: VenueType;
     daysLeft: number;
+  }
+
+  interface OutreachAlertItem {
+    key: string;
+    student: Student;
+    libraryName: string;
+    venueType: VenueType;
+    eventDateKey: string;
+    daysAgo: number;
   }
 
   const getStudentCodeForAlert = (student: Pick<Student, 'id' | 'student_pin'>) => {
@@ -835,24 +862,63 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const todayIstDateKey = getIstDateTimeParts().dateKey;
-  const libraryNameById = new Map(libraries.map((l) => [l.id, l.name]));
+  const libraryById = new Map(libraries.map((l) => [l.id, l]));
   const renewalAlerts: RenewalAlert[] = [];
+  const admissionAlerts: OutreachAlertItem[] = [];
+  const recentRenewalAlerts: OutreachAlertItem[] = [];
 
   for (const st of allStudents) {
     if (isStudentExited(st)) continue;
-    if (!isDueForMorningRenewalOutreach(st.subscription_end)) continue;
-    if (isExpiringAlertDismissed(st)) continue;
+    const lib = libraryById.get(st.library_id);
+    const venueType = normalizeVenueType(lib?.venue_type);
+    const libraryName = lib?.name || (venueType === 'gym' ? 'Gym Venue' : 'Study Library');
 
-    const daysLeft = getIstCalendarDaysRemaining(st.subscription_end) ?? 0;
-    renewalAlerts.push({
-      key: `renewal_${st.id}`,
-      student: st,
-      libraryName: libraryNameById.get(st.library_id) || 'Study Library',
-      daysLeft,
-    });
+    // 1. Existing Expiring Today / Overdue queue (IST midnight boundary)
+    if (isDueForMorningRenewalOutreach(st.subscription_end) && !isExpiringAlertDismissed(st)) {
+      const daysLeft = getIstCalendarDaysRemaining(st.subscription_end) ?? 0;
+      renewalAlerts.push({
+        key: `renewal_${st.id}`,
+        student: st,
+        libraryName,
+        venueType,
+        daysLeft,
+      });
+    }
+
+    // 2. New Admissions queue (IST day window)
+    const admissionDateKey = getStudentAdmissionIstDate(st);
+    if (admissionDateKey) {
+      const admDaysAgo = getIstDateDaysAgo(admissionDateKey, todayIstDateKey);
+      if (admDaysAgo !== null && admDaysAgo >= 0 && admDaysAgo <= admissionDaysWindow) {
+        admissionAlerts.push({
+          key: `admission_${st.id}`,
+          student: st,
+          libraryName,
+          venueType,
+          eventDateKey: admissionDateKey,
+          daysAgo: admDaysAgo,
+        });
+      }
+    }
+
+    // 3. Recent Renewals queue (IST day window)
+    const renewalDateKey = getStudentRenewalIstDate(st);
+    if (renewalDateKey) {
+      const renDaysAgo = getIstDateDaysAgo(renewalDateKey, todayIstDateKey);
+      if (renDaysAgo !== null && renDaysAgo >= 0 && renDaysAgo <= renewalDaysWindow) {
+        recentRenewalAlerts.push({
+          key: `recent_renewal_${st.id}`,
+          student: st,
+          libraryName,
+          venueType,
+          eventDateKey: renewalDateKey,
+          daysAgo: renDaysAgo,
+        });
+      }
+    }
   }
 
-  // Overdue first (most overdue at top), then Expiring Today, then library / seat / name
+  // Overdue first (most overdue at top), then Expiring Today, then venue / name
   renewalAlerts.sort((a, b) => {
     if (a.daysLeft !== b.daysLeft) return a.daysLeft - b.daysLeft;
     const libDiff = a.libraryName.localeCompare(b.libraryName);
@@ -860,36 +926,111 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return (a.student.name || '').localeCompare(b.student.name || '');
   });
 
+  // Newest admissions & renewals first, then venue / name
+  const sortByNewestEvent = (a: OutreachAlertItem, b: OutreachAlertItem) => {
+    if (a.daysAgo !== b.daysAgo) return a.daysAgo - b.daysAgo;
+    const createdA = a.student.created_at || '';
+    const createdB = b.student.created_at || '';
+    if (createdA && createdB && createdA !== createdB) return createdB.localeCompare(createdA);
+    const libDiff = a.libraryName.localeCompare(b.libraryName);
+    if (libDiff !== 0) return libDiff;
+    return (a.student.name || '').localeCompare(b.student.name || '');
+  };
+  admissionAlerts.sort(sortByNewestEvent);
+  recentRenewalAlerts.sort(sortByNewestEvent);
+
   const studentAlertQuery = studentAlertSearch.trim().toLowerCase();
-  const filteredRenewalAlerts = renewalAlerts.filter((a) => {
+  const matchesAlertSearch = (st: Student, venueName: string) => {
     if (!studentAlertQuery) return true;
     return (
-      (a.student.name || '').toLowerCase().includes(studentAlertQuery) ||
-      (a.libraryName || '').toLowerCase().includes(studentAlertQuery) ||
-      (a.student.seat_number || '').toLowerCase().includes(studentAlertQuery) ||
-      (a.student.shift || '').toLowerCase().includes(studentAlertQuery) ||
-      (a.student.phone || '').includes(studentAlertQuery)
+      (st.name || '').toLowerCase().includes(studentAlertQuery) ||
+      (venueName || '').toLowerCase().includes(studentAlertQuery) ||
+      (st.seat_number || '').toLowerCase().includes(studentAlertQuery) ||
+      (st.shift || '').toLowerCase().includes(studentAlertQuery) ||
+      (st.phone || '').includes(studentAlertQuery)
     );
-  });
+  };
+
+  const filteredRenewalAlerts = renewalAlerts.filter((a) =>
+    matchesAlertSearch(a.student, a.libraryName)
+  );
+  const filteredAdmissionAlerts = admissionAlerts.filter((a) =>
+    matchesAlertSearch(a.student, a.libraryName)
+  );
+  const filteredRecentRenewalAlerts = recentRenewalAlerts.filter((a) =>
+    matchesAlertSearch(a.student, a.libraryName)
+  );
 
   // Mark a renewal reminder as sent via manual WhatsApp (persists [EXPIRING_SENT:<date>] in Supabase)
-  const handleMarkRenewalAlertSent = async (alert: RenewalAlert) => {
-    const tag = `EXPIRING_SENT:${alert.student.subscription_end}`;
+  const handleMarkRenewalAlertSent = async (student: Student) => {
+    const tag = `EXPIRING_SENT:${student.subscription_end}`;
     const token = `[${tag}]`;
-    let nextNotes = (alert.student.notes || '')
+    let nextNotes = (student.notes || '')
       .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
       .trim();
     nextNotes = nextNotes ? `${nextNotes} ${token}` : token;
 
     setAllStudents((prev) =>
-      prev.map((s) => (s.id === alert.student.id ? { ...s, notes: nextNotes } : s))
+      prev.map((s) => (s.id === student.id ? { ...s, notes: nextNotes } : s))
     );
     playSound('success');
 
     try {
-      await dataService.markStudentAlertTag(alert.student, tag);
+      await dataService.markStudentAlertTag(student, tag);
     } catch (err: any) {
       setActionError(`Error updating renewal alert status: ${err.message}`);
+    }
+  };
+
+  const handleMarkAdmissionAlertSent = async (student: Student) => {
+    const nowIso = new Date().toISOString();
+    const cleanedNotes = (student.notes || '')
+      .replace(/\s*\[JOIN_SENT(?::[^\]]*)?\]/gi, '')
+      .trim();
+    const nextNotes = cleanedNotes ? `${cleanedNotes} [JOIN_SENT]` : '[JOIN_SENT]';
+
+    setAllStudents((prev) =>
+      prev.map((s) =>
+        s.id === student.id
+          ? { ...s, notes: nextNotes, admission_wa_sent_at: nowIso }
+          : s
+      )
+    );
+    playSound('success');
+
+    try {
+      await dataService.markStudentOutreachSent(student, 'admission');
+    } catch (err: any) {
+      setActionError(`Error updating admission sent status: ${err.message}`);
+    }
+  };
+
+  const handleMarkRecentRenewalSent = async (student: Student, renewalDateKey?: string | null) => {
+    const nowIso = new Date().toISOString();
+    const tag = renewalDateKey ? `[RENEW_SENT:${renewalDateKey}]` : '[RENEW_SENT]';
+    const cleanedNotes = (student.notes || '')
+      .replace(/\s*\[RENEW_SENT(?::[^\]]*)?\]/gi, '')
+      .trim();
+    const nextNotes = cleanedNotes ? `${cleanedNotes} ${tag}` : tag;
+
+    setAllStudents((prev) =>
+      prev.map((s) =>
+        s.id === student.id
+          ? {
+              ...s,
+              notes: nextNotes,
+              renewal_wa_sent_at: nowIso,
+              ...(renewalDateKey ? { last_renewed_at: renewalDateKey } : {}),
+            }
+          : s
+      )
+    );
+    playSound('success');
+
+    try {
+      await dataService.markStudentOutreachSent(student, 'renewal', renewalDateKey);
+    } catch (err: any) {
+      setActionError(`Error updating renewal sent status: ${err.message}`);
     }
   };
 
@@ -923,7 +1064,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     safeRenewalAlertPage * RENEWAL_ALERTS_PER_PAGE + RENEWAL_ALERTS_PER_PAGE
   );
 
-  const totalAlertsCount = renewalAlerts.length + attentionLibraries.length;
+  const totalAdmissionAlertPages = Math.max(1, Math.ceil(filteredAdmissionAlerts.length / RENEWAL_ALERTS_PER_PAGE));
+  const safeAdmissionAlertPage = Math.min(admissionAlertPage, totalAdmissionAlertPages - 1);
+  const visibleAdmissionAlerts = filteredAdmissionAlerts.slice(
+    safeAdmissionAlertPage * RENEWAL_ALERTS_PER_PAGE,
+    safeAdmissionAlertPage * RENEWAL_ALERTS_PER_PAGE + RENEWAL_ALERTS_PER_PAGE
+  );
+
+  const totalRecentRenewalPages = Math.max(1, Math.ceil(filteredRecentRenewalAlerts.length / RENEWAL_ALERTS_PER_PAGE));
+  const safeRecentRenewalPage = Math.min(recentRenewalAlertPage, totalRecentRenewalPages - 1);
+  const visibleRecentRenewalAlerts = filteredRecentRenewalAlerts.slice(
+    safeRecentRenewalPage * RENEWAL_ALERTS_PER_PAGE,
+    safeRecentRenewalPage * RENEWAL_ALERTS_PER_PAGE + RENEWAL_ALERTS_PER_PAGE
+  );
+
+  const totalAlertsCount =
+    renewalAlerts.length +
+    admissionAlerts.length +
+    recentRenewalAlerts.length +
+    attentionLibraries.length;
 
   // Helpers & Pagination for Dedicated Library Management Page
   const getStudentAccessCode = (studentId: string) => {
@@ -1131,7 +1290,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setAlertView(renewalAlerts.length > 0 ? 'renewals' : 'licenses');
+                    setAlertView(renewalAlerts.length > 0 ? 'expiring' : 'licenses');
                     handleSwitchTab('alerts');
                   }}
                   className={`p-3.5 sm:p-4 duo-card text-left cursor-pointer transition-colors flex flex-col justify-between ${
@@ -1163,7 +1322,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setAlertView('renewals');
+                      setAlertView('expiring');
                       handleSwitchTab('alerts');
                     }}
                     className="p-2.5 sm:p-3 rounded-2xl bg-amber-50 border-2 border-amber-200 hover:border-amber-400 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors shrink-0"
@@ -1991,17 +2150,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setAlertView('expiring')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer truncate ${
+                    alertView === 'expiring'
+                      ? 'bg-white text-[#e08500] shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Expiring ({renewalAlerts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAlertView('admissions')}
+                  className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer truncate ${
+                    alertView === 'admissions'
+                      ? 'bg-white text-[#1899d6] shadow-xs'
+                      : 'text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  New Admissions ({admissionAlerts.length})
+                </button>
                 <button
                   type="button"
                   onClick={() => setAlertView('renewals')}
                   className={`py-1.5 px-2 rounded-lg text-[11px] font-black transition-all cursor-pointer truncate ${
                     alertView === 'renewals'
-                      ? 'bg-white text-[#e08500] shadow-xs'
+                      ? 'bg-white text-[#46a302] shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Students ({renewalAlerts.length})
+                  Renewals ({recentRenewalAlerts.length})
                 </button>
                 <button
                   type="button"
@@ -2018,7 +2199,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Single Manual List: Subscription Renewals / Expiring Today (Midnight IST Day Boundary) */}
-            {alertView === 'renewals' && (
+            {alertView === 'expiring' && (
               <>
                 <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
                   <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
@@ -2044,7 +2225,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             type="text"
                             value={studentAlertSearch}
                             onChange={(e) => setStudentAlertSearch(e.target.value)}
-                            placeholder="Search student, library, seat..."
+                            placeholder="Search name, venue, plan..."
                             aria-label="Search expiring subscriptions"
                             className="w-full pl-7 pr-7 py-1.5 rounded-lg border border-slate-200 bg-white focus:border-[#1cb0f6] focus:outline-hidden text-[11px] font-bold text-slate-700"
                           />
@@ -2072,7 +2253,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </h3>
                         <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
                           {studentAlertQuery
-                            ? 'Try another student name, library, seat number, or phone.'
+                            ? 'Try another name, venue, seat/plan, or phone.'
                             : 'No active subscriptions are expiring today (from 12:00 AM IST) or overdue for manual follow-up.'}
                         </p>
                         {studentAlertQuery && (
@@ -2089,7 +2270,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
                         {visibleRenewalAlerts.map((alert) => {
                           const st = alert.student;
-                          const studentPin = getStudentCodeForAlert(st);
+                          const isGym = alert.venueType === 'gym';
+                          const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
                           const isOverdue = alert.daysLeft < 0;
                           const badgeText = isOverdue
                             ? `OVERDUE ${Math.abs(alert.daysLeft)}D`
@@ -2100,10 +2282,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           const defaultMessage = buildStudentReminderMessage(
                             st.name,
                             alert.libraryName,
-                            st.seat_number,
+                            isGym ? '' : st.seat_number,
                             st.subscription_end,
                             alert.daysLeft,
-                            studentPin
+                            studentPin,
+                            alert.venueType
                           );
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
@@ -2119,6 +2302,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate leading-tight">
                                     {st.name}
                                   </span>
+                                  {isGym && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-700 border-slate-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      GYM
+                                    </span>
+                                  )}
                                   <span
                                     className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-tight shrink-0 ${badgeClass}`}
                                   >
@@ -2134,10 +2322,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                                 <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
                                   <span className="font-bold text-slate-600">{alert.libraryName}</span>
-                                  <span aria-hidden="true"> · </span>
-                                  <span>Seat #{st.seat_number}</span>
-                                  <span aria-hidden="true"> · </span>
-                                  <span>{shiftShort}</span>
+                                  {!isGym && st.seat_number && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>Seat #{st.seat_number}</span>
+                                    </>
+                                  )}
+                                  {shiftShort && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>{shiftShort}</span>
+                                    </>
+                                  )}
                                   <span aria-hidden="true"> · </span>
                                   <span>Ends {formatFriendlyDate(st.subscription_end)}</span>
                                 </div>
@@ -2150,7 +2346,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     playSound('pop');
                                     setEditStudentAlertText(defaultMessage);
                                     setSelectedStudentAlertModal({
-                                      alert,
+                                      kind: 'expiring',
+                                      student: st,
+                                      libraryName: alert.libraryName,
+                                      venueType: alert.venueType,
                                       badgeText,
                                       badgeClass,
                                       defaultMessage,
@@ -2165,7 +2364,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                                 <a
                                   {...getWhatsAppLinkProps(waUrl)}
-                                  onClick={() => void handleMarkRenewalAlertSent(alert)}
+                                  onClick={() => void handleMarkRenewalAlertSent(st)}
                                   className={
                                     alreadySent
                                       ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
@@ -2199,7 +2398,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   type="button"
                                   onClick={() => void handleAcknowledgeRenewalAlert(alert)}
                                   className="w-8 h-8 rounded-full bg-white hover:bg-emerald-50 text-slate-500 hover:text-emerald-700 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                                  title="Mark done (keep student active)"
+                                  title="Mark done (keep active)"
                                   aria-label={`Mark done for ${st.name}`}
                                 >
                                   <Check className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -2216,8 +2415,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     });
                                   }}
                                   className="w-8 h-8 rounded-full bg-white hover:bg-rose-50 text-slate-500 hover:text-rose-600 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
-                                  title="Expire subscription & vacate seat"
-                                  aria-label={`Expire subscription and vacate seat for ${st.name}`}
+                                  title={isGym ? 'Expire membership' : 'Expire subscription & vacate seat'}
+                                  aria-label={`Expire subscription for ${st.name}`}
                                 >
                                   <UserX className="w-3.5 h-3.5" />
                                 </button>
@@ -2254,6 +2453,498 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setRenewalAlertPage((p) => Math.min(totalRenewalAlertPages - 1, p + 1));
                       }}
                       disabled={safeRenewalAlertPage >= totalRenewalAlertPages - 1}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* New Admissions Outreach Queue (IST Date Window) */}
+            {alertView === 'admissions' && (
+              <>
+                <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
+                  <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-[#3c3c3c] truncate">
+                          New Admissions Outreach
+                        </div>
+                        <div className="text-[10px] font-bold text-slate-500 flex items-center gap-1.5 flex-wrap tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-sky-700">
+                            <Clock className="w-3 h-3" />
+                            <span>
+                              {admissionDaysWindow === 0
+                                ? `IST Today (${formatFriendlyDate(todayIstDateKey)})`
+                                : `Last ${admissionDaysWindow} Days (IST)`}
+                            </span>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{filteredAdmissionAlerts.length} joined</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
+                        <div className="inline-flex items-center gap-0.5 p-0.5 bg-white border border-slate-200 rounded-lg">
+                          {([0, 3, 7] as const).map((days) => (
+                            <button
+                              key={days}
+                              type="button"
+                              onClick={() => {
+                                playSound('pop');
+                                setAdmissionDaysWindow(days);
+                              }}
+                              className={`px-2 py-1 rounded-md text-[10px] font-black cursor-pointer whitespace-nowrap transition-colors ${
+                                admissionDaysWindow === days
+                                  ? 'bg-[#1cb0f6] text-white'
+                                  : 'text-slate-500 hover:text-slate-800'
+                              }`}
+                            >
+                              {days === 0 ? 'Today' : `${days}d`}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="relative w-full sm:w-44 shrink-0">
+                          <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={studentAlertSearch}
+                            onChange={(e) => setStudentAlertSearch(e.target.value)}
+                            placeholder="Search admissions..."
+                            aria-label="Search new admissions"
+                            className="w-full pl-7 pr-6 py-1 rounded-lg border border-slate-200 bg-white focus:border-[#1cb0f6] focus:outline-hidden text-[11px] font-bold text-slate-700"
+                          />
+                          {studentAlertSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setStudentAlertSearch('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                              aria-label="Clear search"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {filteredAdmissionAlerts.length === 0 ? (
+                      <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
+                        <CheckCircle2 className="w-10 h-10 text-[#1cb0f6] mb-2" />
+                        <h3 className="font-display text-base font-black text-[#3c3c3c]">
+                          {studentAlertQuery ? 'No Matching Admissions' : 'No New Admissions Yet'}
+                        </h3>
+                        <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
+                          {studentAlertQuery
+                            ? 'Try another name, venue, plan, or phone.'
+                            : admissionDaysWindow === 0
+                            ? 'No new members or students added today (IST). Switch to 3d or 7d to view recent admissions.'
+                            : `No new admissions found in the last ${admissionDaysWindow} days (IST).`}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
+                        {visibleAdmissionAlerts.map((item) => {
+                          const st = item.student;
+                          const isGym = item.venueType === 'gym';
+                          const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
+                          const badgeText =
+                            item.daysAgo === 0 ? 'JOINED TODAY' : `JOINED ${item.daysAgo}D AGO`;
+                          const badgeClass = 'bg-sky-100 text-sky-800 border-sky-200';
+                          const defaultMessage = buildStudentJoiningMessage(
+                            st.name,
+                            item.libraryName,
+                            isGym ? '' : st.seat_number,
+                            st.shift || '',
+                            st.subscription_end,
+                            studentPin,
+                            item.venueType,
+                            isGym ? undefined : st.library_id
+                          );
+                          const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
+                          const shiftShort = (st.shift || '').split('(')[0].trim();
+                          const alreadySent = isJoinAlertSent(st);
+
+                          return (
+                            <div
+                              key={item.key}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                  <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate leading-tight">
+                                    {st.name}
+                                  </span>
+                                  {isGym && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-700 border-slate-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      GYM
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-tight shrink-0 ${badgeClass}`}
+                                  >
+                                    {badgeText}
+                                  </span>
+                                  {alreadySent && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                      SENT
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
+                                  <span className="font-bold text-slate-600">{item.libraryName}</span>
+                                  {!isGym && st.seat_number && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>Seat #{st.seat_number}</span>
+                                    </>
+                                  )}
+                                  {shiftShort && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>{shiftShort}</span>
+                                    </>
+                                  )}
+                                  <span aria-hidden="true"> · </span>
+                                  <span>Valid Till {formatFriendlyDate(st.subscription_end)}</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playSound('pop');
+                                    setEditStudentAlertText(defaultMessage);
+                                    setSelectedStudentAlertModal({
+                                      kind: 'admission',
+                                      student: st,
+                                      libraryName: item.libraryName,
+                                      venueType: item.venueType,
+                                      badgeText,
+                                      badgeClass,
+                                      defaultMessage,
+                                    });
+                                  }}
+                                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-950 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                                  title="Preview & edit admission WhatsApp message"
+                                  aria-label={`Preview admission message for ${st.name}`}
+                                >
+                                  <Eye className="w-4 h-4" />
+                                </button>
+
+                                <a
+                                  {...getWhatsAppLinkProps(waUrl)}
+                                  onClick={() => void handleMarkAdmissionAlertSent(st)}
+                                  className={
+                                    alreadySent
+                                      ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
+                                      : 'h-8 px-2.5 rounded-full bg-[#25D366] hover:bg-[#1ebe5a] text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
+                                  }
+                                  title={
+                                    alreadySent
+                                      ? `Send welcome message again to ${st.name}`
+                                      : `Send welcome message via WhatsApp to ${st.name}`
+                                  }
+                                >
+                                  {alreadySent ? (
+                                    <>
+                                      <RotateCcw className="w-3 h-3 stroke-[2.5]" />
+                                      <span className="hidden sm:inline">Send Again</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <MessageCircle className="w-3.5 h-3.5 stroke-[2.5]" />
+                                      <span className="hidden sm:inline">WhatsApp</span>
+                                    </>
+                                  )}
+                                </a>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {filteredAdmissionAlerts.length > RENEWAL_ALERTS_PER_PAGE && (
+                  <div className="bg-white px-3 py-1.5 duo-card flex items-center justify-between gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setAdmissionAlertPage((p) => Math.max(0, p - 1));
+                      }}
+                      disabled={safeAdmissionAlertPage === 0}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Prev</span>
+                    </button>
+                    <span className="text-[11px] font-black text-slate-500 tabular-nums">
+                      Page {safeAdmissionAlertPage + 1} of {totalAdmissionAlertPages} · {filteredAdmissionAlerts.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setAdmissionAlertPage((p) => Math.min(totalAdmissionAlertPages - 1, p + 1));
+                      }}
+                      disabled={safeAdmissionAlertPage >= totalAdmissionAlertPages - 1}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <span>Next</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Recent Renewals Confirmation Queue (IST Date Window) */}
+            {alertView === 'renewals' && (
+              <>
+                <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden">
+                  <div className="flex-1 min-h-0 bg-white duo-card flex flex-col overflow-hidden">
+                    <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shrink-0">
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-[#3c3c3c] truncate">
+                          Recent Renewals Outreach
+                        </div>
+                        <div className="text-[10px] font-bold text-slate-500 flex items-center gap-1.5 flex-wrap tabular-nums">
+                          <span className="inline-flex items-center gap-1 text-emerald-700">
+                            <Clock className="w-3 h-3" />
+                            <span>
+                              {renewalDaysWindow === 0
+                                ? `IST Today (${formatFriendlyDate(todayIstDateKey)})`
+                                : `Last ${renewalDaysWindow} Days (IST)`}
+                            </span>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{filteredRecentRenewalAlerts.length} renewed</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
+                        <div className="inline-flex items-center gap-0.5 p-0.5 bg-white border border-slate-200 rounded-lg">
+                          {([0, 3, 7] as const).map((days) => (
+                            <button
+                              key={days}
+                              type="button"
+                              onClick={() => {
+                                playSound('pop');
+                                setRenewalDaysWindow(days);
+                              }}
+                              className={`px-2 py-1 rounded-md text-[10px] font-black cursor-pointer whitespace-nowrap transition-colors ${
+                                renewalDaysWindow === days
+                                  ? 'bg-[#58cc02] text-white'
+                                  : 'text-slate-500 hover:text-slate-800'
+                              }`}
+                            >
+                              {days === 0 ? 'Today' : `${days}d`}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="relative w-full sm:w-44 shrink-0">
+                          <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={studentAlertSearch}
+                            onChange={(e) => setStudentAlertSearch(e.target.value)}
+                            placeholder="Search renewals..."
+                            aria-label="Search recent renewals"
+                            className="w-full pl-7 pr-6 py-1 rounded-lg border border-slate-200 bg-white focus:border-[#58cc02] focus:outline-hidden text-[11px] font-bold text-slate-700"
+                          />
+                          {studentAlertSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setStudentAlertSearch('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                              aria-label="Clear search"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {filteredRecentRenewalAlerts.length === 0 ? (
+                      <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
+                        <CheckCircle2 className="w-10 h-10 text-[#58cc02] mb-2" />
+                        <h3 className="font-display text-base font-black text-[#3c3c3c]">
+                          {studentAlertQuery ? 'No Matching Renewals' : 'No Recent Renewals'}
+                        </h3>
+                        <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
+                          {studentAlertQuery
+                            ? 'Try another name, venue, plan, or phone.'
+                            : renewalDaysWindow === 0
+                            ? 'No subscriptions renewed today (IST). Switch to 3d or 7d to view recent renewals.'
+                            : `No renewals found in the last ${renewalDaysWindow} days (IST).`}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100 flex-1 min-h-0 overflow-y-auto">
+                        {visibleRecentRenewalAlerts.map((item) => {
+                          const st = item.student;
+                          const isGym = item.venueType === 'gym';
+                          const studentPin = isGym ? undefined : getStudentCodeForAlert(st);
+                          const badgeText =
+                            item.daysAgo === 0 ? 'RENEWED TODAY' : `RENEWED ${item.daysAgo}D AGO`;
+                          const badgeClass = 'bg-emerald-100 text-emerald-800 border-emerald-200';
+                          const defaultMessage = buildStudentRenewalMessage(
+                            st.name,
+                            item.libraryName,
+                            isGym ? '' : st.seat_number,
+                            st.subscription_end,
+                            st.shift || '',
+                            studentPin,
+                            item.venueType
+                          );
+                          const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
+                          const shiftShort = (st.shift || '').split('(')[0].trim();
+                          const alreadySent = isRenewAlertSent(st);
+
+                          return (
+                            <div
+                              key={item.key}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                  <span className="font-display text-xs sm:text-sm font-black text-[#3c3c3c] truncate leading-tight">
+                                    {st.name}
+                                  </span>
+                                  {isGym && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-700 border-slate-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      GYM
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase tracking-tight shrink-0 ${badgeClass}`}
+                                  >
+                                    {badgeText}
+                                  </span>
+                                  {alreadySent && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                      SENT
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate leading-tight mt-0.5 tabular-nums">
+                                  <span className="font-bold text-slate-600">{item.libraryName}</span>
+                                  {!isGym && st.seat_number && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>Seat #{st.seat_number}</span>
+                                    </>
+                                  )}
+                                  {shiftShort && (
+                                    <>
+                                      <span aria-hidden="true"> · </span>
+                                      <span>{shiftShort}</span>
+                                    </>
+                                  )}
+                                  <span aria-hidden="true"> · </span>
+                                  <span>New Validity {formatFriendlyDate(st.subscription_end)}</span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    playSound('pop');
+                                    setEditStudentAlertText(defaultMessage);
+                                    setSelectedStudentAlertModal({
+                                      kind: 'renewal',
+                                      student: st,
+                                      libraryName: item.libraryName,
+                                      venueType: item.venueType,
+                                      renewalDateKey: item.eventDateKey,
+                                      badgeText,
+                                      badgeClass,
+                                      defaultMessage,
+                                    });
+                                  }}
+                                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 hover:text-slate-950 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                                  title="Preview & edit renewal WhatsApp message"
+                                  aria-label={`Preview renewal message for ${st.name}`}
+                                >
+                                  <Eye className="w-4 h-4" />
+                                </button>
+
+                                <a
+                                  {...getWhatsAppLinkProps(waUrl)}
+                                  onClick={() =>
+                                    void handleMarkRecentRenewalSent(st, item.eventDateKey)
+                                  }
+                                  className={
+                                    alreadySent
+                                      ? 'h-8 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
+                                      : 'h-8 px-2.5 rounded-full bg-[#25D366] hover:bg-[#1ebe5a] text-white text-[10px] sm:text-[11px] font-black shadow-xs inline-flex items-center justify-center gap-1 cursor-pointer transition-transform active:scale-95 shrink-0 whitespace-nowrap'
+                                  }
+                                  title={
+                                    alreadySent
+                                      ? `Send renewal confirmation again to ${st.name}`
+                                      : `Send renewal confirmation via WhatsApp to ${st.name}`
+                                  }
+                                >
+                                  {alreadySent ? (
+                                    <>
+                                      <RotateCcw className="w-3 h-3 stroke-[2.5]" />
+                                      <span className="hidden sm:inline">Send Again</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <MessageCircle className="w-3.5 h-3.5 stroke-[2.5]" />
+                                      <span className="hidden sm:inline">WhatsApp</span>
+                                    </>
+                                  )}
+                                </a>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {filteredRecentRenewalAlerts.length > RENEWAL_ALERTS_PER_PAGE && (
+                  <div className="bg-white px-3 py-1.5 duo-card flex items-center justify-between gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setRecentRenewalAlertPage((p) => Math.max(0, p - 1));
+                      }}
+                      disabled={safeRecentRenewalPage === 0}
+                      className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Prev</span>
+                    </button>
+                    <span className="text-[11px] font-black text-slate-500 tabular-nums">
+                      Page {safeRecentRenewalPage + 1} of {totalRecentRenewalPages} · {filteredRecentRenewalAlerts.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setRecentRenewalAlertPage((p) => Math.min(totalRecentRenewalPages - 1, p + 1));
+                      }}
+                      disabled={safeRecentRenewalPage >= totalRecentRenewalPages - 1}
                       className="px-3 py-1 rounded-xl text-xs font-black duo-btn-dark-green cursor-pointer flex items-center gap-1 min-h-[34px]"
                     >
                       <span>Next</span>
@@ -2485,7 +3176,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setAlertView('renewals');
+                    setAlertView('expiring');
                     handleSwitchTab('alerts');
                   }}
                   className="p-3 rounded-2xl bg-amber-50/70 border-2 border-amber-200 text-left flex flex-col justify-between cursor-pointer hover:border-amber-400"
@@ -2987,121 +3678,145 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
-      {/* MODAL 6: Renewal Reminder Message Preview & Edit Popup */}
-      {selectedStudentAlertModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setSelectedStudentAlertModal(null)}
-        >
+      {/* MODAL 6: Outreach WhatsApp Message Preview & Edit Popup (Expiring / Admission / Renewal) */}
+      {selectedStudentAlertModal && (() => {
+        const isGymModal = selectedStudentAlertModal.venueType === 'gym';
+        const modalSent =
+          selectedStudentAlertModal.kind === 'admission'
+            ? isJoinAlertSent(selectedStudentAlertModal.student)
+            : selectedStudentAlertModal.kind === 'renewal'
+            ? isRenewAlertSent(selectedStudentAlertModal.student)
+            : isExpiringAlertSent(selectedStudentAlertModal.student);
+        const modalShiftShort = (selectedStudentAlertModal.student.shift || '').split('(')[0].trim();
+
+        return (
           <div
-            className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-md w-full p-5 sm:p-6 duo-card shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setSelectedStudentAlertModal(null)}
           >
-            <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-slate-100">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate">
-                    {selectedStudentAlertModal.alert.student.name}
-                  </h3>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase shrink-0 ${selectedStudentAlertModal.badgeClass}`}
-                  >
-                    {selectedStudentAlertModal.badgeText}
-                  </span>
+            <div
+              className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-md w-full p-5 sm:p-6 duo-card shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-slate-100">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate">
+                      {selectedStudentAlertModal.student.name}
+                    </h3>
+                    {isGymModal && (
+                      <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-700 border-slate-200 text-[9px] font-black uppercase shrink-0">
+                        GYM
+                      </span>
+                    )}
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md border text-[9px] font-black uppercase shrink-0 ${selectedStudentAlertModal.badgeClass}`}
+                    >
+                      {selectedStudentAlertModal.badgeText}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-bold text-slate-500 truncate mt-0.5 tabular-nums">
+                    {selectedStudentAlertModal.libraryName}
+                    {!isGymModal && selectedStudentAlertModal.student.seat_number
+                      ? ` · Seat #${selectedStudentAlertModal.student.seat_number}`
+                      : ''}
+                    {modalShiftShort ? ` · ${modalShiftShort}` : ''}
+                  </p>
                 </div>
-                <p className="text-[11px] font-bold text-slate-500 truncate mt-0.5 tabular-nums">
-                  {selectedStudentAlertModal.alert.libraryName} · Seat #
-                  {selectedStudentAlertModal.alert.student.seat_number} ·{' '}
-                  {(selectedStudentAlertModal.alert.student.shift || '').split('(')[0].trim()}
+                <button
+                  type="button"
+                  onClick={() => setSelectedStudentAlertModal(null)}
+                  className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                  aria-label="Close message preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="admin-student-alert-editor"
+                    className="block text-[10px] font-black uppercase tracking-wider text-slate-500"
+                  >
+                    Edit WhatsApp Message Before Sending
+                  </label>
+                  {editStudentAlertText !== selectedStudentAlertModal.defaultMessage && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setEditStudentAlertText(selectedStudentAlertModal.defaultMessage);
+                      }}
+                      className="text-[10px] font-black text-[#1899d6] hover:underline cursor-pointer"
+                    >
+                      Reset template
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  id="admin-student-alert-editor"
+                  rows={6}
+                  value={editStudentAlertText}
+                  onChange={(e) => setEditStudentAlertText(e.target.value)}
+                  placeholder="Edit manual WhatsApp message..."
+                  className="w-full p-3.5 rounded-2xl bg-[#efeae2]/50 border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:bg-white focus:outline-hidden text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed resize-none"
+                />
+                <p className="text-[10px] font-semibold text-slate-500 leading-snug">
+                  Opens via <span className="font-mono">wa.me</span> using your own WhatsApp. If Android opens WhatsApp Business instead of normal WhatsApp, that is controlled by your device&apos;s default link handler.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedStudentAlertModal(null)}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
-                aria-label="Close message preview"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="admin-student-alert-editor"
-                  className="block text-[10px] font-black uppercase tracking-wider text-slate-500"
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedStudentAlertModal(null)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[40px]"
                 >
-                  Edit WhatsApp Message Before Sending
-                </label>
-                {editStudentAlertText !== selectedStudentAlertModal.defaultMessage && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      playSound('pop');
-                      setEditStudentAlertText(selectedStudentAlertModal.defaultMessage);
-                    }}
-                    className="text-[10px] font-black text-[#1899d6] hover:underline cursor-pointer"
-                  >
-                    Reset template
-                  </button>
-                )}
+                  Close
+                </button>
+
+                <a
+                  {...getWhatsAppLinkProps(
+                    generateWhatsAppToPhoneUrl(
+                      selectedStudentAlertModal.student.phone,
+                      editStudentAlertText.trim() || selectedStudentAlertModal.defaultMessage
+                    )
+                  )}
+                  onClick={() => {
+                    const current = selectedStudentAlertModal;
+                    setSelectedStudentAlertModal(null);
+                    if (current.kind === 'admission') {
+                      void handleMarkAdmissionAlertSent(current.student);
+                    } else if (current.kind === 'renewal') {
+                      void handleMarkRecentRenewalSent(current.student, current.renewalDateKey);
+                    } else {
+                      void handleMarkRenewalAlertSent(current.student);
+                    }
+                  }}
+                  className={`px-4 py-2 rounded-full text-xs font-black text-white flex items-center gap-1.5 cursor-pointer min-h-[40px] shadow-xs transition-transform active:scale-95 ${
+                    modalSent
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-[#25D366] hover:bg-[#1ebe5a]'
+                  }`}
+                >
+                  {modalSent ? (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
+                      <span>Send Again</span>
+                    </>
+                  ) : (
+                    <>
+                      <MessageCircle className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
+                      <span>Send WhatsApp</span>
+                    </>
+                  )}
+                </a>
               </div>
-              <textarea
-                id="admin-student-alert-editor"
-                rows={6}
-                value={editStudentAlertText}
-                onChange={(e) => setEditStudentAlertText(e.target.value)}
-                placeholder="Edit manual renewal WhatsApp message..."
-                className="w-full p-3.5 rounded-2xl bg-[#efeae2]/50 border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:bg-white focus:outline-hidden text-xs sm:text-sm font-semibold text-slate-800 leading-relaxed resize-none"
-              />
-              <p className="text-[10px] font-semibold text-slate-500 leading-snug">
-                Opens via <span className="font-mono">wa.me</span> using your own WhatsApp. If Android opens WhatsApp Business instead of normal WhatsApp, that is controlled by your device&apos;s default link handler.
-              </p>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setSelectedStudentAlertModal(null)}
-                className="px-3.5 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer min-h-[40px]"
-              >
-                Close
-              </button>
-
-              <a
-                {...getWhatsAppLinkProps(
-                  generateWhatsAppToPhoneUrl(
-                    selectedStudentAlertModal.alert.student.phone,
-                    editStudentAlertText.trim() || selectedStudentAlertModal.defaultMessage
-                  )
-                )}
-                onClick={() => {
-                  const alertToSend = selectedStudentAlertModal.alert;
-                  setSelectedStudentAlertModal(null);
-                  void handleMarkRenewalAlertSent(alertToSend);
-                }}
-                className={`px-4 py-2 rounded-full text-xs font-black text-white flex items-center gap-1.5 cursor-pointer min-h-[40px] shadow-xs transition-transform active:scale-95 ${
-                  isExpiringAlertSent(selectedStudentAlertModal.alert.student)
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-[#25D366] hover:bg-[#1ebe5a]'
-                }`}
-              >
-                {isExpiringAlertSent(selectedStudentAlertModal.alert.student) ? (
-                  <>
-                    <RotateCcw className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
-                    <span>Send Again</span>
-                  </>
-                ) : (
-                  <>
-                    <MessageCircle className="w-3.5 h-3.5 stroke-[2.5] shrink-0" />
-                    <span>Send WhatsApp</span>
-                  </>
-                )}
-              </a>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL 7: In-App Confirmation to Expire Subscription & Vacate Seat */}
       {confirmExpireStudent && (

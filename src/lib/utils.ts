@@ -244,7 +244,8 @@ export function buildStudentReminderMessage(
   seatNumber: string,
   endDate: string,
   daysLeft: number,
-  studentPin?: string
+  studentPin?: string,
+  venueType: 'library' | 'gym' = 'library'
 ): string {
   let urgencyText = '';
   if (daysLeft === 0) {
@@ -257,6 +258,13 @@ export function buildStudentReminderMessage(
     urgencyText = `expired ${Math.abs(daysLeft)} day(s) ago`;
   } else {
     urgencyText = `in ${daysLeft} days`;
+  }
+
+  const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
+  if (isGym) {
+    const cleanName = (studentName || 'Member').replace(/\*/g, '').trim();
+    const cleanGym = (libraryName || 'Ekā Gym').replace(/\*/g, '').trim();
+    return `Hi ${cleanName}! 👋\n\nGentle reminder from *${cleanGym}* (Ekā):\nYour gym membership is expiring *${urgencyText}* (${formatFriendlyDate(endDate)}).\n\nPlease renew your membership to continue your workouts smoothly. 💪`;
   }
 
   const cleanPin = (studentPin || '').trim();
@@ -278,11 +286,20 @@ export function generateWhatsAppReminderUrl(
   seatNumber: string,
   endDate: string,
   daysLeft: number,
-  studentPin?: string
+  studentPin?: string,
+  venueType: 'library' | 'gym' = 'library'
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
-    buildStudentReminderMessage(studentName, libraryName, seatNumber, endDate, daysLeft, studentPin)
+    buildStudentReminderMessage(
+      studentName,
+      libraryName,
+      seatNumber,
+      endDate,
+      daysLeft,
+      studentPin,
+      venueType
+    )
   );
 }
 
@@ -380,20 +397,42 @@ export function buildStudentJoiningMessage(
   seatNumber: string,
   shift: string,
   endDate: string,
-  accessCode?: string
+  accessCode?: string,
+  venueType: 'library' | 'gym' = 'library',
+  libraryId?: string
 ): string {
-  const cleanName = (studentName || 'Student').replace(/\*/g, '').trim();
-  const cleanLib = (libraryName || 'Vidya Library').replace(/\*/g, '').trim();
+  const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
+  const cleanName = (studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
+  const cleanVenue = (libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
+  const cleanPlan = (shift || (isGym ? 'Membership Plan' : 'General Shift')).replace(/\*/g, '').trim();
+
+  if (isGym) {
+    return [
+      `Welcome to *${cleanVenue}* on *Ekā*, *${cleanName}*! 🎉💪`,
+      '',
+      'Your gym membership is now active:',
+      `• *Plan:* ${cleanPlan}`,
+      `• *Valid Until:* ${formatFriendlyDate(endDate)}`,
+      '',
+      'Wishing you strong and consistent workouts!',
+      '',
+      `- *${cleanVenue}*`,
+    ].join('\n');
+  }
+
   const cleanSeat = (seatNumber || '').trim().replace(/^#+/, '');
   const cleanPin = (accessCode || '').trim();
-  const attendUrl = 'https://ekalibrary.xyz/attend';
+  const cleanLibId = (libraryId || '').trim();
+  const attendUrl = cleanLibId
+    ? `https://ekalibrary.xyz/attend?lib=${encodeURIComponent(cleanLibId)}`
+    : 'https://ekalibrary.xyz/attend';
 
   const lines: string[] = [
-    `Welcome to *${cleanLib}* on *Ekā*, *${cleanName}*! 🎉📚`,
+    `Welcome to *${cleanVenue}* on *Ekā*, *${cleanName}*! 🎉📚`,
     '',
     'We are excited to have you join our study community. Here are your seat details:',
     `• *Seat:* #${cleanSeat}`,
-    `• *Shift:* ${shift}`,
+    `• *Shift:* ${cleanPlan}`,
     `• *Valid Until:* ${formatFriendlyDate(endDate)}`,
     ...(cleanPin && cleanPin !== 'Not Issued'
       ? [`🔑 *Your Passcode (PIN):* *${cleanPin}*`]
@@ -403,7 +442,7 @@ export function buildStudentJoiningMessage(
     attendUrl,
     '*(Scan the Library QR at the Entrance Gate or Study Hall with any phone camera, then enter your 4-digit passcode (PIN))*',
     '',
-    `- *${cleanLib}*`,
+    `- *${cleanVenue}*`,
   ];
 
   return lines.join('\n');
@@ -419,11 +458,22 @@ export function generateWhatsAppJoiningAlertUrl(
   seatNumber: string,
   shift: string,
   endDate: string,
-  accessCode?: string
+  accessCode?: string,
+  venueType: 'library' | 'gym' = 'library',
+  libraryId?: string
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
-    buildStudentJoiningMessage(studentName, libraryName, seatNumber, shift, endDate, accessCode)
+    buildStudentJoiningMessage(
+      studentName,
+      libraryName,
+      seatNumber,
+      shift,
+      endDate,
+      accessCode,
+      venueType,
+      libraryId
+    )
   );
 }
 
@@ -433,15 +483,26 @@ export function buildStudentRenewalMessage(
   seatNumber: string,
   endDate: string,
   shift?: string,
-  studentPin?: string
+  studentPin?: string,
+  venueType: 'library' | 'gym' = 'library'
 ): string {
-  const shiftLine = shift ? `\n• *Shift:* ${shift}` : '';
+  const isGym = String(venueType || '').trim().toLowerCase() === 'gym';
+  const cleanName = (studentName || (isGym ? 'Member' : 'Student')).replace(/\*/g, '').trim();
+  const cleanVenue = (libraryName || (isGym ? 'Ekā Gym' : 'Vidya Library')).replace(/\*/g, '').trim();
+  const cleanShift = (shift || '').replace(/\*/g, '').trim();
+
+  if (isGym) {
+    const planLine = cleanShift ? `\n• *Plan:* ${cleanShift}` : '';
+    return `Hello *${cleanName}*! ✅🎉\n\nYour gym membership at *${cleanVenue}* has been *successfully renewed*!${planLine}\n• *New Validity Until:* ${formatFriendlyDate(endDate)}\n\nThank you for training with *${cleanVenue}* on *Ekā*. Keep up the great momentum! 💪`;
+  }
+
+  const shiftLine = cleanShift ? `\n• *Shift:* ${cleanShift}` : '';
   const cleanPin = (studentPin || '').trim();
   const pinLine =
     cleanPin && cleanPin !== 'Not Issued'
       ? `\n• *Student PIN:* \`${cleanPin}\``
       : '';
-  return `Hello ${studentName}! ✅🎉\n\nYour study seat subscription at *${libraryName}* (*Seat #${seatNumber}*) has been *successfully renewed*!${shiftLine}\n• *New Validity Until:* ${formatFriendlyDate(endDate)}${pinLine}\n\nThank you for continuing your preparation with *${libraryName}* on *Ekā*. Keep up the great momentum! 🚀`;
+  return `Hello ${cleanName}! ✅🎉\n\nYour study seat subscription at *${cleanVenue}* (*Seat #${seatNumber}*) has been *successfully renewed*!${shiftLine}\n• *New Validity Until:* ${formatFriendlyDate(endDate)}${pinLine}\n\nThank you for continuing your preparation with *${cleanVenue}* on *Ekā*. Keep up the great momentum! 🚀`;
 }
 
 /**
@@ -454,11 +515,20 @@ export function generateWhatsAppRenewalUrl(
   seatNumber: string,
   endDate: string,
   shift?: string,
-  studentPin?: string
+  studentPin?: string,
+  venueType: 'library' | 'gym' = 'library'
 ): string {
   return generateWhatsAppToPhoneUrl(
     phone,
-    buildStudentRenewalMessage(studentName, libraryName, seatNumber, endDate, shift, studentPin)
+    buildStudentRenewalMessage(
+      studentName,
+      libraryName,
+      seatNumber,
+      endDate,
+      shift,
+      studentPin,
+      venueType
+    )
   );
 }
 
@@ -552,19 +622,108 @@ export function isExitAlertSent(student: { notes?: string }): boolean {
   return /\[(?:EXIT_SENT|THANKED)\]/i.test(student.notes || '');
 }
 
+/**
+ * Converts a YYYY-MM-DD date string or ISO timestamp to an IST (Asia/Kolkata) YYYY-MM-DD date key.
+ */
+export function toIstDateKey(value?: string | null): string | null {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return raw;
+  }
+  const parsed = new Date(raw);
+  if (!Number.isFinite(parsed.getTime())) {
+    const match = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : null;
+  }
+  return getIstDateTimeParts(parsed).dateKey;
+}
+
+/**
+ * Returns how many IST calendar days ago `dateKey` was relative to IST today (0 = today, 1 = yesterday).
+ */
+export function getIstDateDaysAgo(
+  dateKey?: string | null,
+  referenceIstDateKey?: string
+): number | null {
+  const normalizedTarget = toIstDateKey(dateKey);
+  if (!normalizedTarget) return null;
+  const targetMs = parseDateKeyToUtcMidnightMs(normalizedTarget);
+  const todayKey = referenceIstDateKey || getIstDateTimeParts().dateKey;
+  const todayMs = parseDateKeyToUtcMidnightMs(todayKey);
+  if (targetMs === null || todayMs === null) return null;
+  return Math.round((todayMs - targetMs) / (1000 * 60 * 60 * 24));
+}
+
+/**
+ * Returns the UTC ISO timestamp corresponding to 12:00:00 AM IST `daysBack` days ago.
+ */
+export function getIstStartIsoForDaysAgo(daysBack: number): string {
+  const safeDays = Math.max(0, Math.floor(daysBack));
+  const todayKey = getIstDateTimeParts().dateKey;
+  const todayMs = parseDateKeyToUtcMidnightMs(todayKey) ?? Date.now();
+  const istOffsetMs = 330 * 60 * 1000;
+  return new Date(todayMs - safeDays * 86400000 - istOffsetMs).toISOString();
+}
+
+export function getStudentAdmissionIstDate(student: {
+  notes?: string;
+  created_at?: string;
+  subscription_start?: string;
+}): string | null {
+  const joinedTag = getStudentJoinedDate(student);
+  return (
+    toIstDateKey(joinedTag) ||
+    toIstDateKey(student.created_at) ||
+    toIstDateKey(student.subscription_start)
+  );
+}
+
+export function getStudentRenewalIstDate(student: {
+  notes?: string;
+  last_renewed_at?: string | null;
+}): string | null {
+  const colDate = toIstDateKey(student.last_renewed_at);
+  const tagDate = toIstDateKey(getStudentRenewedDate(student));
+  if (colDate && tagDate) {
+    return colDate >= tagDate ? colDate : tagDate;
+  }
+  return colDate || tagDate || null;
+}
+
 export function isJoinAlertDismissed(student: { notes?: string }): boolean {
   return /\[JOIN_ACK\]/i.test(student.notes || '');
 }
 
-export function isJoinAlertSent(student: { notes?: string }): boolean {
-  return /\[JOIN_SENT\]/i.test(student.notes || '');
+export function isJoinAlertSent(student: {
+  notes?: string;
+  admission_wa_sent_at?: string | null;
+}): boolean {
+  if (student.admission_wa_sent_at) return true;
+  return /\[JOIN_SENT(?::[^\]]*)?\]/i.test(student.notes || '');
 }
 
 export function isRenewAlertDismissed(student: { notes?: string }): boolean {
   return /\[RENEW_ACK\]/i.test(student.notes || '');
 }
 
-export function isRenewAlertSent(student: { notes?: string }): boolean {
+export function isRenewAlertSent(student: {
+  notes?: string;
+  renewal_wa_sent_at?: string | null;
+  last_renewed_at?: string | null;
+}): boolean {
+  const renewalDate = getStudentRenewalIstDate(student);
+  if (student.renewal_wa_sent_at) {
+    const sentIstDate = toIstDateKey(student.renewal_wa_sent_at);
+    if (!renewalDate || (sentIstDate && sentIstDate >= renewalDate)) {
+      return true;
+    }
+  }
+  const datedMatch = (student.notes || '').match(/\[RENEW_SENT:([^\]]+)\]/i);
+  if (datedMatch) {
+    if (!renewalDate) return true;
+    return toIstDateKey(datedMatch[1]) === renewalDate;
+  }
   return /\[RENEW_SENT\]/i.test(student.notes || '');
 }
 
@@ -695,10 +854,10 @@ export function stripSystemNoteTags(notes?: string): string {
     .replace(/\s*\[EXIT_SENT\]/gi, '')
     .replace(/\s*\[JOINED(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[JOIN_ACK\]/gi, '')
-    .replace(/\s*\[JOIN_SENT\]/gi, '')
+    .replace(/\s*\[JOIN_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[RENEWED(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[RENEW_ACK\]/gi, '')
-    .replace(/\s*\[RENEW_SENT\]/gi, '')
+    .replace(/\s*\[RENEW_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[EXPIRING_ACK(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
     .replace(/\s*\[FEE_PAID(?::[^\]]*)?\]/gi, '')

@@ -97,6 +97,9 @@ export interface Student {
   is_active: boolean;
   student_pin?: string;
   notes?: string;
+  admission_wa_sent_at?: string | null;
+  renewal_wa_sent_at?: string | null;
+  last_renewed_at?: string | null;
   created_at?: string;
 }
 

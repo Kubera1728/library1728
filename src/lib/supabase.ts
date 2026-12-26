@@ -1848,6 +1848,16 @@ export const dataService = {
         .replace(/\s*\[EXPIRING_SENT(?::[^\]]*)?\]/gi, '')
         .trim();
     }
+    if (tag.startsWith('JOIN_SENT')) {
+      updatedNotes = updatedNotes
+        .replace(/\s*\[JOIN_SENT(?::[^\]]*)?\]/gi, '')
+        .trim();
+    }
+    if (tag.startsWith('RENEW_SENT')) {
+      updatedNotes = updatedNotes
+        .replace(/\s*\[RENEW_SENT(?::[^\]]*)?\]/gi, '')
+        .trim();
+    }
 
     if (!updatedNotes.includes(token)) {
       updatedNotes = updatedNotes ? `${updatedNotes} ${token}` : token;
@@ -1861,6 +1871,124 @@ export const dataService = {
     return {
       ...student,
       notes: updatedNotes,
+    };
+  },
+
+  /**
+   * Low-egress explicit-column student fetch for the Admin Alerts & Renewals screen.
+   * Falls back seamlessly if optional outreach tracking columns haven't been migrated yet.
+   */
+  async getStudentsForAdminAlerts(): Promise<Student[]> {
+    const baseCols =
+      'id,library_id,name,phone,seat_number,shift,subscription_start,subscription_end,is_active,student_pin,notes,created_at';
+    const extendedCols = `${baseCols},admission_wa_sent_at,renewal_wa_sent_at,last_renewed_at`;
+
+    const client = getSupabaseClient();
+    if (client) {
+      let { data, error } = await client
+        .from('students')
+        .select(extendedCols)
+        .eq('is_active', true)
+        .order('created_at', { ascending: false });
+
+      if (
+        error &&
+        /admission_wa_sent_at|renewal_wa_sent_at|last_renewed_at/i.test(error.message || '')
+      ) {
+        const retry = await client
+          .from('students')
+          .select(baseCols)
+          .eq('is_active', true)
+          .order('created_at', { ascending: false });
+        data = retry.data as any;
+        error = retry.error;
+      }
+
+      if (error) {
+        console.error('[Supabase] Error fetching students for admin alerts:', error.message);
+        throw new Error(error.message);
+      }
+      return (data || []) as unknown as Student[];
+    }
+
+    const db = await fetchAndMergeLocalBootstrap();
+    return (db.students || []).filter((s) => s.is_active !== false);
+  },
+
+  /**
+   * Persists manual WhatsApp outreach sent status for New Admissions and Renewals.
+   * Writes both the optional timestamp column (if migrated) AND a compact notes tag fallback.
+   */
+  async markStudentOutreachSent(
+    student: Student,
+    kind: 'admission' | 'renewal',
+    renewalDateKey?: string | null
+  ): Promise<Student> {
+    const nowIso = new Date().toISOString();
+    const tag =
+      kind === 'admission'
+        ? 'JOIN_SENT'
+        : renewalDateKey
+        ? `RENEW_SENT:${renewalDateKey}`
+        : 'RENEW_SENT';
+    const token = `[${tag}]`;
+    const stripRe =
+      kind === 'admission'
+        ? /\s*\[JOIN_SENT(?::[^\]]*)?\]/gi
+        : /\s*\[RENEW_SENT(?::[^\]]*)?\]/gi;
+
+    let updatedNotes = (student.notes || '').replace(stripRe, '').trim();
+    updatedNotes = updatedNotes ? `${updatedNotes} ${token}` : token;
+
+    const patch: Record<string, any> = {
+      notes: updatedNotes,
+      ...(kind === 'admission'
+        ? { admission_wa_sent_at: nowIso }
+        : {
+            renewal_wa_sent_at: nowIso,
+            ...(renewalDateKey ? { last_renewed_at: renewalDateKey } : {}),
+          }),
+    };
+
+    const client = getSupabaseClient();
+    if (client) {
+      let { error } = await client.from('students').update(patch).eq('id', student.id);
+      if (
+        error &&
+        /admission_wa_sent_at|renewal_wa_sent_at|last_renewed_at/i.test(error.message || '')
+      ) {
+        const retry = await client
+          .from('students')
+          .update({ notes: updatedNotes })
+          .eq('id', student.id);
+        error = retry.error;
+      }
+      if (error) throw new Error(error.message);
+    } else {
+      await this.updateStudent({
+        id: student.id,
+        notes: updatedNotes,
+      });
+    }
+
+    // Keep local cache in sync for instant UI feedback
+    try {
+      const db = getLocalDatabase();
+      const idx = db.students.findIndex((s) => s.id === student.id);
+      if (idx >= 0) {
+        db.students[idx] = {
+          ...db.students[idx],
+          ...patch,
+        };
+        saveLocalDatabase(db);
+      }
+    } catch {
+      // ignore local cache sync errors
+    }
+
+    return {
+      ...student,
+      ...patch,
     };
   },
 

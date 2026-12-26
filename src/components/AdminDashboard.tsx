@@ -108,8 +108,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [alertView, setAlertView] = useState<'expiring' | 'admissions' | 'renewals' | 'licenses'>('expiring');
-  const [admissionDaysWindow, setAdmissionDaysWindow] = useState<0 | 3 | 7>(0);
+  const [admissionDaysWindow, setAdmissionDaysWindow] = useState<0 | 7 | 30 | 'unsent'>(30);
   const [renewalDaysWindow, setRenewalDaysWindow] = useState<0 | 3 | 7>(0);
+  const [localAdmissionSentMap, setLocalAdmissionSentMap] = useState<Record<string, string>>(() => {
+    try {
+      const raw = typeof window !== 'undefined' ? window.localStorage.getItem('eka_admin_admission_sent_v1') : null;
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
 
   // Filter & Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -862,14 +870,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const todayIstDateKey = getIstDateTimeParts().dateKey;
-  const libraryById = new Map(libraries.map((l) => [l.id, l]));
+  const libraryById = new Map<string, Library>();
+  for (const lib of libraries) {
+    libraryById.set(lib.id, lib);
+    libraryById.set(String(lib.id || '').trim().toLowerCase(), lib);
+  }
+  const isAdmissionAlreadySent = (st: Student): boolean =>
+    Boolean(localAdmissionSentMap[st.id]) || isJoinAlertSent(st);
+
   const renewalAlerts: RenewalAlert[] = [];
   const admissionAlerts: OutreachAlertItem[] = [];
   const recentRenewalAlerts: OutreachAlertItem[] = [];
 
   for (const st of allStudents) {
     if (isStudentExited(st)) continue;
-    const lib = libraryById.get(st.library_id);
+    const rawLibKey = String(st.library_id || (st as any).venue_id || '').trim();
+    const lib = libraryById.get(rawLibKey) || libraryById.get(rawLibKey.toLowerCase());
     const venueType = normalizeVenueType(lib?.venue_type);
     const libraryName = lib?.name || (venueType === 'gym' ? 'Gym Venue' : 'Study Library');
 
@@ -885,20 +901,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
     }
 
-    // 2. New Admissions queue (IST day window)
+    // 2. New Admissions queue (safe IST date fallback: created_at -> joined_at -> admission_date -> [JOINED] -> subscription_start)
     const admissionDateKey = getStudentAdmissionIstDate(st);
-    if (admissionDateKey) {
-      const admDaysAgo = getIstDateDaysAgo(admissionDateKey, todayIstDateKey);
-      if (admDaysAgo !== null && admDaysAgo >= 0 && admDaysAgo <= admissionDaysWindow) {
-        admissionAlerts.push({
-          key: `admission_${st.id}`,
-          student: st,
-          libraryName,
-          venueType,
-          eventDateKey: admissionDateKey,
-          daysAgo: admDaysAgo,
-        });
-      }
+    const rawAdmDaysAgo = admissionDateKey
+      ? getIstDateDaysAgo(admissionDateKey, todayIstDateKey)
+      : null;
+    // Clamp -1 (e.g. tomorrow subscription_start or UTC/IST boundary skew) to 0 so new entries are never dropped
+    const admDaysAgo =
+      rawAdmDaysAgo !== null
+        ? rawAdmDaysAgo < 0
+          ? 0
+          : rawAdmDaysAgo
+        : 0;
+    const matchesAdmissionWindow =
+      admissionDaysWindow === 'unsent'
+        ? !isAdmissionAlreadySent(st)
+        : rawAdmDaysAgo === null
+        ? true
+        : admDaysAgo <= admissionDaysWindow;
+
+    if (matchesAdmissionWindow) {
+      admissionAlerts.push({
+        key: `admission_${st.id}`,
+        student: st,
+        libraryName,
+        venueType,
+        eventDateKey: admissionDateKey || todayIstDateKey,
+        daysAgo: admDaysAgo,
+      });
     }
 
     // 3. Recent Renewals queue (IST day window)
@@ -988,6 +1018,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .replace(/\s*\[JOIN_SENT(?::[^\]]*)?\]/gi, '')
       .trim();
     const nextNotes = cleanedNotes ? `${cleanedNotes} [JOIN_SENT]` : '[JOIN_SENT]';
+
+    setLocalAdmissionSentMap((prev) => {
+      const next = { ...prev, [student.id]: nowIso };
+      try {
+        window.localStorage.setItem('eka_admin_admission_sent_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
 
     setAllStudents((prev) =>
       prev.map((s) =>
@@ -2477,7 +2517,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="inline-flex items-center gap-1 text-sky-700">
                             <Clock className="w-3 h-3" />
                             <span>
-                              {admissionDaysWindow === 0
+                              {admissionDaysWindow === 'unsent'
+                                ? 'All Unsent Welcome Messages'
+                                : admissionDaysWindow === 0
                                 ? `IST Today (${formatFriendlyDate(todayIstDateKey)})`
                                 : `Last ${admissionDaysWindow} Days (IST)`}
                             </span>
@@ -2489,21 +2531,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap shrink-0">
                         <div className="inline-flex items-center gap-0.5 p-0.5 bg-white border border-slate-200 rounded-lg">
-                          {([0, 3, 7] as const).map((days) => (
+                          {([0, 7, 30, 'unsent'] as const).map((win) => (
                             <button
-                              key={days}
+                              key={String(win)}
                               type="button"
                               onClick={() => {
                                 playSound('pop');
-                                setAdmissionDaysWindow(days);
+                                setAdmissionDaysWindow(win);
                               }}
                               className={`px-2 py-1 rounded-md text-[10px] font-black cursor-pointer whitespace-nowrap transition-colors ${
-                                admissionDaysWindow === days
+                                admissionDaysWindow === win
                                   ? 'bg-[#1cb0f6] text-white'
                                   : 'text-slate-500 hover:text-slate-800'
                               }`}
                             >
-                              {days === 0 ? 'Today' : `${days}d`}
+                              {win === 0 ? 'Today' : win === 'unsent' ? 'Unsent' : `${win}d`}
                             </button>
                           ))}
                         </div>
@@ -2536,14 +2578,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="flex-1 p-6 flex flex-col items-center justify-center text-center">
                         <CheckCircle2 className="w-10 h-10 text-[#1cb0f6] mb-2" />
                         <h3 className="font-display text-base font-black text-[#3c3c3c]">
-                          {studentAlertQuery ? 'No Matching Admissions' : 'No New Admissions Yet'}
+                          {studentAlertQuery
+                            ? 'No Matching Admissions'
+                            : admissionDaysWindow === 'unsent'
+                            ? 'All Welcome Messages Sent'
+                            : 'No New Admissions Yet'}
                         </h3>
                         <p className="text-xs font-medium text-slate-500 mt-1 max-w-xs">
                           {studentAlertQuery
                             ? 'Try another name, venue, plan, or phone.'
+                            : admissionDaysWindow === 'unsent'
+                            ? 'Every active student or member has already been marked Sent.'
                             : admissionDaysWindow === 0
-                            ? 'No new members or students added today (IST). Switch to 3d or 7d to view recent admissions.'
-                            : `No new admissions found in the last ${admissionDaysWindow} days (IST).`}
+                            ? 'No new members or students added today (IST). Switch to 7d, 30d, or Unsent to view recent admissions.'
+                            : `No new admissions found in the last ${admissionDaysWindow} days (IST). Try 30d or Unsent.`}
                         </p>
                       </div>
                     ) : (
@@ -2567,7 +2615,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           );
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
-                          const alreadySent = isJoinAlertSent(st);
+                          const alreadySent = isAdmissionAlreadySent(st);
 
                           return (
                             <div
@@ -3683,7 +3731,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const isGymModal = selectedStudentAlertModal.venueType === 'gym';
         const modalSent =
           selectedStudentAlertModal.kind === 'admission'
-            ? isJoinAlertSent(selectedStudentAlertModal.student)
+            ? isAdmissionAlreadySent(selectedStudentAlertModal.student)
             : selectedStudentAlertModal.kind === 'renewal'
             ? isRenewAlertSent(selectedStudentAlertModal.student)
             : isExpiringAlertSent(selectedStudentAlertModal.student);

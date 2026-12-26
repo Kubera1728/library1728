@@ -668,13 +668,17 @@ export function getIstStartIsoForDaysAgo(daysBack: number): string {
 
 export function getStudentAdmissionIstDate(student: {
   notes?: string;
-  created_at?: string;
-  subscription_start?: string;
+  created_at?: string | null;
+  joined_at?: string | null;
+  admission_date?: string | null;
+  subscription_start?: string | null;
 }): string | null {
   const joinedTag = getStudentJoinedDate(student);
   return (
-    toIstDateKey(joinedTag) ||
     toIstDateKey(student.created_at) ||
+    toIstDateKey(student.joined_at) ||
+    toIstDateKey(student.admission_date) ||
+    toIstDateKey(joinedTag) ||
     toIstDateKey(student.subscription_start)
   );
 }

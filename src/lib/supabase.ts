@@ -1487,18 +1487,14 @@ export const dataService = {
     }
 
     const now = new Date();
-    const todayLocalStr = [
-      now.getFullYear(),
-      String(now.getMonth() + 1).padStart(2, '0'),
-      String(now.getDate()).padStart(2, '0'),
-    ].join('-');
+    const todayIstStr = getIstDateTimeParts(now).dateKey;
     const rawNotes = (student.notes || '').trim();
     const hasJoinMarker = /\[(?:JOINED(?::[^\]]*)?|JOIN_ACK)\]/i.test(rawNotes);
     const guaranteedNotes = hasJoinMarker
       ? rawNotes
       : rawNotes
-      ? `${rawNotes} [JOINED:${todayLocalStr}]`
-      : `[JOINED:${todayLocalStr}]`;
+      ? `${rawNotes} [JOINED:${todayIstStr}]`
+      : `[JOINED:${todayIstStr}]`;
 
     const studentWithPin: Student = {
       ...student,
@@ -1879,27 +1875,45 @@ export const dataService = {
    * Falls back seamlessly if optional outreach tracking columns haven't been migrated yet.
    */
   async getStudentsForAdminAlerts(): Promise<Student[]> {
-    const baseCols =
-      'id,library_id,name,phone,seat_number,shift,subscription_start,subscription_end,is_active,student_pin,notes,created_at';
+    const baseColsNoPin =
+      'id,library_id,name,phone,seat_number,shift,subscription_start,subscription_end,is_active,notes,created_at';
+    const baseCols = `${baseColsNoPin},student_pin`;
     const extendedCols = `${baseCols},admission_wa_sent_at,renewal_wa_sent_at,last_renewed_at`;
 
     const client = getSupabaseClient();
     if (client) {
-      let { data, error } = await client
-        .from('students')
-        .select(extendedCols)
-        .eq('is_active', true)
-        .order('created_at', { ascending: false });
+      const runQuery = (cols: string, withOrder: boolean) => {
+        let q = client
+          .from('students')
+          .select(cols)
+          .or('is_active.eq.true,is_active.is.null');
+        if (withOrder) {
+          q = q.order('created_at', { ascending: false });
+        }
+        return q;
+      };
+
+      let { data, error } = await runQuery(extendedCols, true);
 
       if (
         error &&
         /admission_wa_sent_at|renewal_wa_sent_at|last_renewed_at/i.test(error.message || '')
       ) {
-        const retry = await client
-          .from('students')
-          .select(baseCols)
-          .eq('is_active', true)
-          .order('created_at', { ascending: false });
+        const retry = await runQuery(baseCols, true);
+        data = retry.data as any;
+        error = retry.error;
+      }
+
+      if (error && /student_pin/i.test(error.message || '')) {
+        const retry = await runQuery(baseColsNoPin, true);
+        data = retry.data as any;
+        error = retry.error;
+      }
+
+      if (error && /created_at/i.test(error.message || '')) {
+        const colsNoCreated =
+          'id,library_id,name,phone,seat_number,shift,subscription_start,subscription_end,is_active,notes';
+        const retry = await runQuery(colsNoCreated, false);
         data = retry.data as any;
         error = retry.error;
       }

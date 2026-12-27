@@ -68,6 +68,7 @@ const LIB_FIELDS = ['id', 'slug', 'library_code', 'qr_code', 'attendance_code'] 
 
 const STUDENT_COLS =
   'id, library_id, name, phone, seat_number, shift, subscription_start, subscription_end, is_active, student_pin, notes';
+const STUDENT_COLS_WITH_SHIFT_ID = `${STUDENT_COLS}, shift_id`;
 const SHIFT_COLS = 'id, library_id, name, timing, is_active';
 const LOG_COLS =
   'id, library_id, student_id, student_name, seat_number, shift, date, check_in_time, check_out_time, duration_minutes, status, qr_payload, created_at';
@@ -289,27 +290,58 @@ function normalizeShiftCore(str: string): string {
 
 function resolveEffectiveShift(
   shiftStr: string,
-  shifts: Array<{ name?: string; timing?: string; is_active?: boolean }>
+  shifts: Array<{ id?: string; name?: string; timing?: string; is_active?: boolean }>,
+  shiftId?: string | null
 ): string {
   const cleanShift = (shiftStr || '').trim();
-  if (extractShiftTokens(cleanShift).length >= 2 || shifts.length === 0) return cleanShift;
-  const lowerShift = cleanShift.toLowerCase();
-  const coreShift = normalizeShiftCore(cleanShift);
+  if (!shifts || shifts.length === 0) return cleanShift;
+
   const candidates = [
     ...shifts.filter((s) => s.is_active !== false),
     ...shifts.filter((s) => s.is_active === false),
   ];
-  const matched = candidates.find((sh) => {
-    const shName = String(sh.name || '').trim().toLowerCase();
-    const shFull = `${shName} (${String(sh.timing || '').trim().toLowerCase()})`;
-    const shCore = normalizeShiftCore(String(sh.name || ''));
-    if (lowerShift === shFull || lowerShift === shName) return true;
-    return Boolean(
-      coreShift &&
-        shCore &&
-        (coreShift === shCore || coreShift.includes(shCore) || shCore.includes(coreShift))
+
+  // 1. Live match by shift_id first (authoritative)
+  const cleanShiftId = String(shiftId || '').trim();
+  let matched: { id?: string; name?: string; timing?: string; is_active?: boolean } | undefined;
+  if (cleanShiftId) {
+    matched = candidates.find((sh) => String(sh.id || '').trim() === cleanShiftId);
+  }
+
+  // 2. Fallback to normalized shift name / core label (ALWAYS overrides stale embedded timings in student.shift)
+  if (!matched && cleanShift) {
+    const lowerShift = cleanShift.toLowerCase();
+    const studentNameOnly = cleanShift.split('(')[0].trim().toLowerCase();
+    const coreShift = normalizeShiftCore(cleanShift);
+
+    matched = candidates.find(
+      (sh) =>
+        `${String(sh.name || '').trim().toLowerCase()} (${String(sh.timing || '').trim().toLowerCase()})` ===
+        lowerShift
     );
-  });
+    if (!matched && studentNameOnly) {
+      matched = candidates.find(
+        (sh) => String(sh.name || '').trim().toLowerCase() === studentNameOnly
+      );
+    }
+    if (!matched && coreShift) {
+      matched = candidates.find((sh) => normalizeShiftCore(String(sh.name || '')) === coreShift);
+    }
+    if (!matched && coreShift) {
+      const subMatches = candidates
+        .filter((sh) => {
+          const shCore = normalizeShiftCore(String(sh.name || ''));
+          return Boolean(shCore) && (coreShift.includes(shCore) || shCore.includes(coreShift));
+        })
+        .sort(
+          (a, b) =>
+            normalizeShiftCore(String(b.name || '')).length -
+            normalizeShiftCore(String(a.name || '')).length
+        );
+      matched = subMatches[0];
+    }
+  }
+
   if (matched?.timing && extractShiftTokens(matched.timing).length >= 2) {
     return `${matched.name} (${matched.timing})`;
   }
@@ -319,10 +351,17 @@ function resolveEffectiveShift(
 function validateCheckInShiftWindow(
   shiftStr: string,
   now: Date,
-  shifts: Array<{ name?: string; timing?: string; is_active?: boolean }>
-): { valid: boolean; shiftWindow: string | null; currentTimeLabel: string; reason: string } {
+  shifts: Array<{ id?: string; name?: string; timing?: string; is_active?: boolean }>,
+  shiftId?: string | null
+): {
+  valid: boolean;
+  shiftWindow: string | null;
+  effectiveShift: string;
+  currentTimeLabel: string;
+  reason: string;
+} {
   const cleanShift = (shiftStr || '').trim();
-  const effective = resolveEffectiveShift(cleanShift, shifts);
+  const effective = resolveEffectiveShift(cleanShift, shifts, shiftId);
   const lower = effective.toLowerCase();
   const tokens = extractShiftTokens(effective);
   const nowMin = getIstMinutesOfDay(now);
@@ -393,11 +432,11 @@ function validateCheckInShiftWindow(
     isOvernight = true;
     displayWindow = '08:00 PM - 07:00 AM';
   } else {
-    return { valid: true, shiftWindow: null, currentTimeLabel, reason: 'Shift schedule verified.' };
+    return { valid: true, shiftWindow: null, effectiveShift: effective, currentTimeLabel, reason: 'Shift schedule verified.' };
   }
 
   if (is24Hour) {
-    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: '24-hour shift active.' };
+    return { valid: true, shiftWindow: displayWindow, effectiveShift: effective, currentTimeLabel, reason: '24-hour shift active.' };
   }
 
   if (!isOvernight) {
@@ -406,6 +445,7 @@ function validateCheckInShiftWindow(
       return {
         valid: false,
         shiftWindow: displayWindow,
+        effectiveShift: effective,
         currentTimeLabel,
         reason: `Check-in is only allowed during your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
       };
@@ -414,20 +454,22 @@ function validateCheckInShiftWindow(
       return {
         valid: false,
         shiftWindow: displayWindow,
+        effectiveShift: effective,
         currentTimeLabel,
         reason: `Check-in opens 15 minutes before your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
       };
     }
-    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: 'Shift verified.' };
+    return { valid: true, shiftWindow: displayWindow, effectiveShift: effective, currentTimeLabel, reason: 'Shift verified.' };
   }
 
   const allowedNightStart = (startMin - CHECK_IN_EARLY_GRACE_MINUTES + 1440) % 1440;
   if (nowMin >= allowedNightStart || nowMin < endMin) {
-    return { valid: true, shiftWindow: displayWindow, currentTimeLabel, reason: 'Overnight shift verified.' };
+    return { valid: true, shiftWindow: displayWindow, effectiveShift: effective, currentTimeLabel, reason: 'Overnight shift verified.' };
   }
   return {
     valid: false,
     shiftWindow: displayWindow,
+    effectiveShift: effective,
     currentTimeLabel,
     reason: `Check-in is only allowed during your ${shiftLabel} (${displayWindow} IST). Current time is ${currentTimeLabel} IST.`,
   };
@@ -610,10 +652,16 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
     }
 
-    const stuRes = await sb
+    let stuRes: { data: any[] | null; error: any } = await sb
       .from('students')
-      .select(STUDENT_COLS)
+      .select(STUDENT_COLS_WITH_SHIFT_ID)
       .eq('library_id', library.id);
+    if (stuRes.error && /shift_id|column/i.test(String(stuRes.error.message || ''))) {
+      stuRes = await sb
+        .from('students')
+        .select(STUDENT_COLS)
+        .eq('library_id', library.id);
+    }
     if (stuRes.error) {
       sendJson(res, 500, { error: 'Unable to check student records right now.' });
       return;
@@ -769,14 +817,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const shiftCheck = validateCheckInShiftWindow(
         String(student.shift || ''),
         now,
-        libShifts
+        libShifts,
+        (student as any).shift_id
       );
       shiftWindow = shiftCheck.shiftWindow;
 
       if (!shiftCheck.valid) {
         sendJson(res, 403, {
           code: 'OUTSIDE_SHIFT',
-          shiftName: String(student.shift || 'Assigned Shift'),
+          shiftName: shiftCheck.effectiveShift || String(student.shift || 'Assigned Shift'),
           shiftWindow: shiftCheck.shiftWindow,
           currentTimeLabel: shiftCheck.currentTimeLabel,
           error: shiftCheck.reason,
@@ -791,7 +840,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         student_id: student.id,
         student_name: String(student.name || 'Student'),
         seat_number: String(student.seat_number || ''),
-        shift: String(student.shift || 'Standard'),
+        shift: shiftCheck.effectiveShift || String(student.shift || 'Standard'),
         date: todayIst,
         check_in_time: nowIso,
         check_out_time: null,

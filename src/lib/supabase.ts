@@ -3124,6 +3124,12 @@ export const dataService = {
 
     let resolvedShifts: Shift[] = Array.isArray(options?.shifts) ? options.shifts : [];
     if (!isAdminOverride && record.status !== 'absent') {
+      if (client) {
+        const liveShifts = await this.getShiftsByLibrary(record.library_id).catch(() => []);
+        if (liveShifts.length > 0) {
+          resolvedShifts = liveShifts;
+        }
+      }
       if (resolvedShifts.length === 0) {
         const localShifts = (getLocalDatabase().shifts || []).filter(
           (s) => s.library_id === record.library_id

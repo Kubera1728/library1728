@@ -170,34 +170,66 @@ function normalizeShiftCoreLabel(str: string): string {
  * Resolves a student's stored shift string against the library's configured Shift schedules
  * (so shifts stored only by name like "Day Shift" or "Full Day" pick up custom timings).
  */
-export function resolveEffectiveShiftString(shiftStr: string, shifts?: Shift[]): string {
+export function resolveEffectiveShiftString(
+  shiftStr: string,
+  shifts?: Shift[],
+  shiftId?: string | null
+): string {
   const cleanShift = (shiftStr || '').trim();
-  const explicitTokens = extractShiftTimeTokens(cleanShift);
-  if (explicitTokens.length >= 2 || !shifts || shifts.length === 0) {
+  if (!shifts || shifts.length === 0) {
     return cleanShift;
   }
 
-  const lowerShift = cleanShift.toLowerCase();
-  const coreShift = normalizeShiftCoreLabel(cleanShift);
   const candidates = [
     ...shifts.filter((s) => s.is_active !== false),
     ...shifts.filter((s) => s.is_active === false),
   ];
 
-  const matched = candidates.find((sh) => {
-    const shFull = `${sh.name} (${sh.timing})`.trim().toLowerCase();
-    const shName = (sh.name || '').trim().toLowerCase();
-    const shCore = normalizeShiftCoreLabel(sh.name);
-    if (lowerShift === shFull || lowerShift === shName) return true;
-    if (
-      coreShift &&
-      shCore &&
-      (coreShift === shCore || coreShift.includes(shCore) || shCore.includes(coreShift))
-    ) {
-      return true;
+  // 1. Live match by shift_id first (authoritative)
+  const cleanShiftId = String(shiftId || '').trim();
+  let matched: Shift | undefined;
+  if (cleanShiftId) {
+    matched = candidates.find((sh) => String(sh.id || '').trim() === cleanShiftId);
+  }
+
+  // 2. Fallback to normalized shift name / core label (ALWAYS overrides stale embedded timings in student.shift)
+  if (!matched && cleanShift) {
+    const lowerShift = cleanShift.toLowerCase();
+    const studentNameOnly = cleanShift.split('(')[0].trim().toLowerCase();
+    const coreShift = normalizeShiftCoreLabel(cleanShift);
+
+    // 2a. Exact full label
+    matched = candidates.find(
+      (sh) => `${sh.name} (${sh.timing})`.trim().toLowerCase() === lowerShift
+    );
+    // 2b. Exact shift name (matches "Morning Shift" from "Morning Shift (07:00 AM - 01:00 PM)")
+    if (!matched && studentNameOnly) {
+      matched = candidates.find(
+        (sh) => (sh.name || '').trim().toLowerCase() === studentNameOnly
+      );
     }
-    return false;
-  });
+    // 2c. Exact normalized core label (e.g. "morning" === "morning")
+    if (!matched && coreShift) {
+      matched = candidates.find((sh) => normalizeShiftCoreLabel(sh.name) === coreShift);
+    }
+    // 2d. Longest substring core match (avoids "Morning" beating "Morning Plus")
+    if (!matched && coreShift) {
+      const subMatches = candidates
+        .filter((sh) => {
+          const shCore = normalizeShiftCoreLabel(sh.name);
+          return (
+            Boolean(shCore) &&
+            (coreShift.includes(shCore) || shCore.includes(coreShift))
+          );
+        })
+        .sort(
+          (a, b) =>
+            normalizeShiftCoreLabel(b.name).length -
+            normalizeShiftCoreLabel(a.name).length
+        );
+      matched = subMatches[0];
+    }
+  }
 
   if (matched && matched.timing) {
     const timingTokens = extractShiftTimeTokens(matched.timing);
@@ -215,9 +247,10 @@ export function resolveEffectiveShiftString(shiftStr: string, shifts?: Shift[]):
  */
 export function parseShiftTimeWindow(
   shiftStr: string,
-  shifts?: Shift[]
+  shifts?: Shift[],
+  shiftId?: string | null
 ): ParsedShiftWindow | null {
-  const effectiveShift = resolveEffectiveShiftString(shiftStr, shifts);
+  const effectiveShift = resolveEffectiveShiftString(shiftStr, shifts, shiftId);
   const lower = effectiveShift.toLowerCase();
   const tokens = extractShiftTimeTokens(effectiveShift);
 
@@ -379,10 +412,11 @@ export function validateStudentShiftTiming(
   now: Date = new Date(),
   isCheckOut: boolean = false,
   shifts?: Shift[],
-  _activeSessionDate?: string
+  _activeSessionDate?: string,
+  shiftId?: string | null
 ): ShiftTimingValidation {
   const cleanShift = (shiftStr || '').trim();
-  const parsed = parseShiftTimeWindow(cleanShift, shifts);
+  const parsed = parseShiftTimeWindow(cleanShift, shifts, shiftId);
 
   if (!parsed) {
     return {

@@ -16,7 +16,11 @@ import {
   generateSeatQrSvg,
   normalizeSeatLabel,
 } from './src/lib/seatQrGenerator.ts';
-import { getIstDateTimeParts, validateStudentShiftTiming } from './src/lib/shiftTiming.ts';
+import {
+  getIstDateTimeParts,
+  resolveEffectiveShiftString,
+  validateStudentShiftTiming,
+} from './src/lib/shiftTiming.ts';
 import {
   ATTEND_COOLDOWN_SECONDS,
   DEFAULT_GEOFENCE_RADIUS_M,
@@ -2005,18 +2009,25 @@ async function startServer() {
           libShifts = serverStore.shifts.filter((s) => s.library_id === library.id);
         }
 
+        const shiftId = (student as any).shift_id ?? null;
         const shiftValidation = validateStudentShiftTiming(
           String(student.shift || ''),
           now,
           false,
           libShifts,
-          todayIst
+          todayIst,
+          shiftId
+        );
+        const liveShiftLabel = resolveEffectiveShiftString(
+          String(student.shift || ''),
+          libShifts,
+          shiftId
         );
         shiftWindow = shiftValidation.shiftWindow || null;
         if (!shiftValidation.valid) {
           res.status(403).json({
             code: 'OUTSIDE_SHIFT',
-            shiftName: String(student.shift || 'Assigned Shift'),
+            shiftName: liveShiftLabel || String(student.shift || 'Assigned Shift'),
             shiftWindow: shiftValidation.shiftWindow,
             error: shiftValidation.reason,
           });
@@ -2030,7 +2041,7 @@ async function startServer() {
           student_id: student.id,
           student_name: String(student.name || 'Student'),
           seat_number: String(student.seat_number || ''),
-          shift: String(student.shift || 'Standard'),
+          shift: liveShiftLabel || String(student.shift || 'Standard'),
           date: todayIst,
           check_in_time: nowIso,
           check_out_time: null,

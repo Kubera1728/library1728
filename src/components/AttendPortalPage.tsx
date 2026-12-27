@@ -661,6 +661,7 @@ export const AttendPortalPage: React.FC<AttendPortalPageProps> = ({
     try {
       const res = await fetch('/api/attend/check', {
         method: 'POST',
+        cache: 'no-store',
         headers: getSupabaseHeaders(),
         body: JSON.stringify({
           lib: library?.id || libraryKey.trim(),

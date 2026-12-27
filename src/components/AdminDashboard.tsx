@@ -124,6 +124,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return {};
     }
   });
+  const [dismissedOutreachMap, setDismissedOutreachMap] = useState<Record<string, string>>(() => {
+    try {
+      const raw =
+        typeof window !== 'undefined'
+          ? window.localStorage.getItem('eka_admin_dismissed_alerts_v1')
+          : null;
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [showDismissedAlerts, setShowDismissedAlerts] = useState(false);
 
   // Filter & Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -491,7 +503,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setRenewalAlertPage(0);
     setAdmissionAlertPage(0);
     setRecentRenewalAlertPage(0);
-  }, [studentAlertSearch, admissionDaysWindow, renewalDaysWindow]);
+  }, [studentAlertSearch, admissionDaysWindow, renewalDaysWindow, showDismissedAlerts]);
 
   const handleSwitchTab = (tab: AdminTab) => {
     if (selectedLibrary) {
@@ -884,6 +896,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const isAdmissionAlreadySent = (st: Student): boolean =>
     Boolean(localAdmissionSentMap[st.id]) || isJoinAlertSent(st);
 
+  const getDismissedOutreachKey = (
+    tab: 'expiring' | 'admissions' | 'renewals',
+    st: Student,
+    dateKey: string
+  ): string => {
+    const venueId = String(st.library_id || (st as any).venue_id || 'unknown')
+      .trim()
+      .toLowerCase();
+    return `${venueId}:${tab}:${st.id}:${dateKey || 'na'}`;
+  };
+
+  const persistDismissedMap = (next: Record<string, string>) => {
+    try {
+      window.localStorage.setItem('eka_admin_dismissed_alerts_v1', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const handleDismissOutreachCard = (dismissKey: string) => {
+    playSound('pop');
+    setDismissedOutreachMap((prev) => {
+      const next = { ...prev, [dismissKey]: new Date().toISOString() };
+      persistDismissedMap(next);
+      return next;
+    });
+  };
+
+  const handleRestoreOutreachCard = (dismissKey: string) => {
+    playSound('pop');
+    setDismissedOutreachMap((prev) => {
+      if (!(dismissKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[dismissKey];
+      persistDismissedMap(next);
+      return next;
+    });
+  };
+
+  const handleRestoreDismissedForTab = (keys: string[]) => {
+    if (keys.length === 0) return;
+    playSound('pop');
+    setDismissedOutreachMap((prev) => {
+      const next = { ...prev };
+      for (const k of keys) {
+        delete next[k];
+      }
+      persistDismissedMap(next);
+      return next;
+    });
+    setShowDismissedAlerts(false);
+  };
+
   const getAlertLibrary = (st: Student): Library | undefined => {
     const rawLibKey = String(st.library_id || (st as any).venue_id || '').trim();
     return libraryById.get(rawLibKey) || libraryById.get(rawLibKey.toLowerCase());
@@ -1002,6 +1067,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   admissionAlerts.sort(sortByNewestEvent);
   recentRenewalAlerts.sort(sortByNewestEvent);
 
+  const getRenewalDismissKey = (a: RenewalAlert) =>
+    getDismissedOutreachKey('expiring', a.student, a.student.subscription_end || todayIstDateKey);
+  const getAdmissionDismissKey = (item: OutreachAlertItem) =>
+    getDismissedOutreachKey('admissions', item.student, item.eventDateKey);
+  const getRecentRenewalDismissKey = (item: OutreachAlertItem) =>
+    getDismissedOutreachKey('renewals', item.student, item.eventDateKey);
+
+  const dismissedRenewalKeys = renewalAlerts
+    .map(getRenewalDismissKey)
+    .filter((k) => Boolean(dismissedOutreachMap[k]));
+  const dismissedAdmissionKeys = admissionAlerts
+    .map(getAdmissionDismissKey)
+    .filter((k) => Boolean(dismissedOutreachMap[k]));
+  const dismissedRecentRenewalKeys = recentRenewalAlerts
+    .map(getRecentRenewalDismissKey)
+    .filter((k) => Boolean(dismissedOutreachMap[k]));
+
+  const activeRenewalAlerts = renewalAlerts.filter(
+    (a) => !dismissedOutreachMap[getRenewalDismissKey(a)]
+  );
+  const activeAdmissionAlerts = admissionAlerts.filter(
+    (item) => !dismissedOutreachMap[getAdmissionDismissKey(item)]
+  );
+  const activeRecentRenewalAlerts = recentRenewalAlerts.filter(
+    (item) => !dismissedOutreachMap[getRecentRenewalDismissKey(item)]
+  );
+
+  const totalDismissedInAlerts =
+    dismissedRenewalKeys.length +
+    dismissedAdmissionKeys.length +
+    dismissedRecentRenewalKeys.length;
+
+  const currentTabDismissedKeys =
+    alertView === 'expiring'
+      ? dismissedRenewalKeys
+      : alertView === 'admissions'
+      ? dismissedAdmissionKeys
+      : alertView === 'renewals'
+      ? dismissedRecentRenewalKeys
+      : [];
+
   const studentAlertQuery = studentAlertSearch.trim().toLowerCase();
   const matchesAlertSearch = (st: Student, venueName: string) => {
     if (!studentAlertQuery) return true;
@@ -1014,15 +1120,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   };
 
-  const filteredRenewalAlerts = renewalAlerts.filter((a) =>
-    matchesAlertSearch(a.student, a.libraryName)
+  const filteredRenewalAlerts = (showDismissedAlerts ? renewalAlerts : activeRenewalAlerts).filter(
+    (a) => matchesAlertSearch(a.student, a.libraryName)
   );
-  const filteredAdmissionAlerts = admissionAlerts.filter((a) =>
-    matchesAlertSearch(a.student, a.libraryName)
-  );
-  const filteredRecentRenewalAlerts = recentRenewalAlerts.filter((a) =>
-    matchesAlertSearch(a.student, a.libraryName)
-  );
+  const filteredAdmissionAlerts = (
+    showDismissedAlerts ? admissionAlerts : activeAdmissionAlerts
+  ).filter((a) => matchesAlertSearch(a.student, a.libraryName));
+  const filteredRecentRenewalAlerts = (
+    showDismissedAlerts ? recentRenewalAlerts : activeRecentRenewalAlerts
+  ).filter((a) => matchesAlertSearch(a.student, a.libraryName));
 
   // Mark a renewal reminder as sent via manual WhatsApp (persists [EXPIRING_SENT:<date>] in Supabase)
   const handleMarkRenewalAlertSent = async (student: Student) => {
@@ -1152,9 +1258,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const totalAlertsCount =
-    renewalAlerts.length +
-    admissionAlerts.length +
-    recentRenewalAlerts.length +
+    activeRenewalAlerts.length +
+    activeAdmissionAlerts.length +
+    activeRecentRenewalAlerts.length +
     attentionLibraries.length;
 
   // Helpers & Pagination for Dedicated Library Management Page
@@ -1363,7 +1469,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setAlertView(renewalAlerts.length > 0 ? 'expiring' : 'licenses');
+                    setAlertView(activeRenewalAlerts.length > 0 ? 'expiring' : 'licenses');
                     handleSwitchTab('alerts');
                   }}
                   className={`p-3.5 sm:p-4 duo-card text-left cursor-pointer transition-colors flex flex-col justify-between ${
@@ -1380,8 +1486,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {totalAlertsCount}
                   </div>
                   <span className="text-[11px] font-bold text-amber-700 truncate">
-                    {renewalAlerts.length > 0
-                      ? `${renewalAlerts.length} renewal${renewalAlerts.length === 1 ? '' : 's'} · ${attentionLibraries.length} license`
+                    {activeRenewalAlerts.length > 0
+                      ? `${activeRenewalAlerts.length} renewal${activeRenewalAlerts.length === 1 ? '' : 's'} · ${attentionLibraries.length} license`
                       : attentionLibraries.length > 0
                       ? `${attentionLibraries.length} license alert${attentionLibraries.length === 1 ? '' : 's'}`
                       : 'All clear'}
@@ -1391,7 +1497,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {/* Bottom Sync / Quick Actions Panel (Fills remaining height cleanly) */}
               <div className="flex-1 min-h-0 bg-white p-4 sm:p-6 duo-card flex flex-col justify-between gap-2.5">
-                {renewalAlerts.length > 0 && (
+                {activeRenewalAlerts.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1406,7 +1512,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                       <div className="min-w-0">
                         <div className="text-xs font-black text-amber-950 truncate">
-                          {renewalAlerts.length} Renewal{renewalAlerts.length > 1 ? 's' : ''} Due Today
+                          {activeRenewalAlerts.length} Renewal{activeRenewalAlerts.length > 1 ? 's' : ''} Due Today
                         </div>
                         <div className="text-[10px] font-bold text-amber-800 truncate">
                           Manual WhatsApp outreach queue (from 12:00 AM IST)
@@ -2210,17 +2316,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    loadData();
-                    playSound('pop');
-                  }}
-                  className="p-2 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0 min-h-[36px] min-w-[36px] flex items-center justify-center"
-                  title="Refresh Alerts"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {totalDismissedInAlerts > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playSound('pop');
+                        setShowDismissedAlerts((prev) => !prev);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-[10px] font-black border cursor-pointer shrink-0 min-h-[36px] inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
+                        showDismissedAlerts
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                      title={
+                        showDismissedAlerts
+                          ? 'Hide dismissed cards from active lists'
+                          : 'Show dismissed cards to restore them'
+                      }
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>
+                        {showDismissedAlerts
+                          ? `Hide dismissed (${totalDismissedInAlerts})`
+                          : `Show dismissed (${totalDismissedInAlerts})`}
+                      </span>
+                    </button>
+                  )}
+                  {showDismissedAlerts && currentTabDismissedKeys.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRestoreDismissedForTab(currentTabDismissedKeys)}
+                      className="px-2.5 py-1.5 rounded-xl text-[10px] font-black bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 cursor-pointer shrink-0 min-h-[36px] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                      title="Restore all dismissed cards in this tab"
+                    >
+                      <span>Restore all ({currentTabDismissedKeys.length})</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadData();
+                      playSound('pop');
+                    }}
+                    className="p-2 rounded-xl duo-btn-white text-slate-700 cursor-pointer shrink-0 min-h-[36px] min-w-[36px] flex items-center justify-center"
+                    title="Refresh Alerts"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-100 rounded-xl">
@@ -2233,7 +2377,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Expiring ({renewalAlerts.length})
+                  Expiring ({activeRenewalAlerts.length})
                 </button>
                 <button
                   type="button"
@@ -2244,7 +2388,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  New Admissions ({admissionAlerts.length})
+                  New Admissions ({activeAdmissionAlerts.length})
                 </button>
                 <button
                   type="button"
@@ -2255,7 +2399,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Renewals ({recentRenewalAlerts.length})
+                  Renewals ({activeRecentRenewalAlerts.length})
                 </button>
                 <button
                   type="button"
@@ -2291,7 +2435,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      {renewalAlerts.length > 0 && (
+                      {(activeRenewalAlerts.length > 0 || (showDismissedAlerts && renewalAlerts.length > 0)) && (
                         <div className="relative w-full sm:w-56 shrink-0">
                           <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                           <input
@@ -2369,11 +2513,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
                           const alreadySent = isExpiringAlertSent(st);
+                          const dismissKey = getRenewalDismissKey(alert);
+                          const isDismissed = Boolean(dismissedOutreachMap[dismissKey]);
 
                           return (
                             <div
                               key={alert.key}
-                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                              className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors ${
+                                isDismissed ? 'bg-slate-50/70 opacity-75' : ''
+                              }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
@@ -2394,6 +2542,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
                                       <Check className="w-2.5 h-2.5 stroke-[3]" />
                                       SENT
+                                    </span>
+                                  )}
+                                  {isDismissed && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-600 border-slate-300 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      DISMISSED
                                     </span>
                                   )}
                                 </div>
@@ -2498,6 +2651,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 >
                                   <UserX className="w-3.5 h-3.5" />
                                 </button>
+
+                                {isDismissed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRestoreOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Restore ${st.name} to active queue`}
+                                    aria-label={`Restore ${st.name} to active queue`}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDismissOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-400 hover:text-slate-700 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Dismiss ${st.name} from queue (keeps record intact)`}
+                                    aria-label={`Dismiss ${st.name} from queue`}
+                                  >
+                                    <X className="w-3.5 h-3.5 stroke-[2.5]" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -2666,11 +2841,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
                           const alreadySent = isAdmissionAlreadySent(st);
+                          const dismissKey = getAdmissionDismissKey(item);
+                          const isDismissed = Boolean(dismissedOutreachMap[dismissKey]);
 
                           return (
                             <div
                               key={item.key}
-                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                              className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors ${
+                                isDismissed ? 'bg-slate-50/70 opacity-75' : ''
+                              }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
@@ -2691,6 +2870,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
                                       <Check className="w-2.5 h-2.5 stroke-[3]" />
                                       SENT
+                                    </span>
+                                  )}
+                                  {isDismissed && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-600 border-slate-300 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      DISMISSED
                                     </span>
                                   )}
                                 </div>
@@ -2773,6 +2957,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     </>
                                   )}
                                 </a>
+
+                                {isDismissed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRestoreOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Restore ${st.name} to active queue`}
+                                    aria-label={`Restore ${st.name} to active queue`}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDismissOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-400 hover:text-slate-700 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Dismiss ${st.name} from queue (keeps record intact)`}
+                                    aria-label={`Dismiss ${st.name} from queue`}
+                                  >
+                                    <X className="w-3.5 h-3.5 stroke-[2.5]" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -2933,11 +3139,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           const waUrl = generateWhatsAppToPhoneUrl(st.phone, defaultMessage);
                           const shiftShort = (st.shift || '').split('(')[0].trim();
                           const alreadySent = isRenewAlertSent(st);
+                          const dismissKey = getRecentRenewalDismissKey(item);
+                          const isDismissed = Boolean(dismissedOutreachMap[dismissKey]);
 
                           return (
                             <div
                               key={item.key}
-                              className="px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors"
+                              className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 hover:bg-slate-50/80 transition-colors ${
+                                isDismissed ? 'bg-slate-50/70 opacity-75' : ''
+                              }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
@@ -2958,6 +3168,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200 text-[9px] font-black uppercase tracking-tight shrink-0">
                                       <Check className="w-2.5 h-2.5 stroke-[3]" />
                                       SENT
+                                    </span>
+                                  )}
+                                  {isDismissed && (
+                                    <span className="px-1.5 py-0.5 rounded-md border bg-slate-100 text-slate-600 border-slate-300 text-[9px] font-black uppercase tracking-tight shrink-0">
+                                      DISMISSED
                                     </span>
                                   )}
                                 </div>
@@ -3041,6 +3256,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     </>
                                   )}
                                 </a>
+
+                                {isDismissed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRestoreOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Restore ${st.name} to active queue`}
+                                    aria-label={`Restore ${st.name} to active queue`}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDismissOutreachCard(dismissKey)}
+                                    className="w-8 h-8 rounded-full bg-white hover:bg-slate-100 text-slate-400 hover:text-slate-700 border border-slate-200 flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+                                    title={`Dismiss ${st.name} from queue (keeps record intact)`}
+                                    aria-label={`Dismiss ${st.name} from queue`}
+                                  >
+                                    <X className="w-3.5 h-3.5 stroke-[2.5]" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -3312,10 +3549,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 >
                   <span className="text-[10px] font-black uppercase text-amber-800 truncate">Renewals</span>
                   <span className="font-display text-2xl font-black text-amber-950 tabular-nums">
-                    {renewalAlerts.length}
+                    {activeRenewalAlerts.length}
                   </span>
                   <span className="text-[10px] font-bold text-amber-700 truncate">
-                    {renewalAlerts.length > 0 ? 'Due today (IST)' : 'All clear'}
+                    {activeRenewalAlerts.length > 0 ? 'Due today (IST)' : 'All clear'}
                   </span>
                 </button>
 

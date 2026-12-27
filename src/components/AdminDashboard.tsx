@@ -37,6 +37,8 @@ import {
   Clock,
   UserX,
   Dumbbell,
+  Pencil,
+  Copy,
 } from 'lucide-react';
 import { Library, LoginRecord, Student, VenueType, normalizeVenueType } from '../types/database';
 import {
@@ -196,6 +198,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [deletingCode, setDeletingCode] = useState(false);
   const [deleteCodeError, setDeleteCodeError] = useState<string | null>(null);
   const [updatingLibId, setUpdatingLibId] = useState<string | null>(null);
+  const [editingVenue, setEditingVenue] = useState<Library | null>(null);
+  const [editVenueForm, setEditVenueForm] = useState<{
+    name: string;
+    venue_type: VenueType;
+    location: string;
+    total_seats: string;
+    owner_name: string;
+    contact_phone: string;
+    subscription_status: string;
+    subscription_expiry: string;
+  }>({
+    name: '',
+    venue_type: 'library',
+    location: '',
+    total_seats: '0',
+    owner_name: '',
+    contact_phone: '',
+    subscription_status: 'active',
+    subscription_expiry: '',
+  });
+  const [savingVenueEdit, setSavingVenueEdit] = useState(false);
+  const [venueEditError, setVenueEditError] = useState<string | null>(null);
+  const [venueEditSuccessToast, setVenueEditSuccessToast] = useState<string | null>(null);
+  const [copiedOwnerPhone, setCopiedOwnerPhone] = useState(false);
   const [selectedLibrary, setSelectedLibrary] = useState<Library | null>(null);
   const [selectedLibStudents, setSelectedLibStudents] = useState<Student[]>([]);
   const [loadingStudents, setLoadingStudents] = useState(false);
@@ -690,6 +716,124 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setActionError(`Error updating subscription status: ${err?.message || 'Unknown error'}`);
     } finally {
       setUpdatingLibId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!venueEditSuccessToast) return;
+    const timer = window.setTimeout(() => setVenueEditSuccessToast(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [venueEditSuccessToast]);
+
+  const handleOpenEditVenue = (lib: Library) => {
+    playSound('pop');
+    setVenueEditError(null);
+    setCopiedOwnerPhone(false);
+    setEditingVenue(lib);
+    setEditVenueForm({
+      name: lib.name ?? '',
+      venue_type: normalizeVenueType(lib.venue_type),
+      location: lib.location ?? '',
+      total_seats:
+        typeof lib.total_seats === 'number' && Number.isFinite(lib.total_seats)
+          ? String(lib.total_seats)
+          : '',
+      owner_name: lib.owner_name ?? '',
+      contact_phone: lib.contact_phone ?? '',
+      subscription_status: lib.subscription_status || 'active',
+      subscription_expiry: lib.subscription_expiry ? String(lib.subscription_expiry).slice(0, 10) : '',
+    });
+  };
+
+  const handleCopyOwnerPhone = async (phone: string) => {
+    const clean = phone.trim();
+    if (!clean) return;
+    try {
+      await navigator.clipboard.writeText(clean);
+      setCopiedOwnerPhone(true);
+      playSound('pop');
+      window.setTimeout(() => setCopiedOwnerPhone(false), 2000);
+    } catch {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = clean;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        setCopiedOwnerPhone(true);
+        playSound('pop');
+        window.setTimeout(() => setCopiedOwnerPhone(false), 2000);
+      } catch {
+        setVenueEditError('Could not copy phone number to clipboard.');
+      }
+    }
+  };
+
+  const handleSaveVenueEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingVenue || savingVenueEdit) return;
+
+    const cleanName = editVenueForm.name.trim();
+    if (!cleanName) {
+      setVenueEditError('Venue name is required.');
+      return;
+    }
+
+    const rawSeats = editVenueForm.total_seats.trim();
+    const parsedSeats = rawSeats === '' ? 0 : Number(rawSeats);
+    if (!Number.isInteger(parsedSeats) || parsedSeats < 0) {
+      setVenueEditError('Capacity / Total Seats must be a whole number (0 or greater).');
+      return;
+    }
+
+    const cleanLocation = editVenueForm.location.trim();
+    const cleanOwnerName = editVenueForm.owner_name.trim();
+    const cleanOwnerPhone = editVenueForm.contact_phone.trim();
+    const cleanStatus = (editVenueForm.subscription_status || 'active').trim();
+    const cleanExpiry = editVenueForm.subscription_expiry.trim();
+    const originalVenueType = normalizeVenueType(editingVenue.venue_type);
+
+    const payload: Partial<Library> & { id: string } = {
+      id: editingVenue.id,
+      name: cleanName,
+      location: cleanLocation,
+      total_seats: parsedSeats,
+      owner_name: cleanOwnerName,
+      contact_phone: cleanOwnerPhone,
+      subscription_status: cleanStatus,
+      subscription_expiry: cleanExpiry,
+    };
+
+    // Include venue_type when already present on the record or explicitly changed,
+    // so older schemas without the column remain editable for other fields.
+    if (editingVenue.venue_type !== undefined || editVenueForm.venue_type !== originalVenueType) {
+      payload.venue_type = editVenueForm.venue_type;
+    }
+
+    setSavingVenueEdit(true);
+    setVenueEditError(null);
+    setActionError(null);
+
+    try {
+      await dataService.updateLibrary(payload);
+      const updatedRecord: Library = {
+        ...editingVenue,
+        ...payload,
+      };
+      setLibraries((prev) => prev.map((l) => (l.id === updatedRecord.id ? { ...l, ...updatedRecord } : l)));
+      if (selectedLibrary?.id === updatedRecord.id) {
+        setSelectedLibrary((prev) => (prev ? { ...prev, ...updatedRecord } : prev));
+      }
+      playSound('success');
+      setEditingVenue(null);
+      setVenueEditSuccessToast(`"${cleanName}" updated successfully.`);
+    } catch (err: any) {
+      setVenueEditError(err?.message || 'Failed to save venue changes. Please try again.');
+    } finally {
+      setSavingVenueEdit(false);
     }
   };
 
@@ -1358,6 +1502,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ✕
               </button>
             </div>
+          </div>
+        )}
+
+        {venueEditSuccessToast && (
+          <div className="p-2.5 sm:p-3 rounded-xl bg-emerald-50 border-2 border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="truncate">{venueEditSuccessToast}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setVenueEditSuccessToast(null)}
+              className="px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 font-black cursor-pointer shrink-0"
+              aria-label="Dismiss notification"
+            >
+              ✕
+            </button>
           </div>
         )}
 
@@ -2079,7 +2240,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
                           </button>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                             {!isGymVenue && (
                               <button
                                 type="button"
@@ -2097,11 +2258,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             )}
                             <button
                               type="button"
+                              onClick={() => handleOpenEditVenue(lib)}
+                              className="px-2 py-1.5 rounded-xl text-[11px] font-black duo-btn-white text-slate-700 hover:text-[#1899d6] flex items-center gap-1 cursor-pointer min-h-[34px]"
+                              title={`View / Edit ${lib.name}`}
+                              aria-label={`Edit ${lib.name}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Edit</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleOpenLibraryDetails(lib)}
-                              className="px-2.5 py-1.5 rounded-xl text-[11px] font-black duo-btn-blue flex items-center gap-0.5 cursor-pointer min-h-[34px]"
+                              className="px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-black duo-btn-blue flex items-center gap-0.5 cursor-pointer min-h-[34px]"
                             >
                               <span>Manage</span>
-                              <ChevronRight className="w-3.5 h-3.5" />
+                              <ChevronRight className="w-3.5 h-3.5 hidden sm:inline" />
                             </button>
                             <button
                               type="button"
@@ -2109,7 +2280,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 setDeleteLibraryError(null);
                                 setConfirmDeleteLib({ id: lib.id, name: lib.name });
                               }}
-                              className="p-1.5 rounded-xl duo-btn-white text-red-500 hover:text-red-700 cursor-pointer min-h-[34px] min-w-[34px] flex items-center justify-center"
+                              className="p-1.5 rounded-xl duo-btn-white text-red-500 hover:text-red-700 cursor-pointer min-h-[34px] min-w-[32px] sm:min-w-[34px] flex items-center justify-center"
                               title={`Delete ${lib.name}`}
                               aria-label={`Delete ${lib.name}`}
                             >
@@ -4940,6 +5111,290 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
                 </button>
               </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL: View / Edit Venue Details */}
+      {editingVenue && (() => {
+        const isGymEdit = editVenueForm.venue_type === 'gym';
+        const hasPhone = editVenueForm.contact_phone.replace(/\D/g, '').length >= 7;
+        const telHref = hasPhone ? generatePhoneCallUrl(editVenueForm.contact_phone) : '';
+        const standardStatuses = ['active', 'inactive', 'expiring_soon', 'expired'];
+        const currentStatusVal = editVenueForm.subscription_status || 'active';
+        const hasCustomStatus = !standardStatuses.includes(currentStatusVal.toLowerCase());
+
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white border-3 border-[#e5e5e5] rounded-3xl max-w-lg w-full p-5 sm:p-6 duo-card shadow-2xl my-auto">
+              <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-slate-100">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                      isGymEdit ? 'bg-orange-100 text-orange-600' : 'bg-sky-100 text-[#1899d6]'
+                    }`}
+                  >
+                    {isGymEdit ? <Dumbbell className="w-5 h-5" /> : <Building2 className="w-5 h-5" />}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="font-display text-base sm:text-lg font-black text-[#3c3c3c] truncate">
+                      View / Edit Venue
+                    </h3>
+                    <p className="text-[11px] font-semibold text-slate-500 truncate">
+                      {editingVenue.name || 'N/A'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingVenueEdit}
+                  onClick={() => {
+                    setVenueEditError(null);
+                    setEditingVenue(null);
+                  }}
+                  className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer disabled:opacity-50 shrink-0"
+                  aria-label="Close modal"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Read-only record summary */}
+              <div className="mt-3 p-2.5 rounded-2xl bg-slate-50 border border-slate-200/80 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[10px]">
+                <div className="min-w-0">
+                  <span className="block font-black uppercase text-slate-400">Venue ID</span>
+                  <span className="block font-mono font-bold text-slate-700 truncate" title={editingVenue.id || 'N/A'}>
+                    {editingVenue.id || 'N/A'}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <span className="block font-black uppercase text-slate-400">Created</span>
+                  <span className="block font-bold text-slate-700 truncate">
+                    {editingVenue.created_at ? formatFriendlyDate(editingVenue.created_at) : 'N/A'}
+                  </span>
+                </div>
+                <div className="min-w-0 col-span-2 sm:col-span-1">
+                  <span className="block font-black uppercase text-slate-400">Venue Code</span>
+                  <span className="block font-mono font-bold text-slate-700 truncate">
+                    {editingVenue.attendance_code || editingVenue.slug || 'N/A'}
+                  </span>
+                </div>
+              </div>
+
+              {venueEditError && (
+                <div className="mt-3 p-3 rounded-2xl bg-red-50 border-2 border-red-200 text-xs font-bold text-red-700 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{venueEditError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleSaveVenueEdit} className="mt-4 space-y-3">
+                {/* Venue Type */}
+                <div>
+                  <label className="block text-xs font-black uppercase text-slate-600 mb-1.5">
+                    Venue Type
+                  </label>
+                  <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-100 border border-slate-200">
+                    <button
+                      type="button"
+                      disabled={savingVenueEdit}
+                      onClick={() => setEditVenueForm({ ...editVenueForm, venue_type: 'library' })}
+                      className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 ${
+                        editVenueForm.venue_type === 'library'
+                          ? 'bg-white text-[#1899d6] shadow-xs border border-sky-200'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <Building2 className="w-3.5 h-3.5" />
+                      <span>Library</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingVenueEdit}
+                      onClick={() => setEditVenueForm({ ...editVenueForm, venue_type: 'gym' })}
+                      className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50 ${
+                        editVenueForm.venue_type === 'gym'
+                          ? 'bg-white text-orange-600 shadow-xs border border-orange-200'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <Dumbbell className="w-3.5 h-3.5" />
+                      <span>Gym</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Venue Name */}
+                <div>
+                  <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                    Venue Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    disabled={savingVenueEdit}
+                    placeholder={isGymEdit ? 'e.g. IronCore Fitness Gym' : 'e.g. Vidya Study Hub'}
+                    value={editVenueForm.name}
+                    onChange={(e) => setEditVenueForm({ ...editVenueForm, name: e.target.value })}
+                    className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c]"
+                  />
+                </div>
+
+                {/* City / Area / Address */}
+                <div>
+                  <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                    City / Area / Address
+                  </label>
+                  <input
+                    type="text"
+                    disabled={savingVenueEdit}
+                    placeholder="N/A"
+                    value={editVenueForm.location}
+                    onChange={(e) => setEditVenueForm({ ...editVenueForm, location: e.target.value })}
+                    className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c]"
+                  />
+                </div>
+
+                {/* Capacity & Owner Name */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                      {isGymEdit ? 'Capacity' : 'Total Seats / Capacity'}
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="5000"
+                      step="1"
+                      disabled={savingVenueEdit}
+                      placeholder="0"
+                      value={editVenueForm.total_seats}
+                      onChange={(e) => setEditVenueForm({ ...editVenueForm, total_seats: e.target.value })}
+                      className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                      Owner Name
+                    </label>
+                    <input
+                      type="text"
+                      disabled={savingVenueEdit}
+                      placeholder="N/A"
+                      value={editVenueForm.owner_name}
+                      onChange={(e) => setEditVenueForm({ ...editVenueForm, owner_name: e.target.value })}
+                      className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c]"
+                    />
+                  </div>
+                </div>
+
+                {/* Owner Phone Number with Copy & Call */}
+                <div>
+                  <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                    Owner Phone Number
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="tel"
+                      disabled={savingVenueEdit}
+                      placeholder="N/A"
+                      value={editVenueForm.contact_phone}
+                      onChange={(e) => {
+                        setCopiedOwnerPhone(false);
+                        setEditVenueForm({ ...editVenueForm, contact_phone: e.target.value });
+                      }}
+                      className="flex-1 min-w-0 px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold font-mono text-[#3c3c3c]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!editVenueForm.contact_phone.trim()}
+                      onClick={() => void handleCopyOwnerPhone(editVenueForm.contact_phone)}
+                      className="px-2.5 py-2 rounded-xl duo-btn-white text-slate-700 flex items-center gap-1 text-[11px] font-black cursor-pointer shrink-0 disabled:opacity-40 min-h-[38px]"
+                      title="Copy owner phone number"
+                      aria-label="Copy owner phone number"
+                    >
+                      {copiedOwnerPhone ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-[#46a302]" />
+                          <span className="hidden sm:inline text-[#46a302]">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Copy</span>
+                        </>
+                      )}
+                    </button>
+                    {telHref && (
+                      <a
+                        href={telHref}
+                        className="px-2.5 py-2 rounded-xl duo-btn-green flex items-center gap-1 text-[11px] font-black shrink-0 min-h-[38px]"
+                        title={`Call ${editVenueForm.contact_phone}`}
+                        aria-label={`Call ${editVenueForm.contact_phone}`}
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Call</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {/* Subscription Status & Validity */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                      Subscription Status
+                    </label>
+                    <select
+                      disabled={savingVenueEdit}
+                      value={currentStatusVal}
+                      onChange={(e) => setEditVenueForm({ ...editVenueForm, subscription_status: e.target.value })}
+                      className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c] bg-white"
+                    >
+                      <option value="active">Active</option>
+                      <option value="inactive">Inactive</option>
+                      <option value="expiring_soon">Expiring Soon</option>
+                      <option value="expired">Expired</option>
+                      {hasCustomStatus && <option value={currentStatusVal}>{currentStatusVal}</option>}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-black uppercase text-slate-600 mb-1">
+                      Validity / Expiry Date
+                    </label>
+                    <input
+                      type="date"
+                      disabled={savingVenueEdit}
+                      value={editVenueForm.subscription_expiry}
+                      onChange={(e) => setEditVenueForm({ ...editVenueForm, subscription_expiry: e.target.value })}
+                      className="w-full px-3.5 py-2 rounded-xl border-2 border-[#e5e5e5] focus:border-[#58cc02] focus:outline-hidden text-xs font-bold text-[#3c3c3c]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={savingVenueEdit}
+                    onClick={() => {
+                      setVenueEditError(null);
+                      setEditingVenue(null);
+                    }}
+                    className="px-4 py-2 rounded-xl text-xs font-black duo-btn-white cursor-pointer disabled:opacity-50 min-h-[40px]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingVenueEdit}
+                    className="px-5 py-2 rounded-xl text-xs font-black duo-btn-green flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 min-h-[40px]"
+                  >
+                    {savingVenueEdit && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{savingVenueEdit ? 'Saving...' : 'Save Changes'}</span>
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         );

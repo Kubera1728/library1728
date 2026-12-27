@@ -973,3 +973,132 @@ export function upsertReceiptIdTag(notes: string | undefined, receiptId: string)
   const withoutRcpt = raw.replace(/\s*\[RCPT:[^\]]*\]/gi, '').trim();
   return [withoutRcpt, ...keptTags, tag].filter(Boolean).join(' ').trim();
 }
+
+export type ResolvedMonthlyFeeSource = 'shift' | 'payment' | 'student_note' | 'fallback';
+
+export interface ResolvedMonthlyFeeResult {
+  amount: number;
+  source: ResolvedMonthlyFeeSource;
+  priorNoteFee: number | null;
+  matchedShiftName?: string;
+}
+
+/**
+ * Deterministic monthly fee resolver shared by Dues & Renewals cards and the Renew modal:
+ *   1. Active matching shift fee (if the shift still exists with fee > 0)
+ *   2. Latest recorded payment/fee amount (skipping ₹0 prepaid follow-up rows)
+ *   3. Student's stored fee from notes (Fee: ₹... / [FEE_META:...])
+ *   4. Fallback default (default ₹800) only when none of the above exist
+ */
+export function resolveStudentMonthlyFee(params: {
+  student: { id: string; shift?: string | null; notes?: string | null };
+  shifts: Array<{ name: string; timing: string; fee?: number | string | null }>;
+  feePayments?: Array<{
+    student_id: string;
+    month_key?: string | null;
+    payment_date?: string | null;
+    updated_at?: string | null;
+    created_at?: string | null;
+    total_fee?: number | null;
+    paid_amount?: number | null;
+    amount?: number | null;
+    due_amount?: number | null;
+  }>;
+  fallbackAmount?: number;
+}): ResolvedMonthlyFeeResult {
+  const { student, shifts = [], feePayments = [], fallbackAmount = 800 } = params;
+  const shiftString = String(student.shift || '').trim();
+  const shiftLower = shiftString.toLowerCase();
+  const rawNotes = String(student.notes || '');
+
+  // Extract any stored fee from the student record notes (for Priority 3 and diff caption)
+  const feeTagMatch = rawNotes.match(/Fee:\s*₹(\d+)/i);
+  const parsedMeta = parseFeeBreakdownMeta(rawNotes);
+  const noteCandidates = [
+    feeTagMatch ? Math.round(Number(feeTagMatch[1]) || 0) : 0,
+    parsedMeta?.totalFee ? Math.round(Number(parsedMeta.totalFee) || 0) : 0,
+  ].filter((n) => n > 0);
+  const priorNoteFee = noteCandidates.length > 0 ? noteCandidates[0] : null;
+
+  // Priority 1: Active matching shift fee (exact full label -> exact shift name -> longest substring)
+  if (shiftLower && shifts.length > 0) {
+    let matchedShift = shifts.find(
+      (sh) => `${sh.name} (${sh.timing})`.trim().toLowerCase() === shiftLower
+    );
+    if (!matchedShift) {
+      matchedShift = shifts.find((sh) => sh.name.trim().toLowerCase() === shiftLower);
+    }
+    if (!matchedShift) {
+      const candidates = shifts
+        .filter((sh) => {
+          const nm = sh.name.trim().toLowerCase();
+          return nm.length > 0 && shiftLower.includes(nm);
+        })
+        .sort((a, b) => b.name.trim().length - a.name.trim().length);
+      matchedShift = candidates[0];
+    }
+    const shiftFee = matchedShift ? Math.round(Number(matchedShift.fee) || 0) : 0;
+    if (matchedShift && shiftFee > 0) {
+      return {
+        amount: shiftFee,
+        source: 'shift',
+        priorNoteFee,
+        matchedShiftName: matchedShift.name,
+      };
+    }
+  }
+
+  // Priority 2: Latest recorded payment/fee amount (ignoring ₹0 prepaid follow-up rows)
+  const studentPayments = feePayments
+    .filter((fp) => fp.student_id === student.id)
+    .filter((fp) => {
+      const tot = Number(fp.total_fee ?? 0) || 0;
+      const amt = Number(fp.amount ?? 0) || 0;
+      const paid = Number(fp.paid_amount ?? 0) || 0;
+      const due = Number(fp.due_amount ?? 0) || 0;
+      if (tot === 0 && amt === 0 && paid === 0 && due === 0) return false;
+      return tot > 0 || amt > 0 || paid > 0;
+    })
+    .sort((a, b) => {
+      const keyA = String(a.payment_date || a.updated_at || a.created_at || a.month_key || '');
+      const keyB = String(b.payment_date || b.updated_at || b.created_at || b.month_key || '');
+      if (keyB !== keyA) return keyB.localeCompare(keyA);
+      return String(b.month_key || '').localeCompare(String(a.month_key || ''));
+    });
+
+  if (studentPayments.length > 0) {
+    const latest = studentPayments[0];
+    const latestAmount = Math.round(
+      Number(
+        (latest.total_fee ?? 0) > 0
+          ? latest.total_fee
+          : (latest.amount ?? 0) > 0
+          ? latest.amount
+          : latest.paid_amount ?? 0
+      ) || 0
+    );
+    if (latestAmount > 0) {
+      return {
+        amount: latestAmount,
+        source: 'payment',
+        priorNoteFee,
+      };
+    }
+  }
+
+  // Priority 3: Fallback to student's stored fee from notes
+  if (priorNoteFee && priorNoteFee > 0) {
+    return {
+      amount: priorNoteFee,
+      source: 'student_note',
+      priorNoteFee,
+    };
+  }
+
+  // Final safe fallback
+  return {
+    amount: Math.max(0, Math.round(fallbackAmount)),
+    source: 'fallback',
+    priorNoteFee: null,
+  };
+}

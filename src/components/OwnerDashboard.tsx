@@ -96,6 +96,8 @@ import {
   isValidWhatsAppPhone,
   parseFeeBreakdownMeta,
   parseGymFeeMeta,
+  resolveStudentMonthlyFee,
+  ResolvedMonthlyFeeResult,
   stripSystemNoteTags,
   upsertFeeBreakdownMetaTag,
   upsertGymFeeMetaTag,
@@ -768,7 +770,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           shiftName: nameOnly,
           shiftTiming: timingMatch ? timingMatch[1] : st.shift,
           shiftFullString: st.shift,
-          shiftFee: getShiftFeeByString(st.shift),
+          shiftFee: resolveStudentMonthlyFee({ student: st, shifts, feePayments }).amount,
           student: st,
         });
       }
@@ -847,6 +849,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
 
   // Dedicated Student Subscription Renewal Modal states
   const [renewStudentTarget, setRenewStudentTarget] = useState<Student | null>(null);
+  const [renewFeeMeta, setRenewFeeMeta] = useState<ResolvedMonthlyFeeResult | null>(null);
   const [renewFormError, setRenewFormError] = useState<string | null>(null);
   const [renewingStudent, setRenewingStudent] = useState(false);
   const [isRenewShiftMenuOpen, setIsRenewShiftMenuOpen] = useState(false);
@@ -2420,13 +2423,14 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
     setIsRenewSeatPickerOpen(false);
 
     const rawNotes = student.notes || '';
-    const feeMatch = rawNotes.match(/Fee:\s*₹(\d+)/i);
     const prevMeta = parseFeeBreakdownMeta(rawNotes);
-    const shiftMonthlyFee = getShiftFeeByString(student.shift);
-    const parsedFee = feeMatch ? Number(feeMatch[1]) : shiftMonthlyFee;
-    const wasMultiMonthTotal =
-      shiftMonthlyFee > 0 && [2, 3, 6, 12].some((m) => shiftMonthlyFee * m === parsedFee);
-    const unitMonthlyFee = wasMultiMonthTotal ? shiftMonthlyFee : parsedFee || shiftMonthlyFee;
+    const resolvedFee = resolveStudentMonthlyFee({
+      student,
+      shifts,
+      feePayments,
+    });
+    setRenewFeeMeta(isGym ? null : resolvedFee);
+    const unitMonthlyFee = resolvedFee.amount;
     const cleanNotes = stripSystemNoteTags(rawNotes);
     const { nextStartStr, nextEndStr } = computeRenewalDates(student, 1);
 
@@ -3870,7 +3874,9 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         feePayments.find((fp) => fp.student_id === st.id)?.month_key ||
                         getLocalDateKey().slice(0, 7);
                       const stTotalFee =
-                        stDuePayment?.total_fee ?? stMeta?.totalFee ?? getShiftFeeByString(st.shift);
+                        stDuePayment?.total_fee ??
+                        stMeta?.totalFee ??
+                        resolveStudentMonthlyFee({ student: st, shifts, feePayments }).amount;
                       const stDiscount = stDuePayment?.discount ?? stMeta?.discount ?? 0;
                       const stPrevPaid =
                         stDuePayment?.paid_amount ??
@@ -4996,12 +5002,6 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
           }
           const monthOptions = Array.from(monthSet).sort();
 
-          const getStudentFeeAmount = (student: Student): number => {
-            const match = (student.notes || '').match(/Fee:\s*₹(\d+)/i);
-            if (match) return Number(match[1]) || 0;
-            return getShiftFeeByString(student.shift);
-          };
-
           const paymentByStudentId = new Map<string, FeePayment>();
           for (const fp of feePayments) {
             if (fp.month_key === feeMonth) {
@@ -5022,7 +5022,12 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
             .map((student) => {
               const payment = paymentByStudentId.get(student.id);
               const meta = parseFeeBreakdownMeta(student.notes);
-              const baseFee = getStudentFeeAmount(student);
+              const resolvedFeeInfo = resolveStudentMonthlyFee({
+                student,
+                shifts,
+                feePayments,
+              });
+              const baseFee = resolvedFeeInfo.amount;
               const isPrepaidFollowup =
                 payment?.status === 'paid' &&
                 payment.amount === 0 &&
@@ -5099,6 +5104,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                 receiptType,
                 paymentDate,
                 updatedAt,
+                resolvedFeeInfo,
               };
             });
 
@@ -5391,6 +5397,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         dueAmount,
                         paymentMode,
                         receiptType,
+                        resolvedFeeInfo,
                       }) => {
                         const cleanSeat = normalizeSeatLabel(student.seat_number);
                         const renewalLabel =
@@ -5495,7 +5502,7 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                                 ) : (
                                   <>
                                     <div className="font-display text-sm sm:text-base font-black text-amber-700 tabular-nums">
-                                      ₹{getShiftFeeByString(student.shift).toLocaleString('en-IN')}/mo
+                                      ₹{resolvedFeeInfo.amount.toLocaleString('en-IN')}/mo
                                     </div>
                                     <div className="text-[10px] font-bold text-amber-600">
                                       Renewal Due
@@ -8553,6 +8560,16 @@ export const OwnerDashboard: React.FC<OwnerDashboardProps> = ({
                         className="w-full pl-7 pr-2 py-2 rounded-xl border-2 border-[#e5e5e5] bg-white focus:border-[#58cc02] focus:outline-hidden text-xs font-black tabular-nums"
                       />
                     </div>
+                    {!isGym &&
+                      renewFeeMeta &&
+                      renewFeeMeta.priorNoteFee !== null &&
+                      renewFeeMeta.priorNoteFee !== renewFeeMeta.amount && (
+                        <p className="mt-1 text-[9.5px] font-bold text-slate-500 leading-tight tabular-nums">
+                          {renewFeeMeta.source === 'shift'
+                            ? `Shift fee · prior record ₹${renewFeeMeta.priorNoteFee.toLocaleString('en-IN')}`
+                            : `Last paid fee · prior record ₹${renewFeeMeta.priorNoteFee.toLocaleString('en-IN')}`}
+                        </p>
+                      )}
                   </div>
 
                   <div>

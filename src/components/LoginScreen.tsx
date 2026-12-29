@@ -16,17 +16,25 @@ import { dataService } from '../lib/supabase';
 import { playSound, fireDuolingoConfetti } from '../lib/utils';
 import { AuthSession, Library, normalizeVenueType } from '../types/database';
 import { EkaSigmaIcon, EkaWordmark } from './EkaLogoMark';
+import { PublicFooter } from './PublicFooter';
+import {
+  LegalPageSlug,
+  getLegalPagePath,
+  handleLegalLinkClick,
+} from '../lib/businessCompliance';
 
 interface LoginScreenProps {
   onLoginSuccess: (session: AuthSession) => void;
   targetOwnerLibraryId?: string | null;
   onClearTargetLibrary?: () => void;
+  onNavigateLegal?: (slug: LegalPageSlug) => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   onLoginSuccess,
   targetOwnerLibraryId,
   onClearTargetLibrary,
+  onNavigateLegal,
 }) => {
   const [code, setCode] = useState('');
   const [loading, setLoading] = useState(false);
@@ -263,9 +271,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 </button>
               )}
             </form>
+
+            <p className="text-[11px] leading-relaxed text-center text-slate-500 pt-1">
+              By continuing, you agree to our{' '}
+              <a
+                href={getLegalPagePath('terms-and-conditions')}
+                onClick={(e) => handleLegalLinkClick(e, 'terms-and-conditions', onNavigateLegal)}
+                className="font-semibold text-slate-700 underline underline-offset-2 hover:text-slate-900"
+              >
+                Terms &amp; Conditions
+              </a>{' '}
+              and{' '}
+              <a
+                href={getLegalPagePath('privacy-policy')}
+                onClick={(e) => handleLegalLinkClick(e, 'privacy-policy', onNavigateLegal)}
+                className="font-semibold text-slate-700 underline underline-offset-2 hover:text-slate-900"
+              >
+                Privacy Policy
+              </a>
+              .
+            </p>
           </div>
         </div>
       </main>
+
+      <PublicFooter onNavigateLegal={onNavigateLegal} />
     </div>
   );
 };

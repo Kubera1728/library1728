@@ -12,7 +12,13 @@ import { OwnerDashboard } from './components/OwnerDashboard';
 import { ScannerPortalPage } from './components/ScannerPortalPage';
 import { AttendPortalPage } from './components/AttendPortalPage';
 import { PublicReceiptViewPage, ReceiptRouteParams } from './components/PublicReceiptViewPage';
+import { LegalCompliancePage } from './components/LegalCompliancePage';
 import { SupabaseModal } from './components/SupabaseModal';
+import {
+  LegalPageSlug,
+  getLegalPagePath,
+  parseLegalSlugFromPathname,
+} from './lib/businessCompliance';
 import { hydrateSupabaseConfigFromServer, isSupabaseConfigured } from './lib/supabase';
 import { playSound } from './lib/utils';
 
@@ -25,6 +31,11 @@ interface ScanRouteParams {
 interface AttendRouteParams {
   lib: string;
   fromQr: boolean;
+}
+
+function parseLegalRouteFromLocation(): LegalPageSlug | null {
+  if (typeof window === 'undefined') return null;
+  return parseLegalSlugFromPathname(window.location.pathname);
 }
 
 function parseAttendRouteFromLocation(): AttendRouteParams | null {
@@ -205,6 +216,9 @@ export default function App() {
   const [ownerRouteLibId, setOwnerRouteLibId] = useState<string | null>(() =>
     parseOwnerRouteFromLocation()
   );
+  const [legalRoute, setLegalRoute] = useState<LegalPageSlug | null>(() =>
+    parseLegalRouteFromLocation()
+  );
   const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
   const [configVersion, setConfigVersion] = useState(0);
   const [configReady, setConfigReady] = useState(() => isSupabaseConfigured());
@@ -234,9 +248,11 @@ export default function App() {
     };
   }, []);
 
-  // Listen to browser navigation (back/forward) for /attend, /scan, /receipt, and /owner routes
+  // Listen to browser navigation (back/forward) for /attend, /scan, /receipt, /owner, and legal routes
   useEffect(() => {
     const handlePopState = () => {
+      const nextLegal = parseLegalRouteFromLocation();
+      setLegalRoute(nextLegal);
       const nextAttend = parseAttendRouteFromLocation();
       setAttendRouteLib(nextAttend);
       setScanRoute(nextAttend !== null ? null : parseScanRouteFromLocation());
@@ -260,6 +276,19 @@ export default function App() {
     if (typeof window !== 'undefined' && (window.location.pathname !== '/' || window.location.search)) {
       window.history.pushState({}, '', '/');
     }
+    setLegalRoute(null);
+    setAttendRouteLib(null);
+    setScanRoute(null);
+    setReceiptRoute(null);
+    setOwnerRouteLibId(null);
+  };
+
+  const navigateToLegal = (slug: LegalPageSlug) => {
+    const path = getLegalPagePath(slug);
+    if (typeof window !== 'undefined' && window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setLegalRoute(slug);
     setAttendRouteLib(null);
     setScanRoute(null);
     setReceiptRoute(null);
@@ -302,6 +331,7 @@ export default function App() {
   const isDashboardMode = Boolean(
     session &&
       (session.role === 'admin' || session.role === 'owner') &&
+      legalRoute === null &&
       attendRouteLib === null &&
       !scanRoute &&
       !receiptRoute &&
@@ -332,7 +362,13 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className={`flex-1 ${isDashboardMode ? 'min-h-0 overflow-hidden flex flex-col' : ''}`}>
-        {!configReady && (session || attendRouteLib !== null || scanRoute || receiptRoute || ownerRouteLibId) ? (
+        {legalRoute ? (
+          <LegalCompliancePage
+            slug={legalRoute}
+            onNavigateLegal={navigateToLegal}
+            onNavigateHome={navigateToHome}
+          />
+        ) : !configReady && (session || attendRouteLib !== null || scanRoute || receiptRoute || ownerRouteLibId) ? (
           <div className="flex-1 flex items-center justify-center p-6 text-xs font-bold text-slate-500">
             Connecting to database...
           </div>
@@ -356,6 +392,7 @@ export default function App() {
             onLoginSuccess={handleLoginSuccess}
             targetOwnerLibraryId={needsOwnerQrLogin ? ownerRouteLibId : null}
             onClearTargetLibrary={navigateToHome}
+            onNavigateLegal={navigateToLegal}
           />
         ) : session.role === 'admin' ? (
           <AdminDashboard
